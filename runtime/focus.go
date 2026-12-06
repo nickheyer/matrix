@@ -152,8 +152,8 @@ func walkFocusables(n *layout.Node, out *[]string) {
 	}
 }
 
-// FindFocusedNode finds the mounted layout.Node matching activeID across portals and main tree.
-func FindFocusedNode(root *layout.Node, portals []*layout.Node, activeID string) *layout.Node {
+// findFocusedNode finds the mounted layout.Node matching activeID across portals and main tree.
+func findFocusedNode(root *layout.Node, portals []*layout.Node, activeID string) *layout.Node {
 	if activeID == "" {
 		return nil
 	}

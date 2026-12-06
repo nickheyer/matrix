@@ -50,14 +50,14 @@ type Fiber struct {
 	// Props & State
 	PendingProps  any
 	MemoizedProps any
-	MemoizedState *Hook
+	MemoizedState *hook
 	ContextDeps   []uint64 // ContextIDs consumed via UseContext (for piercing Memo bailouts)
 	RenderFn      func(ctx any, props any) vdom.Node
 	CompareFn     func(prev, next any) bool
 	PendingChild  []vdom.Node // Element.Children for container elements
 
 	// Effects & Deletions
-	Effects   []*Effect
+	Effects   []*effect
 	Deletions []*Fiber
 
 	// ErrorBoundary / Suspense state
@@ -80,8 +80,8 @@ type Fiber struct {
 	RenderCount      uint64
 }
 
-// NewFiber creates a fresh Fiber node.
-func NewFiber(tag WorkTag, pendingProps any, key string) *Fiber {
+// newFiber creates a fresh Fiber node.
+func newFiber(tag WorkTag, pendingProps any, key string) *Fiber {
 	return &Fiber{
 		ID:           nextFiberID.Add(1),
 		Tag:          tag,
@@ -90,8 +90,8 @@ func NewFiber(tag WorkTag, pendingProps any, key string) *Fiber {
 	}
 }
 
-// CreateFiberFromElement allocates a Fiber from a vdom.Element.
-func CreateFiberFromElement(el *vdom.Element, lanes Lanes) *Fiber {
+// createFiberFromElement allocates a Fiber from a vdom.Element.
+func createFiberFromElement(el *vdom.Element, lanes Lanes) *Fiber {
 	var tag WorkTag
 	switch el.Kind {
 	case vdom.KindHostBox:
@@ -115,7 +115,7 @@ func CreateFiberFromElement(el *vdom.Element, lanes Lanes) *Fiber {
 	case vdom.KindSuspense:
 		tag = Suspense
 	}
-	f := NewFiber(tag, el.Props, el.Key)
+	f := newFiber(tag, el.Props, el.Key)
 	f.TypeID = el.TypeID
 	f.Name = el.Name
 	f.RenderFn = el.Render
@@ -125,9 +125,9 @@ func CreateFiberFromElement(el *vdom.Element, lanes Lanes) *Fiber {
 	return f
 }
 
-// CreateWorkInProgress implements React's double-buffered fiber reuse:
+// createWorkInProgress implements React's double-buffered fiber reuse:
 // it reuses current.Alternate when present so steady-state renders allocate almost zero Fibers!
-func CreateWorkInProgress(current *Fiber, pendingProps any) *Fiber {
+func createWorkInProgress(current *Fiber, pendingProps any) *Fiber {
 	wip := current.Alternate
 	if wip == nil {
 		wip = &Fiber{
@@ -192,7 +192,7 @@ func SnapshotTree(root *Fiber) *FiberSnapshot {
 		return nil
 	}
 	hooks := 0
-	for h := root.MemoizedState; h != nil; h = h.Next {
+	for h := root.MemoizedState; h != nil; h = h.next {
 		hooks++
 	}
 	var hostNode *layout.Node

@@ -18,21 +18,21 @@ import (
 // Cleanup is an optional teardown callback returned from UseEffect / UseLayoutEffect.
 type Cleanup func()
 
-// EffectKind distinguishes passive post-paint effects from synchronous layout effects.
-type EffectKind uint8
+// effectKind distinguishes passive post-paint effects from synchronous layout effects.
+type effectKind uint8
 
 const (
-	EffectPassive EffectKind = iota
-	EffectLayout
+	effectPassive effectKind = iota
+	effectLayout
 )
 
-// Effect represents a queued UseEffect or UseLayoutEffect entry on a Fiber.
-type Effect struct {
-	Kind    EffectKind
-	Create  func() Cleanup
-	Destroy Cleanup
-	Deps    []any
-	Changed bool
+// effect represents a queued UseEffect or UseLayoutEffect entry on a Fiber.
+type effect struct {
+	kind    effectKind
+	create  func() Cleanup
+	destroy Cleanup
+	deps    []any
+	changed bool
 }
 
 // Ref holds a mutable value that persists across renders without triggering re-renders.
@@ -40,35 +40,35 @@ type Ref[T any] struct {
 	Current T
 }
 
-// Hook is a single node in a Fiber's linked hook list (mirrors ReactFiberHooks.js).
-type Hook struct {
-	MemoizedState any
-	Queue         *UpdateQueue
-	Next          *Hook
+// hook is a single node in a Fiber's linked hook list (mirrors ReactFiberHooks.js).
+type hook struct {
+	memoizedState any
+	queue         *updateQueue
+	next          *hook
 }
 
-// StateUpdate is an atomic queued state mutation (supports both value & functional updaters).
-type StateUpdate struct {
-	Lane   Lanes
-	Action func(prev any) any
+// stateUpdate is an atomic queued state mutation (supports both value & functional updaters).
+type stateUpdate struct {
+	lane   Lanes
+	action func(prev any) any
 }
 
-// UpdateQueue is a mutex-protected pending update queue so SetState is 100% safe from ANY goroutine.
+// updateQueue is a mutex-protected pending update queue so SetState is 100% safe from ANY goroutine.
 // Updates remain in pending until commitRoot clears committed updates, so interrupted concurrent
 // renders never lose queued state mutations (mirrors React's baseQueue / rollback semantics).
-type UpdateQueue struct {
+type updateQueue struct {
 	mu                sync.Mutex
-	pending           []StateUpdate
+	pending           []stateUpdate
 	appliedInWIP      int
 	lastRenderedState any
 	fiber             *Fiber
 	reconciler        *Reconciler
 }
 
-// Enqueue appends an update and schedules the owning fiber on the given priority lane.
-func (q *UpdateQueue) Enqueue(lane Lanes, action func(prev any) any) {
+// enqueue appends an update and schedules the owning fiber on the given priority lane.
+func (q *updateQueue) enqueue(lane Lanes, action func(prev any) any) {
 	q.mu.Lock()
-	q.pending = append(q.pending, StateUpdate{Lane: lane, Action: action})
+	q.pending = append(q.pending, stateUpdate{lane: lane, action: action})
 	f := q.fiber
 	rec := q.reconciler
 	q.mu.Unlock()
@@ -78,7 +78,7 @@ func (q *UpdateQueue) Enqueue(lane Lanes, action func(prev any) any) {
 	}
 }
 
-func (q *UpdateQueue) peek(renderLanes Lanes) (applied []StateUpdate, skippedLanes Lanes) {
+func (q *updateQueue) peek(renderLanes Lanes) (applied []stateUpdate, skippedLanes Lanes) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.pending) == 0 {
@@ -86,17 +86,17 @@ func (q *UpdateQueue) peek(renderLanes Lanes) (applied []StateUpdate, skippedLan
 		return nil, NoLanes
 	}
 	for _, u := range q.pending {
-		if IsSubsetOfLanes(renderLanes, u.Lane) || u.Lane == NoLanes {
+		if IsSubsetOfLanes(renderLanes, u.lane) || u.lane == NoLanes {
 			applied = append(applied, u)
 		} else {
-			skippedLanes = MergeLanes(skippedLanes, u.Lane)
+			skippedLanes = MergeLanes(skippedLanes, u.lane)
 		}
 	}
 	q.appliedInWIP = len(q.pending)
 	return applied, skippedLanes
 }
 
-func (q *UpdateQueue) commit(committedLanes Lanes) {
+func (q *updateQueue) commit(committedLanes Lanes) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.pending) == 0 || q.appliedInWIP == 0 {
@@ -106,10 +106,10 @@ func (q *UpdateQueue) commit(committedLanes Lanes) {
 	if limit > len(q.pending) {
 		limit = len(q.pending)
 	}
-	remaining := make([]StateUpdate, 0, len(q.pending))
+	remaining := make([]stateUpdate, 0, len(q.pending))
 	for i := 0; i < limit; i++ {
 		u := q.pending[i]
-		if !IsSubsetOfLanes(committedLanes, u.Lane) && u.Lane != NoLanes {
+		if !IsSubsetOfLanes(committedLanes, u.lane) && u.lane != NoLanes {
 			remaining = append(remaining, u)
 		}
 	}
@@ -118,15 +118,25 @@ func (q *UpdateQueue) commit(committedLanes Lanes) {
 	q.appliedInWIP = 0
 }
 
-// RuntimeServices bridges Hooks to the runtime (window size, focus, animations, worker pool, key listeners).
+// RuntimeServices bridges Hooks to the runtime (window size, focus, animations, clock,
+// worker pool, key listeners, clipboard, capabilities, and application controls).
 type RuntimeServices interface {
 	WindowSize() term.Rect
 	SubscribeWindowSize(fn func(term.Rect)) Cleanup
 	RegisterFocus(id string, autoFocus bool) (focused bool, focusFn func(), unregister Cleanup)
+	ActiveFocusID() string
+	SetFocus(id string)
 	SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) Cleanup
 	RegisterAnimation(fn func(dt time.Duration) (keepAlive bool)) Cleanup
 	SpawnWorker(ctx context.Context, fn func(context.Context))
+	Clock() Clock
+	Capabilities() term.Capabilities
 	CopyClipboard(text string)
+	ReadClipboard() (string, bool)
+	SetTheme(th *style.Theme)
+	Theme() *style.Theme
+	SetTitle(title string)
+	ToggleDevTools()
 	Quit()
 }
 
@@ -136,13 +146,13 @@ type Ctx struct {
 	current          *Fiber
 	workInProgress   *Fiber
 	renderLanes      Lanes
-	currentHook      *Hook
-	workInProgressHk *Hook
+	currentHook      *hook
+	workInProgressHk *hook
 	isMount          bool
 	idCounter        int
 }
 
-// Services exposes runtime capabilities (such as Quit or CopyClipboard) to components.
+// Services exposes runtime capabilities (such as Quit, Clock, Theme, or CopyClipboard) to components.
 func (c *Ctx) Services() RuntimeServices {
 	if c == nil || c.reconciler == nil {
 		return nil
@@ -150,56 +160,65 @@ func (c *Ctx) Services() RuntimeServices {
 	return c.reconciler.Services
 }
 
-func (c *Ctx) nextHook() (*Hook, bool) {
+func (c *Ctx) clock() Clock {
+	if s := c.Services(); s != nil {
+		if clk := s.Clock(); clk != nil {
+			return clk
+		}
+	}
+	return RealClock()
+}
+
+func (c *Ctx) nextHook() (*hook, bool) {
 	if c.isMount {
-		hk := &Hook{}
+		hk := &hook{}
 		if c.workInProgressHk == nil {
 			c.workInProgress.MemoizedState = hk
 		} else {
-			c.workInProgressHk.Next = hk
+			c.workInProgressHk.next = hk
 		}
 		c.workInProgressHk = hk
 		return hk, true
 	}
 
-	var cur *Hook
+	var cur *hook
 	if c.currentHook == nil {
 		if c.current != nil {
 			cur = c.current.MemoizedState
 		}
 	} else {
-		cur = c.currentHook.Next
+		cur = c.currentHook.next
 	}
 	if cur == nil {
 		panic("matrix/fiber: rendered more hooks than during the previous render (hooks must be called unconditionally in the same order)")
 	}
 	c.currentHook = cur
 
-	clone := &Hook{
-		MemoizedState: cur.MemoizedState,
-		Queue:         cur.Queue,
+	clone := &hook{
+		memoizedState: cur.memoizedState,
+		queue:         cur.queue,
 	}
-	if clone.Queue != nil {
-		clone.Queue.mu.Lock()
-		clone.Queue.fiber = c.workInProgress
-		clone.Queue.mu.Unlock()
+	if clone.queue != nil {
+		clone.queue.mu.Lock()
+		clone.queue.fiber = c.workInProgress
+		clone.queue.mu.Unlock()
 	}
 	if c.workInProgressHk == nil {
 		c.workInProgress.MemoizedState = clone
 	} else {
-		c.workInProgressHk.Next = clone
+		c.workInProgressHk.next = clone
 	}
 	c.workInProgressHk = clone
 	return clone, false
 }
 
 // ThemeContext is the built-in ContextKey carrying the active *style.Theme across the component tree.
-var ThemeContext = vdom.NewContext[*style.Theme]("Theme", &style.TokyoNight)
+var ThemeContext = vdom.NewContext("Theme", &style.TokyoNight)
 
 // UseState is React's core state hook with full Go generic type safety.
 // The setter is thread-safe and may be called from event handlers, effects, or background goroutines.
 func UseState[T any](c *Ctx, initial T) (T, func(T)) {
-	val, setFn := UseStateFunc[T](c, initial)
+	val, setFn := UseStateFunc(c, initial)
 	return val, func(next T) {
 		setFn(func(_ T) T { return next })
 	}
@@ -209,17 +228,17 @@ func UseState[T any](c *Ctx, initial T) (T, func(T)) {
 func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 	hk, mounted := c.nextHook()
 	if mounted {
-		q := &UpdateQueue{
+		q := &updateQueue{
 			lastRenderedState: initial,
 			fiber:             c.workInProgress,
 			reconciler:        c.reconciler,
 		}
-		hk.MemoizedState = initial
-		hk.Queue = q
+		hk.memoizedState = initial
+		hk.queue = q
 	}
 
-	q := hk.Queue
-	state := hk.MemoizedState.(T)
+	q := hk.queue
+	state := hk.memoizedState.(T)
 
 	if !mounted {
 		updates, skipped := q.peek(c.renderLanes)
@@ -227,10 +246,10 @@ func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 			c.workInProgress.Lanes = MergeLanes(c.workInProgress.Lanes, skipped)
 		}
 		for _, u := range updates {
-			res := u.Action(state)
+			res := u.action(state)
 			state = res.(T)
 		}
-		hk.MemoizedState = state
+		hk.memoizedState = state
 		q.mu.Lock()
 		q.lastRenderedState = state
 		q.mu.Unlock()
@@ -239,7 +258,7 @@ func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 	rec := c.reconciler
 	setter := func(updater func(T) T) {
 		lane := rec.RequestUpdateLane()
-		q.Enqueue(lane, func(prev any) any {
+		q.enqueue(lane, func(prev any) any {
 			return updater(prev.(T))
 		})
 	}
@@ -248,7 +267,7 @@ func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 
 // UseReducer manages complex state transitions via a pure reducer(state, action) function.
 func UseReducer[S, A any](c *Ctx, reducer func(S, A) S, initial S) (S, func(A)) {
-	state, setFn := UseStateFunc[S](c, initial)
+	state, setFn := UseStateFunc(c, initial)
 	dispatch := func(action A) {
 		setFn(func(prev S) S {
 			return reducer(prev, action)
@@ -262,10 +281,10 @@ func UseRef[T any](c *Ctx, initial T) *Ref[T] {
 	hk, mounted := c.nextHook()
 	if mounted {
 		r := &Ref[T]{Current: initial}
-		hk.MemoizedState = r
+		hk.memoizedState = r
 		return r
 	}
-	return hk.MemoizedState.(*Ref[T])
+	return hk.memoizedState.(*Ref[T])
 }
 
 type memoState[T any] struct {
@@ -278,15 +297,15 @@ func UseMemo[T any](c *Ctx, compute func() T, deps ...any) T {
 	hk, mounted := c.nextHook()
 	if mounted {
 		val := compute()
-		hk.MemoizedState = &memoState[T]{value: val, deps: cloneDeps(deps)}
+		hk.memoizedState = &memoState[T]{value: val, deps: cloneDeps(deps)}
 		return val
 	}
-	prev := hk.MemoizedState.(*memoState[T])
+	prev := hk.memoizedState.(*memoState[T])
 	if len(deps) > 0 && depsEqual(prev.deps, deps) {
 		return prev.value
 	}
 	val := compute()
-	hk.MemoizedState = &memoState[T]{value: val, deps: cloneDeps(deps)}
+	hk.memoizedState = &memoState[T]{value: val, deps: cloneDeps(deps)}
 	return val
 }
 
@@ -296,41 +315,41 @@ func UseCallback[F any](c *Ctx, fn F, deps ...any) F {
 }
 
 // UseEffect schedules a side effect to run asynchronously AFTER paint (never blocks the UI frame!).
-// Passing no deps runs on every render; pass a sentinel like nil or []any{}? In Go, pass `matrix.OnMount` (struct{}{}) for mount-only!
+// Passing no deps runs on every render; pass matrix.OnMount for mount-only effects.
 func UseEffect(c *Ctx, create func() Cleanup, deps ...any) {
-	pushEffect(c, EffectPassive, create, deps)
+	pushEffect(c, effectPassive, create, deps)
 }
 
 // UseLayoutEffect schedules a synchronous side effect during the commit phase before paint.
 func UseLayoutEffect(c *Ctx, create func() Cleanup, deps ...any) {
-	pushEffect(c, EffectLayout, create, deps)
+	pushEffect(c, effectLayout, create, deps)
 }
 
 // OnMount is a convenient single-dependency sentinel to run UseEffect/UseMemo only once on mount.
 var OnMount = struct{ mountOnly bool }{mountOnly: true}
 
-func pushEffect(c *Ctx, kind EffectKind, create func() Cleanup, deps []any) {
+func pushEffect(c *Ctx, kind effectKind, create func() Cleanup, deps []any) {
 	hk, mounted := c.nextHook()
-	var prevEff *Effect
-	if !mounted && hk.MemoizedState != nil {
-		prevEff = hk.MemoizedState.(*Effect)
+	var prevEff *effect
+	if !mounted && hk.memoizedState != nil {
+		prevEff = hk.memoizedState.(*effect)
 	}
 
-	changed := mounted || len(deps) == 0 || !depsEqual(prevEff.Deps, deps)
-	eff := &Effect{
-		Kind:    kind,
-		Create:  create,
-		Deps:    cloneDeps(deps),
-		Changed: changed,
+	changed := mounted || len(deps) == 0 || !depsEqual(prevEff.deps, deps)
+	eff := &effect{
+		kind:    kind,
+		create:  create,
+		deps:    cloneDeps(deps),
+		changed: changed,
 	}
 	if prevEff != nil {
-		eff.Destroy = prevEff.Destroy
+		eff.destroy = prevEff.destroy
 	}
-	hk.MemoizedState = eff
+	hk.memoizedState = eff
 
 	if changed {
 		c.workInProgress.Effects = append(c.workInProgress.Effects, eff)
-		if kind == EffectPassive {
+		if kind == effectPassive {
 			c.workInProgress.Flags |= Passive
 		} else {
 			c.workInProgress.Flags |= Layout
@@ -407,10 +426,95 @@ func UseId(c *Ctx) string {
 	if mounted {
 		c.idCounter++
 		id := fmt.Sprintf(":r%d-%d:", c.workInProgress.ID, c.idCounter)
-		hk.MemoizedState = id
+		hk.memoizedState = id
 		return id
 	}
-	return hk.MemoizedState.(string)
+	return hk.memoizedState.(string)
+}
+
+type syncStoreState[T any] struct {
+	mu          sync.Mutex
+	value       T
+	getSnapshot func() T
+	equal       func(a, b T) bool
+}
+
+// UseSyncExternalStore subscribes a component to an external mutable store with
+// zero-tearing semantics (React 18 useSyncExternalStore).
+//
+// subscribe must invoke onStoreChange whenever the external store mutates and return
+// a Cleanup that unsubscribes. getSnapshot must return the current immutable snapshot
+// and be safe to call concurrently. Pass optional deps if the backing store instance
+// can swap across renders (omitting deps subscribes once on mount).
+func UseSyncExternalStore[T any](
+	c *Ctx,
+	subscribe func(onStoreChange func()) Cleanup,
+	getSnapshot func() T,
+	deps ...any,
+) T {
+	return UseSyncExternalStoreWithEqual(c, subscribe, getSnapshot, nil, deps...)
+}
+
+// UseSyncExternalStoreWithEqual is like UseSyncExternalStore but uses a custom
+// equality predicate to avoid reflection overhead on non-comparable snapshot types.
+func UseSyncExternalStoreWithEqual[T any](
+	c *Ctx,
+	subscribe func(onStoreChange func()) Cleanup,
+	getSnapshot func() T,
+	equal func(a, b T) bool,
+	deps ...any,
+) T {
+	value := getSnapshot()
+	_, forceUpdate := UseStateFunc(c, uint64(0))
+	stRef := UseRef(c, (*syncStoreState[T])(nil))
+	if stRef.Current == nil {
+		stRef.Current = &syncStoreState[T]{}
+	}
+	st := stRef.Current
+	st.mu.Lock()
+	st.value = value
+	st.getSnapshot = getSnapshot
+	st.equal = equal
+	st.mu.Unlock()
+
+	effDeps := deps
+	if len(effDeps) == 0 {
+		effDeps = []any{OnMount}
+	}
+
+	UseLayoutEffect(c, func() Cleanup {
+		if subscribe == nil {
+			return nil
+		}
+		check := func() {
+			st.mu.Lock()
+			snapFn := st.getSnapshot
+			eqFn := st.equal
+			prev := st.value
+			st.mu.Unlock()
+
+			if snapFn == nil {
+				return
+			}
+			next := snapFn()
+			same := false
+			if eqFn != nil {
+				same = eqFn(prev, next)
+			} else {
+				same = valuesEqual(prev, next)
+			}
+			if !same {
+				forceUpdate(func(n uint64) uint64 { return n + 1 })
+			}
+		}
+
+		unsub := subscribe(check)
+		// Catch any mutation that occurred between render and subscribe.
+		check()
+		return unsub
+	}, effDeps...)
+
+	return value
 }
 
 // AsyncState represents the status of a background goroutine managed by UseAsync.
@@ -463,19 +567,6 @@ func UseAsync[T any](c *Ctx, task func(context.Context) (T, error), deps ...any)
 		Loading: state.loading,
 		Reload:  func() { setRev(rev + 1) },
 	}
-}
-
-// suspensePending is an internal sentinel panic caught by the nearest Suspense boundary.
-type suspensePending struct{}
-
-// UseSuspenseResource integrates UseAsync with React-style Suspense boundaries:
-// while loading, it yields to the nearest ancestor Suspense fallback!
-func UseSuspenseResource[T any](c *Ctx, task func(context.Context) (T, error), deps ...any) (T, error) {
-	res := UseAsync(c, task, deps...)
-	if res.Loading {
-		panic(suspensePending{})
-	}
-	return res.Data, res.Err
 }
 
 // UseStream subscribes to a Go channel off the UI thread with automatic frame coalescing,
@@ -536,39 +627,163 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 	return state.val, state.ok
 }
 
-// UseInterval runs fn periodically off the UI thread with automatic cleanup.
+// UseInterval runs fn periodically via the runtime Clock (real OS ticker in production,
+// deterministic FakeClock in tests) with automatic cleanup on unmount or interval change.
 func UseInterval(c *Ctx, d time.Duration, fn func()) {
 	fnSlot := UseRef(c, &atomic.Pointer[func()]{})
 	fnCopy := fn
 	fnSlot.Current.Store(&fnCopy)
-	services := c.Services()
+	clk := c.clock()
 
 	UseEffect(c, func() Cleanup {
 		if d <= 0 {
 			return nil
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		run := func(runCtx context.Context) {
-			ticker := time.NewTicker(d)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-runCtx.Done():
-					return
-				case <-ticker.C:
-					if fp := fnSlot.Current.Load(); fp != nil && *fp != nil {
-						(*fp)()
-					}
-				}
+		return clk.Every(d, func() {
+			if fp := fnSlot.Current.Load(); fp != nil && *fp != nil {
+				(*fp)()
+			}
+		})
+	}, d, clk)
+}
+
+// UseDebounce returns a debounced copy of value that only updates after delay
+// has elapsed without value changing. Backed by the runtime Clock so it runs
+// deterministically under FakeClock in tests and cleans up cleanly on unmount.
+func UseDebounce[T any](c *Ctx, value T, delay time.Duration) T {
+	debounced, setDebounced := UseState(c, value)
+	clk := c.clock()
+
+	UseEffect(c, func() Cleanup {
+		if valuesEqual(debounced, value) {
+			return nil
+		}
+		if delay <= 0 {
+			setDebounced(value)
+			return nil
+		}
+		target := value
+		return clk.AfterFunc(delay, func() {
+			setDebounced(target)
+		})
+	}, value, delay, clk)
+
+	if delay <= 0 {
+		return value
+	}
+	return debounced
+}
+
+type throttleState[T any] struct {
+	mu       sync.Mutex
+	lastEmit time.Time
+	hasEmit  bool
+	emitted  T
+	latest   T
+	stop     Cleanup
+}
+
+// UseThrottle returns a throttled copy of value that updates at most once per
+// interval using leading + trailing edge semantics (the final settled value is
+// never lost). Backed by the runtime Clock for deterministic testing.
+func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
+	throttled, setThrottled := UseState(c, value)
+	clk := c.clock()
+	stRef := UseRef(c, (*throttleState[T])(nil))
+	if stRef.Current == nil {
+		stRef.Current = &throttleState[T]{
+			lastEmit: clk.Now(),
+			hasEmit:  true,
+			emitted:  value,
+			latest:   value,
+		}
+	}
+	st := stRef.Current
+
+	// Cancel any pending trailing timer on unmount or when interval/clock changes.
+	UseEffect(c, func() Cleanup {
+		return func() {
+			st.mu.Lock()
+			stop := st.stop
+			st.stop = nil
+			st.mu.Unlock()
+			if stop != nil {
+				stop()
 			}
 		}
-		if services != nil {
-			services.SpawnWorker(ctx, run)
-		} else {
-			go run(ctx)
+	}, interval, clk)
+
+	UseEffect(c, func() Cleanup {
+		st.mu.Lock()
+		st.latest = value
+		if interval <= 0 {
+			stop := st.stop
+			st.stop = nil
+			changed := !valuesEqual(st.emitted, value)
+			if changed {
+				st.emitted = value
+				st.lastEmit = clk.Now()
+				st.hasEmit = true
+			}
+			st.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			if changed {
+				setThrottled(value)
+			}
+			return nil
 		}
-		return func() { cancel() }
-	}, d)
+
+		now := clk.Now()
+		elapsed := now.Sub(st.lastEmit)
+		if !st.hasEmit || elapsed >= interval {
+			stop := st.stop
+			st.stop = nil
+			changed := !valuesEqual(st.emitted, value)
+			if changed {
+				st.emitted = value
+				st.lastEmit = now
+				st.hasEmit = true
+			}
+			st.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			if changed {
+				setThrottled(value)
+			}
+			return nil
+		}
+
+		// Within throttle window: ensure a single trailing timer is armed for the
+		// remainder of the window without resetting an already-armed deadline.
+		if !valuesEqual(st.emitted, value) && st.stop == nil {
+			remaining := interval - elapsed
+			st.stop = clk.AfterFunc(remaining, func() {
+				st.mu.Lock()
+				st.stop = nil
+				latest := st.latest
+				changed := !valuesEqual(st.emitted, latest)
+				if changed {
+					st.emitted = latest
+					st.lastEmit = clk.Now()
+					st.hasEmit = true
+				}
+				st.mu.Unlock()
+				if changed {
+					setThrottled(latest)
+				}
+			})
+		}
+		st.mu.Unlock()
+		return nil
+	}, value, interval, clk)
+
+	if interval <= 0 {
+		return value
+	}
+	return throttled
 }
 
 // UseSpring animates a float64 smoothly toward target using damped spring physics at 60fps,
@@ -580,7 +795,7 @@ func UseSpring(c *Ctx, target float64, cfg anim.SpringConfig) float64 {
 	springRef.Current.Config = cfg
 	services := c.Services()
 
-	UseEffect(c, func() Cleanup {
+	UseLayoutEffect(c, func() Cleanup {
 		if services == nil || springRef.Current.IsSettled() {
 			return nil
 		}
@@ -611,6 +826,101 @@ func UseWindowSize(c *Ctx) term.Rect {
 		})
 	}, OnMount)
 	return size
+}
+
+// Orientation classifies terminal viewport aspect orientation for MediaQuery.
+type Orientation uint8
+
+const (
+	OrientationAny       Orientation = iota
+	OrientationLandscape             // Width >= Height
+	OrientationPortrait              // Height > Width
+)
+
+// MediaQuery describes responsive terminal viewport and capability breakpoints.
+// Zero-valued numeric fields are unconstrained.
+type MediaQuery struct {
+	MinWidth         int
+	MaxWidth         int
+	MinHeight        int
+	MaxHeight        int
+	Orientation      Orientation
+	RequireColor     bool
+	RequireTrueColor bool
+}
+
+// Matches reports whether viewport r and terminal capabilities caps satisfy q.
+func (q MediaQuery) Matches(r term.Rect, caps term.Capabilities) bool {
+	if q.MinWidth > 0 && r.W < q.MinWidth {
+		return false
+	}
+	if q.MaxWidth > 0 && r.W > q.MaxWidth {
+		return false
+	}
+	if q.MinHeight > 0 && r.H < q.MinHeight {
+		return false
+	}
+	if q.MaxHeight > 0 && r.H > q.MaxHeight {
+		return false
+	}
+	switch q.Orientation {
+	case OrientationLandscape:
+		if r.W < r.H {
+			return false
+		}
+	case OrientationPortrait:
+		if r.H <= r.W {
+			return false
+		}
+	}
+	if q.RequireColor && caps.ColorProfile == style.ProfileNone {
+		return false
+	}
+	if q.RequireTrueColor && caps.ColorProfile != style.ProfileTrueColor {
+		return false
+	}
+	return true
+}
+
+// UseMediaQuery evaluates a responsive terminal MediaQuery and ONLY re-renders
+// the component when the boolean match result actually flips across a breakpoint.
+func UseMediaQuery(c *Ctx, query MediaQuery) bool {
+	services := c.Services()
+	eval := func(r term.Rect) bool {
+		var caps term.Capabilities
+		if services != nil {
+			caps = services.Capabilities()
+		}
+		return query.Matches(r, caps)
+	}
+
+	curSize := term.Rect{W: 80, H: 24}
+	if services != nil {
+		curSize = services.WindowSize()
+	}
+	liveMatch := eval(curSize)
+	_, setMatched := UseState(c, liveMatch)
+	lastRef := UseRef(c, liveMatch)
+	lastRef.Current = liveMatch
+
+	UseLayoutEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
+		}
+		if cur := eval(services.WindowSize()); cur != lastRef.Current {
+			lastRef.Current = cur
+			setMatched(cur)
+		}
+		return services.SubscribeWindowSize(func(r term.Rect) {
+			next := eval(r)
+			if next != lastRef.Current {
+				lastRef.Current = next
+				setMatched(next)
+			}
+		})
+	}, query)
+
+	return liveMatch
 }
 
 // FocusOpts configures a component's participation in the Tab / spatial focus ring.
@@ -652,11 +962,12 @@ func UseKey(c *Ctx, fn func(*layout.SyntheticKeyEvent)) {
 }
 
 // UseScopedKey subscribes to keyboard events either globally or only when scopeID is focused.
+// Registered synchronously on commit (UseLayoutEffect) so overlays and modals intercept keys immediately.
 func UseScopedKey(c *Ctx, scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) {
 	fnRef := UseRef(c, fn)
 	fnRef.Current = fn
 	services := c.Services()
-	UseEffect(c, func() Cleanup {
+	UseLayoutEffect(c, func() Cleanup {
 		if services == nil {
 			return nil
 		}
@@ -679,6 +990,106 @@ func UseMeasure(c *Ctx) (func(term.Rect), term.Rect) {
 		}
 	}
 	return onLayout, rect
+}
+
+// ClipboardHandle provides terminal clipboard write (OSC 52) and session/test read access.
+type ClipboardHandle struct {
+	// Text holds the most recently copied or read clipboard string tracked by this hook.
+	Text string
+	// Copy writes text to the host terminal clipboard (OSC 52 on TTY, MemoryTerminal in tests).
+	Copy func(text string)
+	// Read returns the current clipboard contents when supported by the terminal backend
+	// or the last text copied during this session.
+	Read func() (string, bool)
+}
+
+// UseClipboard exposes terminal clipboard operations to components.
+func UseClipboard(c *Ctx) ClipboardHandle {
+	services := c.Services()
+	initial := ""
+	if services != nil {
+		if txt, ok := services.ReadClipboard(); ok {
+			initial = txt
+		}
+	}
+	text, setText := UseState(c, initial)
+
+	copyFn := func(s string) {
+		if services != nil {
+			services.CopyClipboard(s)
+		}
+		setText(s)
+	}
+	readFn := func() (string, bool) {
+		if services != nil {
+			if txt, ok := services.ReadClipboard(); ok {
+				return txt, true
+			}
+		}
+		if text != "" {
+			return text, true
+		}
+		return "", false
+	}
+
+	return ClipboardHandle{
+		Text: text,
+		Copy: copyFn,
+		Read: readFn,
+	}
+}
+
+// AppHandle provides ergonomic access to application-level runtime controls from any component.
+type AppHandle struct {
+	Quit           func()
+	SetTheme       func(*style.Theme)
+	Theme          func() *style.Theme
+	SetTitle       func(string)
+	ToggleDevTools func()
+	Capabilities   func() term.Capabilities
+}
+
+// UseApp returns an AppHandle wired to the active runtime Engine, allowing components
+// to quit, switch themes, set the window title, or toggle DevTools without threading
+// *runtime.Engine pointers through props.
+func UseApp(c *Ctx) AppHandle {
+	services := c.Services()
+	return AppHandle{
+		Quit: func() {
+			if services != nil {
+				services.Quit()
+			}
+		},
+		SetTheme: func(th *style.Theme) {
+			if services != nil {
+				services.SetTheme(th)
+			}
+		},
+		Theme: func() *style.Theme {
+			if services != nil {
+				if th := services.Theme(); th != nil {
+					return th
+				}
+			}
+			return &style.TokyoNight
+		},
+		SetTitle: func(title string) {
+			if services != nil {
+				services.SetTitle(title)
+			}
+		},
+		ToggleDevTools: func() {
+			if services != nil {
+				services.ToggleDevTools()
+			}
+		},
+		Capabilities: func() term.Capabilities {
+			if services != nil {
+				return services.Capabilities()
+			}
+			return term.Capabilities{}
+		},
+	}
 }
 
 func cloneDeps(deps []any) []any {

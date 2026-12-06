@@ -66,9 +66,9 @@ func tabsComponent(c *matrix.Ctx, p TabsProps) matrix.Node {
 			},
 			matrix.Box(
 				matrix.HostProps{Style: style.Style{Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
-				matrix.Text(label, style.Style{FG: fg, Attrs: attrs}),
+				matrix.Text(label, style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapNone, NoShrink: true}),
 			),
-			matrix.Text(indLine, style.Style{FG: indColor, Height: style.Cells(1)}),
+			matrix.Text(indLine, style.Style{FG: indColor, Height: style.Cells(1), TextWrap: style.WrapNone, NoShrink: true}),
 		).WithKey("tab-"+it.ID))
 	}
 	return matrix.Row(
@@ -471,10 +471,13 @@ type SelectProps struct {
 	Options  []SelectOption
 	Value    string
 	FocusID  string
+	TestID   string
 	OnChange func(value string)
 }
 
 // Select renders a clean dropdown button that opens a floating Portal menu.
+// Opening pre-highlights the current Value; supports Up/Down/Enter/Esc, mouse wheel
+// scrolling to move selection, and pointer hover/click.
 func Select(props SelectProps) matrix.Node {
 	return matrix.FC(selectComponent, props)
 }
@@ -484,44 +487,162 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
 	open, setOpen := matrix.UseState(c, false)
 	idx, setIdx := matrix.UseState(c, 0)
+	scrollTop, setScrollTop := matrix.UseState(c, 0)
 
+	const maxVisible = 10
+
+	selectedOptionIdx := 0
 	currentLabel := p.Value
-	for _, opt := range p.Options {
+	for i, opt := range p.Options {
 		if opt.Value == p.Value {
 			currentLabel = opt.Label
+			selectedOptionIdx = i
 			break
 		}
 	}
 
+	visibleCount := min(maxVisible, len(p.Options))
+	maxScroll := max(0, len(p.Options)-maxVisible)
+	if idx >= len(p.Options) {
+		idx = max(0, len(p.Options)-1)
+	}
+	if scrollTop > maxScroll {
+		scrollTop = maxScroll
+	}
+	if scrollTop < 0 {
+		scrollTop = 0
+	}
+
+	syncScrollForIdx := func(nextIdx int) {
+		if nextIdx < scrollTop {
+			setScrollTop(nextIdx)
+		} else if visibleCount > 0 && nextIdx >= scrollTop+visibleCount {
+			setScrollTop(nextIdx - visibleCount + 1)
+		}
+	}
+
+	moveIdx := func(next int) {
+		if len(p.Options) == 0 {
+			return
+		}
+		next = max(0, min(len(p.Options)-1, next))
+		setIdx(next)
+		syncScrollForIdx(next)
+	}
+
+	openMenu := func() {
+		startIdx := selectedOptionIdx
+		setIdx(startIdx)
+		if startIdx >= maxVisible {
+			setScrollTop(min(maxScroll, startIdx-maxVisible+1))
+		} else {
+			setScrollTop(0)
+		}
+		setOpen(true)
+	}
+
+	commitIdx := func(targetIdx int) {
+		if targetIdx >= 0 && targetIdx < len(p.Options) && p.OnChange != nil {
+			p.OnChange(p.Options[targetIdx].Value)
+		}
+		setOpen(false)
+	}
+
+	// Capture navigation keys globally while the dropdown Portal is open so keyboard + wheel
+	// selection + Enter work seamlessly regardless of how the dropdown was opened.
+	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
+		if !open {
+			return
+		}
+		switch ev.Key {
+		case term.KeyEscape:
+			ev.StopPropagation()
+			setOpen(false)
+		case term.KeyUp:
+			ev.StopPropagation()
+			moveIdx(idx - 1)
+		case term.KeyDown:
+			ev.StopPropagation()
+			moveIdx(idx + 1)
+		case term.KeyPageUp:
+			ev.StopPropagation()
+			moveIdx(idx - maxVisible)
+		case term.KeyPageDown:
+			ev.StopPropagation()
+			moveIdx(idx + maxVisible)
+		case term.KeyHome:
+			ev.StopPropagation()
+			moveIdx(0)
+		case term.KeyEnd:
+			ev.StopPropagation()
+			moveIdx(len(p.Options) - 1)
+		case term.KeyEnter, term.KeySpace:
+			ev.StopPropagation()
+			commitIdx(idx)
+		}
+	})
+
 	var popup matrix.Node
 	if open {
-		items := make([]matrix.Node, 0, len(p.Options))
-		for i, opt := range p.Options {
-			o := opt
-			selected := i == idx || o.Value == p.Value
+		endIdx := min(len(p.Options), scrollTop+maxVisible)
+		items := make([]matrix.Node, 0, max(0, endIdx-scrollTop))
+		for i := scrollTop; i < endIdx; i++ {
+			optIdx := i
+			o := p.Options[optIdx]
+			isCurrent := o.Value == p.Value
+			isHighlighted := optIdx == idx
 			bg := style.NoColor
 			fg := th.TextPrimary
-			if i == idx {
+			attrs := style.AttrNone
+			if isHighlighted {
 				bg = th.SelectionBG
 				fg = th.SelectionFG
-			} else if selected {
+				attrs = style.AttrBold
+			} else if isCurrent {
 				fg = th.Accent
 			}
-			items = append(items, matrix.Box(
+			marker := "  "
+			if isCurrent {
+				marker = "✓ "
+			}
+			items = append(items, matrix.Row(
 				matrix.HostProps{
-					Style: style.Style{BG: bg, Height: style.Cells(1), Padding: style.PadXY(1, 0)},
+					Style: style.Style{BG: bg, Height: style.Cells(1), Padding: style.PadXY(1, 0), NoShrink: true},
 					Handlers: matrix.EventHandlers{
+						OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
+							if idx != optIdx {
+								setIdx(optIdx)
+							}
+						},
+						OnMouseMove: func(_ *matrix.SyntheticMouseEvent) {
+							if idx != optIdx {
+								setIdx(optIdx)
+							}
+						},
 						OnClick: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
-							if p.OnChange != nil {
-								p.OnChange(o.Value)
-							}
-							setOpen(false)
+							commitIdx(optIdx)
 						},
 					},
 				},
-				matrix.Text(o.Label, style.Style{FG: fg}),
-			).WithKey(fmt.Sprintf("sel-%d", i)))
+				matrix.Text(marker, style.Style{FG: func() style.Color {
+					if isHighlighted {
+						return th.SelectionFG
+					}
+					return th.Accent
+				}(), TextWrap: style.WrapNone, NoShrink: true}),
+				matrix.Text(o.Label, style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapTruncate}),
+			).WithKey(fmt.Sprintf("sel-%d", optIdx)))
+		}
+		var sb matrix.Node
+		if len(p.Options) > maxVisible {
+			sb = Scrollbar(ScrollbarProps{
+				Offset:   scrollTop,
+				Visible:  maxVisible,
+				Total:    len(p.Options),
+				Focused:  true,
+				OnScroll: setScrollTop,
+			})
 		}
 		popup = matrix.Portal(
 			matrix.PortalProps{ZIndex: 400, FocusTrap: true},
@@ -536,12 +657,21 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 					},
 					Handlers: matrix.EventHandlers{
 						OnClick: func(_ *matrix.SyntheticMouseEvent) { setOpen(false) },
+						OnWheel: func(ev *matrix.SyntheticMouseEvent) {
+							ev.StopPropagation()
+							if ev.Action == term.MouseWheelUp {
+								moveIdx(idx - 1)
+							} else if ev.Action == term.MouseWheelDown {
+								moveIdx(idx + 1)
+							}
+						},
 					},
 				},
 				matrix.Box(
 					matrix.HostProps{
+						TestID: "select-popup",
 						Style: style.Style{
-							Width:       style.Cells(36),
+							Width:       style.Cells(40),
 							BG:          th.SurfaceOverlay,
 							Border:      th.BorderPreset,
 							BorderColor: th.BorderFocused,
@@ -550,8 +680,23 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 							ShadowColor: th.Shadow,
 							Padding:     style.PadXY(1, 1),
 						},
+						Handlers: matrix.EventHandlers{
+							OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
+							OnWheel: func(ev *matrix.SyntheticMouseEvent) {
+								ev.StopPropagation()
+								if ev.Action == term.MouseWheelUp {
+									moveIdx(idx - 1)
+								} else if ev.Action == term.MouseWheelDown {
+									moveIdx(idx + 1)
+								}
+							},
+						},
 					},
-					items...,
+					matrix.Row(
+						matrix.HostProps{Style: style.Style{Height: style.Cells(max(1, visibleCount)), NoShrink: true}},
+						matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}}, items...),
+						sb,
+					),
 				),
 			),
 		)
@@ -562,6 +707,7 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 			matrix.HostProps{
 				FocusID:   focus.ID,
 				Focusable: true,
+				TestID:    p.TestID,
 				Style: style.Style{
 					BG:     th.SurfaceElevated,
 					Border: th.BorderPreset,
@@ -579,38 +725,22 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 				Handlers: matrix.EventHandlers{
 					OnClick: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()
-						setOpen(!open)
+						if open {
+							setOpen(false)
+						} else {
+							openMenu()
+						}
 					},
 					OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
-						if !open {
-							if ev.Key == term.KeyEnter || ev.Key == term.KeySpace {
-								ev.StopPropagation()
-								setOpen(true)
-							}
-							return
-						}
-						switch ev.Key {
-						case term.KeyEscape:
+						if !open && (ev.Key == term.KeyEnter || ev.Key == term.KeySpace) {
 							ev.StopPropagation()
-							setOpen(false)
-						case term.KeyUp:
-							ev.StopPropagation()
-							setIdx(max(0, idx-1))
-						case term.KeyDown:
-							ev.StopPropagation()
-							setIdx(min(len(p.Options)-1, idx+1))
-						case term.KeyEnter:
-							ev.StopPropagation()
-							if idx >= 0 && idx < len(p.Options) && p.OnChange != nil {
-								p.OnChange(p.Options[idx].Value)
-							}
-							setOpen(false)
+							openMenu()
 						}
 					},
 				},
 			},
-			matrix.Text(currentLabel, style.Style{FG: th.TextPrimary}),
-			matrix.Text("▾", style.Style{FG: th.Accent}),
+			matrix.Text(currentLabel, style.Style{FG: th.TextPrimary, TextWrap: style.WrapTruncate}),
+			matrix.Text("▾", style.Style{FG: th.Accent, TextWrap: style.WrapNone, NoShrink: true}),
 		),
 		popup,
 	)

@@ -13,6 +13,7 @@ type MemoryTerminal struct {
 	mu        sync.Mutex
 	w, h      int
 	profile   style.ColorProfile
+	caps      Capabilities
 	inCh      chan []byte
 	resizeCh  chan ResizeEvent
 	outBuf    bytes.Buffer
@@ -24,9 +25,17 @@ type MemoryTerminal struct {
 // NewMemoryTerminal creates a virtual terminal of size w x h.
 func NewMemoryTerminal(w, h int) *MemoryTerminal {
 	return &MemoryTerminal{
-		w:        w,
-		h:        h,
-		profile:  style.ProfileTrueColor,
+		w:       w,
+		h:       h,
+		profile: style.ProfileTrueColor,
+		caps: Capabilities{
+			ColorProfile:  style.ProfileTrueColor,
+			SyncOutput:    true,
+			KittyKeyboard: true,
+			MouseSGR:      true,
+			OSC52:         true,
+			OSC8:          true,
+		},
 		inCh:     make(chan []byte, 256),
 		resizeCh: make(chan ResizeEvent, 16),
 	}
@@ -85,8 +94,27 @@ func (m *MemoryTerminal) ResetOutput() {
 	m.outBuf.Reset()
 }
 
-func (m *MemoryTerminal) ResizeCh() <-chan ResizeEvent     { return m.resizeCh }
-func (m *MemoryTerminal) ColorProfile() style.ColorProfile { return m.profile }
+func (m *MemoryTerminal) ResizeCh() <-chan ResizeEvent { return m.resizeCh }
+func (m *MemoryTerminal) ColorProfile() style.ColorProfile {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.profile
+}
+
+// Capabilities returns the simulated terminal capability set.
+func (m *MemoryTerminal) Capabilities() Capabilities {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.caps
+}
+
+// SetCapabilities updates the simulated terminal capabilities and color profile.
+func (m *MemoryTerminal) SetCapabilities(caps Capabilities) {
+	m.mu.Lock()
+	m.caps = caps
+	m.profile = caps.ColorProfile
+	m.mu.Unlock()
+}
 
 func (m *MemoryTerminal) SetTitle(title string) error {
 	m.mu.Lock()

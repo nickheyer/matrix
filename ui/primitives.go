@@ -118,13 +118,15 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 			Focusable: !props.Disabled,
 			TestID:    props.TestID,
 			Style: style.Style{
-				BG:          bg,
-				FG:          fg,
-				Padding:     style.PadXY(2, 0),
-				Height:      style.Cells(1),
-				BorderColor: borderColor,
-				NoShrink:    true,
-				AlignItems:  style.AlignCenter,
+				BG:           bg,
+				FG:           fg,
+				Padding:      style.PadXY(2, 0),
+				Height:       style.Cells(1),
+				BorderColor:  borderColor,
+				NoShrink:     true,
+				AlignItems:   style.AlignCenter,
+				AlignSelf:    style.AlignStart,
+				HasAlignSelf: true,
 			},
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
@@ -142,8 +144,10 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 			},
 		},
 		matrix.Text(label, style.Style{
-			FG:    fg,
-			Attrs: attrs,
+			FG:       fg,
+			Attrs:    attrs,
+			TextWrap: style.WrapNone,
+			NoShrink: true,
 		}),
 	)
 }
@@ -178,13 +182,15 @@ func badgeComponent(c *matrix.Ctx, p BadgeProps) matrix.Node {
 	return matrix.Box(
 		matrix.HostProps{
 			Style: style.Style{
-				BG:       bg,
-				Padding:  style.PadXY(1, 0),
-				Height:   style.Cells(1),
-				NoShrink: true,
+				BG:           bg,
+				Padding:      style.PadXY(1, 0),
+				Height:       style.Cells(1),
+				NoShrink:     true,
+				AlignSelf:    style.AlignStart,
+				HasAlignSelf: true,
 			},
 		},
-		matrix.Text(p.Label, style.Style{FG: fg, Attrs: style.AttrBold}),
+		matrix.Text(p.Label, style.Style{FG: fg, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
 	)
 }
 
@@ -194,9 +200,11 @@ type CheckboxProps struct {
 	Checked  bool
 	OnChange func(bool)
 	FocusID  string
+	TestID   string
 }
 
-// Checkbox renders a focusable, clickable checkbox control.
+// Checkbox renders a focusable, clickable checkbox control whose hit target hugs the
+// indicator and label (DOM inline-flex behavior rather than stretching across empty row space).
 func Checkbox(props CheckboxProps) matrix.Node {
 	return matrix.FC(checkboxComponent, props)
 }
@@ -209,11 +217,17 @@ func checkboxComponent(c *matrix.Ctx, p CheckboxProps) matrix.Node {
 			p.OnChange(!p.Checked)
 		}
 	}
-	glyph := "☐"
-	glyphColor := th.TextMuted
+	boxText := "[ ]"
+	boxFG := th.TextMuted
+	boxBG := th.SurfaceElevated
 	if p.Checked {
-		glyph = "☑"
-		glyphColor = th.Accent
+		boxText = "[✓]"
+		boxFG = th.TextInverse
+		boxBG = th.Accent
+	}
+	if focus.Focused && !p.Checked {
+		boxFG = th.Accent
+		boxBG = th.SurfaceHover
 	}
 	labelColor := th.TextPrimary
 	if focus.Focused {
@@ -223,7 +237,14 @@ func checkboxComponent(c *matrix.Ctx, p CheckboxProps) matrix.Node {
 		matrix.HostProps{
 			FocusID:   focus.ID,
 			Focusable: true,
-			Style:     style.Style{Gap: 1, Height: style.Cells(1), NoShrink: true},
+			TestID:    p.TestID,
+			Style: style.Style{
+				Gap:          1,
+				Height:       style.Cells(1),
+				NoShrink:     true,
+				AlignSelf:    style.AlignStart,
+				HasAlignSelf: true,
+			},
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
@@ -237,8 +258,11 @@ func checkboxComponent(c *matrix.Ctx, p CheckboxProps) matrix.Node {
 				},
 			},
 		},
-		matrix.Text(glyph, style.Style{FG: glyphColor, Attrs: style.AttrBold}),
-		matrix.Text(p.Label, style.Style{FG: labelColor}),
+		matrix.Box(
+			matrix.HostProps{Style: style.Style{BG: boxBG, Height: style.Cells(1), NoShrink: true}},
+			matrix.Text(boxText, style.Style{FG: boxFG, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
+		),
+		matrix.Text(p.Label, style.Style{FG: labelColor, TextWrap: style.WrapNone, NoShrink: true}),
 	)
 }
 
@@ -248,9 +272,10 @@ type ToggleProps struct {
 	Value    bool
 	OnChange func(bool)
 	FocusID  string
+	TestID   string
 }
 
-// Toggle renders a modern switch control.
+// Toggle renders a modern switch control whose hit target hugs the pill and label.
 func Toggle(props ToggleProps) matrix.Node {
 	return matrix.FC(toggleComponent, props)
 }
@@ -275,7 +300,14 @@ func toggleComponent(c *matrix.Ctx, p ToggleProps) matrix.Node {
 		matrix.HostProps{
 			FocusID:   focus.ID,
 			Focusable: true,
-			Style:     style.Style{Gap: 1, Height: style.Cells(1), NoShrink: true},
+			TestID:    p.TestID,
+			Style: style.Style{
+				Gap:          1,
+				Height:       style.Cells(1),
+				NoShrink:     true,
+				AlignSelf:    style.AlignStart,
+				HasAlignSelf: true,
+			},
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
@@ -290,15 +322,15 @@ func toggleComponent(c *matrix.Ctx, p ToggleProps) matrix.Node {
 			},
 		},
 		matrix.Box(
-			matrix.HostProps{Style: style.Style{BG: trackBG, Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
-			matrix.Text(track, style.Style{FG: trackFG, Attrs: style.AttrBold}),
+			matrix.HostProps{Style: style.Style{BG: trackBG, Padding: style.PadXY(1, 0), Height: style.Cells(1), NoShrink: true}},
+			matrix.Text(track, style.Style{FG: trackFG, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
 		),
 		matrix.Text(p.Label, style.Style{FG: func() style.Color {
 			if focus.Focused {
 				return th.Accent
 			}
 			return th.TextPrimary
-		}()}),
+		}(), TextWrap: style.WrapNone, NoShrink: true}),
 	)
 }
 
@@ -426,10 +458,10 @@ func statusBarComponent(c *matrix.Ctx, p StatusBarProps) matrix.Node {
 		hintNodes = append(hintNodes, matrix.Row(
 			matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}},
 			matrix.Box(
-				matrix.HostProps{Style: style.Style{BG: th.SurfaceHover, Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
-				matrix.Text(h.Key, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
+				matrix.HostProps{Style: style.Style{BG: th.SurfaceHover, Padding: style.PadXY(1, 0), Height: style.Cells(1), NoShrink: true}},
+				matrix.Text(h.Key, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
 			),
-			matrix.Text(h.Label, style.Style{FG: th.TextSecondary}),
+			matrix.Text(h.Label, style.Style{FG: th.TextSecondary, TextWrap: style.WrapNone, NoShrink: true}),
 		).WithKey(fmt.Sprintf("hint-%d", i)))
 	}
 	return matrix.Row(
@@ -440,12 +472,13 @@ func statusBarComponent(c *matrix.Ctx, p StatusBarProps) matrix.Node {
 				Padding:        style.PadXY(1, 0),
 				Gap:            2,
 				JustifyContent: style.JustifySpaceBetween,
+				Overflow:       style.OverflowHidden,
 				NoShrink:       true,
 			},
 		},
-		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1}}, p.Left...),
-		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2}}, hintNodes...),
-		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1}}, p.Right...),
+		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}}, p.Left...),
+		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2, FlexGrow: 1, JustifyContent: style.JustifyCenter, Overflow: style.OverflowHidden}}, hintNodes...),
+		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}}, p.Right...),
 	)
 }
 

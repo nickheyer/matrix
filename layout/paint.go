@@ -136,6 +136,7 @@ func paintNode(n *Node, buf *term.Buffer, res *PaintResult) {
 }
 
 func paintText(n *Node, buf *term.Buffer) {
+	n.Truncated = false
 	cr := n.ContentRect
 	if cr.Empty() || n.Text == "" {
 		return
@@ -168,23 +169,121 @@ func paintText(n *Node, buf *term.Buffer) {
 
 	// Zero-allocation fast path for single-line text without newlines.
 	if !strings.ContainsRune(n.Text, '\n') {
-		if n.Style.TextWrap == style.WrapNone || term.StringWidth(n.Text) <= cr.W {
+		tw := term.StringWidth(n.Text)
+		if tw <= cr.W {
+			drawLine(cr.Y, n.Text)
+			return
+		}
+		if n.Style.TextWrap == style.WrapNone {
+			n.Truncated = true
 			drawLine(cr.Y, n.Text)
 			return
 		}
 		if n.Style.TextWrap == style.WrapTruncate {
+			n.Truncated = true
 			drawLine(cr.Y, term.Truncate(n.Text, cr.W, "…"))
 			return
 		}
 	}
 
+	if n.Style.TextWrap == style.WrapNone || n.Style.TextWrap == style.WrapTruncate {
+		for _, raw := range strings.Split(n.Text, "\n") {
+			if term.StringWidth(raw) > cr.W {
+				n.Truncated = true
+				break
+			}
+		}
+	}
+
 	lines := term.WrapText(n.Text, cr.W, n.Style.TextWrap)
+	vertClipped := len(lines) > cr.H
+	if vertClipped {
+		n.Truncated = true
+	}
 	for i, line := range lines {
 		y := cr.Y + i
 		if y >= cr.Y+cr.H {
 			break
 		}
+		// Never silently chop vertically overflowing wrapped text: mark the final visible line with "…".
+		if vertClipped && i == cr.H-1 && n.Style.TextWrap != style.WrapNone {
+			line = appendEllipsis(line, cr.W)
+		}
 		drawLine(y, line)
+	}
+}
+
+func appendEllipsis(line string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if maxW == 1 {
+		return "…"
+	}
+	if term.StringWidth(line)+1 <= maxW {
+		return line + "…"
+	}
+	return term.Truncate(line, maxW, "…")
+}
+
+// PaintOverflowTooltip renders a viewport-clamped, word-wrapped floating card showing the full
+// text of a truncated KindText node anchored near anchor.
+func PaintOverflowTooltip(buf *term.Buffer, anchor term.Rect, text string, th *style.Theme) {
+	if buf == nil || buf.Width < 10 || buf.Height < 4 || strings.TrimSpace(text) == "" {
+		return
+	}
+	if th == nil {
+		th = &style.TokyoNight
+	}
+
+	maxInnerW := min(64, max(8, buf.Width-6))
+	lines := term.WrapText(text, maxInnerW, style.WrapWord)
+	if len(lines) == 0 {
+		return
+	}
+	maxInnerH := max(1, buf.Height-4)
+	if len(lines) > maxInnerH {
+		lines = lines[:maxInnerH]
+		lines[maxInnerH-1] = appendEllipsis(lines[maxInnerH-1], maxInnerW)
+	}
+
+	contentW := 0
+	for _, l := range lines {
+		if w := term.StringWidth(l); w > contentW {
+			contentW = w
+		}
+	}
+	// Minimum width enough for crisp border title ("Full Text").
+	boxW := min(buf.Width-2, max(contentW+4, 15))
+	boxH := min(buf.Height-1, len(lines)+2)
+
+	x := anchor.X
+	if x+boxW > buf.Width-1 {
+		x = buf.Width - 1 - boxW
+	}
+	if x < 1 {
+		x = 1
+	}
+
+	// Prefer placing right below the truncated text; flip above if near the bottom edge.
+	y := anchor.Y + max(1, anchor.H)
+	if y+boxH > buf.Height-1 {
+		above := anchor.Y - boxH
+		if above >= 0 {
+			y = above
+		} else {
+			y = max(0, buf.Height-boxH)
+		}
+	}
+
+	box := term.Rect{X: x, Y: y, W: boxW, H: boxH}
+	buf.DrawShadow(box, th.Shadow)
+	buf.FillRect(box, th.SurfaceOverlay, ' ')
+	buf.DrawBorder(box, style.BorderRounded, style.BorderAll, th.BorderFocused, style.NoColor, "Full Text", style.TextLeft, th.Accent)
+
+	innerW := max(1, boxW-4)
+	for i, l := range lines {
+		buf.DrawText(box.X+2, box.Y+1+i, innerW, l, th.TextPrimary, style.NoColor, style.NoColor, style.AttrNone, "")
 	}
 }
 

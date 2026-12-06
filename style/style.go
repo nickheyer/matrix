@@ -255,11 +255,13 @@ const (
 )
 
 // TextWrap controls how overflowing text is wrapped or truncated.
+// The zero value (WrapWord) wraps cleanly at word boundaries (matching CSS white-space: normal)
+// so text is never silently lost off the edge of a container.
 type TextWrap uint8
 
 const (
-	WrapNone TextWrap = iota
-	WrapWord
+	WrapWord TextWrap = iota
+	WrapNone
 	WrapChar
 	WrapTruncate
 )

@@ -425,6 +425,74 @@ func TestTextAreaMouseWheelScrollsFreely(t *testing.T) {
 	}
 }
 
+func TestDefaultTextWrapsInModalAndOverflowTooltipRevealsTruncatedText(t *testing.T) {
+	fullLog := "upstream connection pool exhausted on cluster-us-west-2b after 3 retries"
+	app := func(c *matrix.Ctx) matrix.Node {
+		showModal, setShowModal := matrix.UseState(c, false)
+		return matrix.Col(
+			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(1), Gap: 1}},
+			matrix.Box(
+				matrix.HostProps{Style: style.Style{Width: style.Cells(30), Height: style.Cells(1)}},
+				matrix.TextProps(fullLog, matrix.HostProps{
+					TestID: "truncated-line",
+					Style:  style.Style{TextWrap: style.WrapTruncate},
+				}),
+			),
+			ui.Button(ui.ButtonProps{
+				Label:   "Open Summary",
+				TestID:  "open-modal",
+				OnClick: func() { setShowModal(true) },
+			}),
+			ui.Modal(
+				ui.ModalProps{
+					Open:    showModal,
+					Title:   "Confirmation",
+					Width:   style.Cells(42),
+					OnClose: func() { setShowModal(false) },
+				},
+				// Default TextWrap (WrapWord) must wrap cleanly inside narrow modal with ZERO lost chars!
+				matrix.Text("Role: Site Reliability Engineer • Telemetry: true • Alerts: true"),
+			),
+		)
+	}
+
+	h, err := testutil.New(app, 80, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// 1. Truncated single-line text shows "…" initially and omits the tail.
+	if h.Contains("after 3 retries") || !h.Contains("…") {
+		t.Fatalf("expected truncated line with ellipsis initially:\n%s", h.ScreenText())
+	}
+
+	// 2. Hovering the truncated text and waiting 250ms reveals the automatic core Full Text tooltip!
+	tn := h.FindByTestID("truncated-line")
+	if tn == nil || !tn.Truncated {
+		t.Fatalf("expected truncated-line node with Truncated=true, got %+v", tn)
+	}
+	h.Hover(tn.Rect.X+2, tn.Rect.Y)
+	h.AdvanceClock(250 * time.Millisecond)
+	if !h.Contains("Full Text") || !h.Contains("cluster-us-west-2b") || !h.Contains("retries") {
+		t.Fatalf("expected hover overflow tooltip to reveal full untruncated text:\n%s", h.ScreenText())
+	}
+
+	// 3. Moving mouse away dismisses the tooltip immediately.
+	h.Hover(70, 18)
+	if h.Contains("Full Text") {
+		t.Fatalf("expected moving mouse away to dismiss overflow tooltip:\n%s", h.ScreenText())
+	}
+
+	// 4. Opening narrow modal wraps prose by default — "Alerts: true" is completely intact!
+	if !h.ClickTestID("open-modal") {
+		t.Fatal("open-modal not found")
+	}
+	if !h.Contains("Alerts: true") {
+		t.Fatalf("expected default WrapWord inside narrow Modal to preserve full 'Alerts: true':\n%s", h.ScreenText())
+	}
+}
+
 func BenchmarkVirtualTable1MillionRowsScroll(b *testing.B) {
 	app := func(c *matrix.Ctx) matrix.Node {
 		sel, setSel := matrix.UseState(c, 0)

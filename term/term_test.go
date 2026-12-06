@@ -120,6 +120,74 @@ func TestInputParserProtocols(t *testing.T) {
 	}
 }
 
+func TestKeyEventCanonicalFormattingAndMatches(t *testing.T) {
+	cases := []struct {
+		ev      KeyEvent
+		wantStr string
+		match   []string
+		noMatch []string
+	}{
+		{
+			ev:      KeyEvent{Key: KeyRune, Rune: 'g'},
+			wantStr: "g",
+			match:   []string{"g"},
+			noMatch: []string{"G", "shift+g"},
+		},
+		{
+			ev:      KeyEvent{Key: KeyRune, Rune: 'G'},
+			wantStr: "shift+g",
+			match:   []string{"G", "shift+g", "Shift+G"},
+			noMatch: []string{"g"},
+		},
+		{
+			ev:      KeyEvent{Key: KeyRune, Rune: 'G', Mod: ModShift},
+			wantStr: "shift+g",
+			match:   []string{"G", "shift+g"},
+			noMatch: []string{"g"},
+		},
+		{
+			ev:      KeyEvent{Key: KeyRune, Rune: 'g', Mod: ModShift},
+			wantStr: "shift+g",
+			match:   []string{"G", "shift+g"},
+			noMatch: []string{"g"},
+		},
+		{
+			ev:      KeyEvent{Key: KeyRune, Rune: 'D', Mod: ModCtrl | ModShift},
+			wantStr: "ctrl+shift+d",
+			match:   []string{"ctrl+shift+d", "Ctrl+Shift+D"},
+			noMatch: []string{"ctrl+d"},
+		},
+		{
+			ev:      KeyEvent{Key: KeyRune, Rune: '?', Mod: ModShift},
+			wantStr: "?",
+			match:   []string{"?"},
+			noMatch: []string{"shift+?"},
+		},
+		{
+			ev:      KeyEvent{Key: KeyBackTab, Mod: ModShift},
+			wantStr: "shift+tab",
+			match:   []string{"shift+tab", "Shift+Tab"},
+			noMatch: []string{"tab"},
+		},
+	}
+
+	for _, tc := range cases {
+		if got := tc.ev.String(); got != tc.wantStr {
+			t.Errorf("%+v.String() = %q, want %q", tc.ev, got, tc.wantStr)
+		}
+		for _, m := range tc.match {
+			if !tc.ev.Matches(m) {
+				t.Errorf("%+v.Matches(%q) = false, want true", tc.ev, m)
+			}
+		}
+		for _, nm := range tc.noMatch {
+			if tc.ev.Matches(nm) {
+				t.Errorf("%+v.Matches(%q) = true, want false", tc.ev, nm)
+			}
+		}
+	}
+}
+
 func BenchmarkDiffIncremental240x80(b *testing.B) {
 	dr := NewDiffRenderer(240, 80, style.ProfileTrueColor)
 	dr.Back.Clear(style.RGB(22, 22, 30))

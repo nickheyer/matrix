@@ -19,15 +19,17 @@ type DevToolsFactory func(engine *Engine) vdom.Node
 // Options configures the Matrix application runtime.
 type Options struct {
 	Terminal        term.Terminal
+	Clock           fiber.Clock // Optional deterministic clock (defaults to supervised real OS clock)
 	TargetFPS       int
 	TimeSlice       time.Duration
 	Theme           *style.Theme
 	Title           string
 	SyncOutput      bool
 	Inline          bool // Render without entering the alternate screen buffer
-	EnableDevTools  bool
-	DevToolsFactory DevToolsFactory
-	Headless        bool
+	EnableDevTools          bool
+	DevToolsFactory         DevToolsFactory
+	DisableOverflowTooltips bool // Disable automatic hover popover revealing truncated text
+	Headless                bool
 }
 
 // DefaultOptions returns production-ready defaults (60fps VSync, 4ms concurrent slice, TokyoNight).
@@ -68,6 +70,7 @@ type sizeSub struct {
 type Engine struct {
 	opts       Options
 	term       term.Terminal
+	clock      fiber.Clock
 	renderer   *term.DiffRenderer
 	reconciler *fiber.Reconciler
 	focus      *FocusManager
@@ -80,9 +83,15 @@ type Engine struct {
 	theme         *style.Theme
 	devToolsOpen  bool
 	highlightRect *term.Rect
-	hoveredNode   *layout.Node
-	capturedNode  *layout.Node
-	forceFull     bool
+	hoveredNode       *layout.Node
+	capturedNode      *layout.Node
+	overflowTarget    *layout.Node // Render-goroutine owned
+	overflowPendingID uint64       // Guarded by mu
+	overflowReadyID   uint64       // Guarded by mu
+	overflowStop      fiber.Cleanup
+	forceFull         bool
+	lastClipboard string
+	hasClipboard  bool
 
 	subSeq    atomic.Uint64
 	keySubs   []keySub
@@ -149,6 +158,11 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		quitCh:   make(chan struct{}),
 		baseCtx:  ctx,
 		cancel:   cancel,
+	}
+	if opts.Clock != nil {
+		e.clock = opts.Clock
+	} else {
+		e.clock = &engineRealClock{engine: e}
 	}
 
 	e.renderer = term.NewDiffRenderer(w, h, t.ColorProfile())
@@ -293,6 +307,7 @@ func (e *Engine) Run() error {
 }
 
 func (e *Engine) shutdown() {
+	e.clearOverflowTooltip()
 	e.cancel()
 	e.reconciler.Unmount()
 	_ = e.term.Close()
@@ -327,10 +342,11 @@ func (e *Engine) Step(dt time.Duration) {
 
 	// Layout pass (with O(1) dirty-subtree cache!).
 	layoutStart := time.Now()
-	e.reconciler.Root.Container.Style.Width = style.Cells(w)
-	e.reconciler.Root.Container.Style.Height = style.Cells(h)
-	layoutStats := layout.ComputeLayout(e.reconciler.Root.Container, w, h)
-	portals := e.reconciler.Root.Portals
+	container := e.reconciler.Container()
+	container.Style.Width = style.Cells(w)
+	container.Style.Height = style.Cells(h)
+	layoutStats := layout.ComputeLayout(container, w, h)
+	portals := e.reconciler.Portals()
 	for _, p := range portals {
 		ps := layout.ComputePortalLayout(p, w, h)
 		layoutStats.NodesVisited += ps.NodesVisited
@@ -344,7 +360,20 @@ func (e *Engine) Step(dt time.Duration) {
 	if th != nil && th.Canvas.IsSet() {
 		baseBG = th.Canvas
 	}
-	paintRes := layout.Paint(e.reconciler.Root.Container, portals, e.renderer.Back, baseBG, hl)
+	paintRes := layout.Paint(container, portals, e.renderer.Back, baseBG, hl)
+	if !e.opts.DisableOverflowTooltips {
+		e.mu.Lock()
+		readyID := e.overflowReadyID
+		e.mu.Unlock()
+		if readyID != 0 && e.overflowTarget != nil && e.overflowTarget.ID == readyID {
+			if e.overflowTarget.Truncated && e.overflowTarget.Text != "" && !e.overflowTarget.Rect.Empty() &&
+				isNodeMounted(container, portals, e.overflowTarget) {
+				layout.PaintOverflowTooltip(e.renderer.Back, e.overflowTarget.Rect, e.overflowTarget.Text, th)
+			} else {
+				e.clearOverflowTooltip()
+			}
+		}
+	}
 	e.renderer.Cursor = paintRes.Cursor
 	paintDur := time.Since(paintStart)
 
@@ -391,11 +420,70 @@ func (e *Engine) InjectEvent(ev term.Event) {
 // FlushSync runs reconciliation, layout, paint, and passive effects until quiescent (for headless tests).
 func (e *Engine) FlushSync() {
 	for i := 0; i < 16; i++ {
-		e.Step(16 * time.Millisecond)
+		e.Step(0)
 		if !e.reconciler.HasPendingWork() {
 			break
 		}
 	}
+}
+
+// AdvanceClock advances a FakeClock-backed Engine deterministically by d, firing all due timers
+// (UseInterval, UseDebounce, UseThrottle, keymap chords) in exact chronological order, stepping
+// active animations smoothly at frame intervals, and flushing renders & passive effects.
+// If the Engine is not using a *fiber.FakeClock, AdvanceClock steps once by d and flushes.
+func (e *Engine) AdvanceClock(d time.Duration) {
+	if d < 0 {
+		return
+	}
+	fc, ok := e.clock.(*fiber.FakeClock)
+	if !ok {
+		e.Step(d)
+		e.FlushSync()
+		return
+	}
+
+	target := fc.Now().Add(d)
+	frameStep := time.Second / time.Duration(e.opts.TargetFPS)
+	if frameStep <= 0 || frameStep > 16*time.Millisecond {
+		frameStep = 16 * time.Millisecond
+	}
+
+	const maxIterations = 50_000
+	for iter := 0; iter < maxIterations; iter++ {
+		now := fc.Now()
+		dl, hasDL := fc.NextDeadline()
+
+		if hasDL && !dl.After(now) {
+			fc.Advance(0)
+			e.FlushSync()
+			continue
+		}
+		if !now.Before(target) {
+			break
+		}
+
+		next := target
+		if hasDL && dl.Before(next) {
+			next = dl
+		}
+		if e.hasActiveAnimations() && next.Sub(now) > frameStep {
+			next = now.Add(frameStep)
+		}
+
+		step := next.Sub(now)
+		fc.Advance(step)
+		e.Step(step)
+		e.FlushSync()
+	}
+	if e.reconciler.HasPendingWork() {
+		e.FlushSync()
+	}
+}
+
+func (e *Engine) hasActiveAnimations() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.animSubs) > 0
 }
 
 func (e *Engine) inputLoop() {
@@ -538,6 +626,7 @@ done:
 func (e *Engine) handleEvent(ev term.Event) {
 	switch ev := ev.(type) {
 	case term.ResizeEvent:
+		e.clearOverflowTooltip()
 		if ev.Width <= 0 || ev.Height <= 0 {
 			return
 		}
@@ -550,7 +639,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 		e.mu.Unlock()
 
 		e.renderer.Resize(ev.Width, ev.Height)
-		e.reconciler.Root.Container.MarkDirty()
+		e.reconciler.Container().MarkDirty()
 		r := term.Rect{W: ev.Width, H: ev.Height}
 		for _, s := range subs {
 			s.fn(r)
@@ -558,6 +647,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 		e.scheduleRootRefresh(fiber.SyncLane)
 
 	case term.KeyEvent:
+		e.clearOverflowTooltip()
 		// Toggle live DevTools on F12 or Ctrl+Shift+D.
 		if e.opts.EnableDevTools && (ev.Key == term.KeyF12 || ev.Matches("ctrl+shift+d")) {
 			e.ToggleDevTools()
@@ -566,7 +656,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 
 		syn := &layout.SyntheticKeyEvent{KeyEvent: ev}
 		activeID := e.focus.Active()
-		focusedNode := FindFocusedNode(e.reconciler.Root.Container, e.reconciler.Root.Portals, activeID)
+		focusedNode := findFocusedNode(e.reconciler.Container(), e.reconciler.Portals(), activeID)
 		syn.Target = focusedNode
 
 		// 1. Focused host node OnKeyDown (bubbling up).
@@ -601,11 +691,11 @@ func (e *Engine) handleEvent(ev term.Event) {
 		// 4. Built-in Tab / Shift+Tab focus ring cycling if unhandled.
 		if !syn.PropagationStopped() {
 			if ev.Key == term.KeyTab {
-				e.focus.Cycle(e.reconciler.Root.Container, e.reconciler.Root.Portals, +1)
+				e.focus.Cycle(e.reconciler.Container(), e.reconciler.Portals(), +1)
 				return
 			}
 			if ev.Key == term.KeyBackTab {
-				e.focus.Cycle(e.reconciler.Root.Container, e.reconciler.Root.Portals, -1)
+				e.focus.Cycle(e.reconciler.Container(), e.reconciler.Portals(), -1)
 				return
 			}
 			// Default Ctrl+C quits cleanly if application didn't intercept it.
@@ -616,7 +706,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 
 	case term.PasteEvent:
 		activeID := e.focus.Active()
-		focusedNode := FindFocusedNode(e.reconciler.Root.Container, e.reconciler.Root.Portals, activeID)
+		focusedNode := findFocusedNode(e.reconciler.Container(), e.reconciler.Portals(), activeID)
 		for cur := focusedNode; cur != nil; cur = cur.Parent {
 			if cur.Handlers.OnPaste != nil {
 				cur.Handlers.OnPaste(ev)
@@ -625,7 +715,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 		}
 
 	case term.MouseEvent:
-		hitTarget := layout.HitTest(e.reconciler.Root.Container, e.reconciler.Root.Portals, ev.X, ev.Y)
+		hitTarget := layout.HitTest(e.reconciler.Container(), e.reconciler.Portals(), ev.X, ev.Y)
 
 		// Pointer capture: while dragging with a captured node (e.g. Scrollbar thumb or SplitPane
 		// divider), route drag/release events directly to the captured node even when cursor drifts
@@ -669,6 +759,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 
 		switch ev.Action {
 		case term.MousePress:
+			e.clearOverflowTooltip()
 			if ev.Button == term.MouseLeft {
 				e.mu.Lock()
 				e.capturedNode = target
@@ -698,15 +789,105 @@ func (e *Engine) handleEvent(ev term.Event) {
 				return h.OnMouseUp
 			})
 		case term.MouseMove, term.MouseDrag:
+			if ev.Action == term.MouseMove && captured == nil && !e.opts.DisableOverflowTooltips {
+				e.updateOverflowHover(findTruncatedTextAt(hitTarget, ev.X, ev.Y))
+			} else if ev.Action == term.MouseDrag {
+				e.clearOverflowTooltip()
+			}
 			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
 				return h.OnMouseMove
 			})
 		case term.MouseWheelUp, term.MouseWheelDown, term.MouseWheelLeft, term.MouseWheelRight:
+			e.clearOverflowTooltip()
 			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
 				return h.OnWheel
 			})
 		}
 	}
+}
+
+const overflowTooltipDelay = 200 * time.Millisecond
+
+func (e *Engine) updateOverflowHover(trunc *layout.Node) {
+	if trunc == nil {
+		e.clearOverflowTooltip()
+		return
+	}
+	if trunc == e.overflowTarget {
+		return
+	}
+	e.clearOverflowTooltip()
+	e.overflowTarget = trunc
+	id := trunc.ID
+
+	e.mu.Lock()
+	e.overflowPendingID = id
+	e.overflowReadyID = 0
+	clk := e.clock
+	e.overflowStop = clk.AfterFunc(overflowTooltipDelay, func() {
+		e.mu.Lock()
+		if e.overflowPendingID != id {
+			e.mu.Unlock()
+			return
+		}
+		e.overflowReadyID = id
+		e.forceFull = true
+		e.mu.Unlock()
+		e.wake()
+	})
+	e.mu.Unlock()
+}
+
+func (e *Engine) clearOverflowTooltip() {
+	e.overflowTarget = nil
+	e.mu.Lock()
+	wasVisible := e.overflowReadyID != 0
+	e.overflowPendingID = 0
+	e.overflowReadyID = 0
+	stop := e.overflowStop
+	e.overflowStop = nil
+	if wasVisible {
+		e.forceFull = true
+	}
+	e.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if wasVisible {
+		e.wake()
+	}
+}
+
+func findTruncatedTextAt(n *layout.Node, x, y int) *layout.Node {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == layout.KindText && n.Truncated && n.ClipRect.Contains(x, y) {
+		return n
+	}
+	for i := len(n.Children) - 1; i >= 0; i-- {
+		if found := findTruncatedTextAt(n.Children[i], x, y); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func isNodeMounted(root *layout.Node, portals []*layout.Node, target *layout.Node) bool {
+	if target == nil {
+		return false
+	}
+	for cur := target; cur != nil; cur = cur.Parent {
+		if cur == root {
+			return true
+		}
+		for _, p := range portals {
+			if cur == p {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) hasPendingActivity() bool {
@@ -829,7 +1010,7 @@ func (e *Engine) MetricsSnapshot() MetricsSnapshot {
 
 // FiberTreeSnapshot returns a read-only snapshot of the mounted Fiber tree for DevTools.
 func (e *Engine) FiberTreeSnapshot() *fiber.FiberSnapshot {
-	return fiber.SnapshotTree(e.reconciler.Root.Current)
+	return e.reconciler.Snapshot()
 }
 
 // ScreenBuffer returns the current front CellBuffer (used by testutil).
@@ -872,6 +1053,14 @@ func (e *Engine) RegisterFocus(id string, autoFocus bool) (bool, func(), fiber.C
 	focusFn := func() { e.focus.SetFocus(id) }
 	unreg := func() { e.focus.Unregister(id) }
 	return focused, focusFn, unreg
+}
+
+func (e *Engine) ActiveFocusID() string {
+	return e.focus.Active()
+}
+
+func (e *Engine) SetFocus(id string) {
+	e.focus.SetFocus(id)
 }
 
 func (e *Engine) SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) fiber.Cleanup {
@@ -931,12 +1120,97 @@ func (e *Engine) SpawnWorker(ctx context.Context, fn func(context.Context)) {
 	}()
 }
 
+func (e *Engine) Clock() fiber.Clock {
+	return e.clock
+}
+
+func (e *Engine) Capabilities() term.Capabilities {
+	if cp, ok := e.term.(interface{ Capabilities() term.Capabilities }); ok {
+		return cp.Capabilities()
+	}
+	return term.Capabilities{ColorProfile: e.term.ColorProfile()}
+}
+
+func (e *Engine) SetTitle(title string) {
+	_ = e.term.SetTitle(title)
+}
+
 func (e *Engine) CopyClipboard(text string) {
+	e.mu.Lock()
+	e.lastClipboard = text
+	e.hasClipboard = true
+	e.mu.Unlock()
 	_ = e.term.CopyClipboard(text)
+}
+
+func (e *Engine) ReadClipboard() (string, bool) {
+	if r, ok := e.term.(interface{ ReadClipboard() (string, error) }); ok {
+		if txt, err := r.ReadClipboard(); err == nil {
+			return txt, true
+		}
+	}
+	if m, ok := e.term.(interface{ Clipboard() string }); ok {
+		txt := m.Clipboard()
+		if txt != "" {
+			return txt, true
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastClipboard, e.hasClipboard
 }
 
 func (e *Engine) Quit() {
 	e.quitOnce.Do(func() {
 		close(e.quitCh)
 	})
+}
+
+// engineRealClock supervises real-time timers and tickers under Engine's worker group
+// so shutdown never leaks goroutines and callbacks cannot panic the process.
+type engineRealClock struct {
+	engine *Engine
+}
+
+func (c *engineRealClock) Now() time.Time { return time.Now() }
+
+func (c *engineRealClock) AfterFunc(d time.Duration, fn func()) fiber.Cleanup {
+	if fn == nil {
+		return func() {}
+	}
+	if d < 0 {
+		d = 0
+	}
+	var stopped atomic.Bool
+	t := time.AfterFunc(d, func() {
+		if stopped.Load() || c.engine.baseCtx.Err() != nil {
+			return
+		}
+		defer func() { _ = recover() }()
+		fn()
+	})
+	return func() {
+		stopped.Store(true)
+		t.Stop()
+	}
+}
+
+func (c *engineRealClock) Every(d time.Duration, fn func()) fiber.Cleanup {
+	if fn == nil || d <= 0 {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.engine.SpawnWorker(ctx, func(runCtx context.Context) {
+		ticker := time.NewTicker(d)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				fn()
+			}
+		}
+	})
+	return func() { cancel() }
 }

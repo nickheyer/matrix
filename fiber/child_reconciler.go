@@ -46,7 +46,7 @@ func reconcileSingleElement(returnFiber, currentFirstChild *Fiber, el *vdom.Elem
 		child = child.Sibling
 	}
 
-	created := CreateFiberFromElement(el, lanes)
+	created := createFiberFromElement(el, lanes)
 	created.Return = returnFiber
 	created.Flags |= Placement
 	return created
@@ -106,7 +106,7 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *Fiber, newChildren [
 			if el == nil {
 				continue
 			}
-			newFiber := CreateFiberFromElement(el, lanes)
+			newFiber := createFiberFromElement(el, lanes)
 			newFiber.Return = returnFiber
 			lastPlacedIndex = placeChild(newFiber, lastPlacedIndex, newIdx)
 			if previousNewFiber == nil {
@@ -184,13 +184,13 @@ func updateElement(returnFiber, current *Fiber, el *vdom.Element, lanes Lanes) *
 		existing.Return = returnFiber
 		return existing
 	}
-	created := CreateFiberFromElement(el, lanes)
+	created := createFiberFromElement(el, lanes)
 	created.Return = returnFiber
 	return created
 }
 
 func useFiber(current *Fiber, el *vdom.Element) *Fiber {
-	clone := CreateWorkInProgress(current, el.Props)
+	clone := createWorkInProgress(current, el.Props)
 	clone.Index = 0
 	clone.Sibling = nil
 	clone.RenderFn = el.Render

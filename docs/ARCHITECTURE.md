@@ -17,11 +17,17 @@ runtime ───────────────┘
 matrix (top-level public API)
   ▲
   ├── ui (widgets built strictly on public matrix + style + term APIs)
-  ├── devtools (overlay built on ui + runtime snapshots)
-  └── testutil (headless deterministic driver built on term.MemoryTerminal + runtime)
+  │     ▲
+  │     ├── keymap (declarative chords, modes, conflict checks, StatusBar/CommandPalette/Help adapters)
+  │     └── devtools (overlay built on ui + runtime snapshots)
+  └── testutil (headless deterministic driver built on term.MemoryTerminal + FakeClock + runtime)
 ```
 
-No circular dependencies exist; `ui` and `devtools` dogfood the exact public API exposed to end users.
+No circular dependencies exist. `ui`, `keymap`, and `devtools` dogfood the exact public API exposed to end users.
+
+### Public Boundary Contract
+- **Application authors** need only `matrix`, `style`, `term`, `ui`, `keymap`, `anim`, `devtools`, and `testutil`.
+- **Ecosystem extensions** (custom transports like SSH/WebSocket, routers, syntax highlighters, dock managers) may also import `vdom`, `fiber`, `layout`, and `runtime` while internal Fiber mutation primitives (`hook`, `effect`, `updateQueue`, `fiberRoot`, internal Fiber constructors) remain unexported to enforce the single-writer invariant at compile time.
 
 ## Threading & Ownership Model
 
@@ -39,10 +45,11 @@ No circular dependencies exist; `ui` and `devtools` dogfood the exact public API
 ```
 
 ### Strict Invariants
-1. **Single-writer Fiber & Layout trees:** Only the render loop goroutine reads or mutates `fiber.Fiber` and `layout.Node` fields. Background goroutines calling `SetState` write only to `UpdateQueue.pending` (guarded by `UpdateQueue.mu`) and `Reconciler.pendingSchedules` (guarded by `Reconciler.mu`).
-2. **Rollback-safe concurrent queues:** `UpdateQueue` retains pending updates until `commitRoot` clears the committed lanes. If a `TransitionLane` render yields to an urgent `SyncLane` input event and is discarded, zero state updates are lost.
-3. **Off-UI passive effects:** `UseEffect` callbacks and cleanups run on a dedicated goroutine after the terminal frame has been flushed, so slow user I/O inside an effect never delays frame delivery.
-4. **Emergency exit at the input boundary:** Double `Ctrl+C` (<400ms) is detected inside the raw input goroutine before reaching user components, guaranteeing clean terminal restoration even if user code misbehaves.
+1. **Single-writer Fiber & Layout trees:** Only the render loop goroutine reads or mutates `fiber.Fiber` and `layout.Node` fields. Background goroutines calling `SetState` write only to the unexported `updateQueue.pending` (guarded by `updateQueue.mu`) and `Reconciler.pendingSchedules` (guarded by `Reconciler.mu`).
+2. **Rollback-safe concurrent queues:** `updateQueue` retains pending updates until `commitRoot` clears the committed lanes. If a `TransitionLane` render yields to an urgent `SyncLane` input event and is discarded, zero state updates are lost.
+3. **Deterministic Clock boundary:** All time-dependent Hooks (`UseInterval`, `UseDebounce`, `UseThrottle`) and `keymap` chord timers schedule against `fiber.Clock` (supervised OS timers in production; deterministic min-heap `FakeClock` in `testutil`).
+4. **Off-UI passive effects:** `UseEffect` callbacks and cleanups run on a dedicated goroutine after the terminal frame has been flushed, so slow user I/O inside an effect never delays frame delivery.
+5. **Emergency exit at the input boundary:** Double `Ctrl+C` (<400ms) is detected inside the raw input goroutine before reaching user components, guaranteeing clean terminal restoration even if user code misbehaves.
 
 ## Rendering Pipeline & Performance Budgets
 

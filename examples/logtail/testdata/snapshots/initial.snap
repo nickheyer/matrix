@@ -1,0 +1,43 @@
+# matrix-snapshot v1 100x20
+--- text ---
+ ◆ MATRIX LOGTAIL  Min: DEBUG   3/3 lines
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ / Filter service or message (Esc to return)...                                                 │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ 10:00:00.001 INFO  api-gateway boot complete                                                   │
+ │ 10:00:00.050 WARN  ledger-db   slow query 42ms                                                 │
+ │ 10:00:00.120 ERROR edge-proxy  upstream reset                                                  │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  LIVE           /  Search   p  Pause   y  Copy   g g  Top   G  Bottom   1  All   2  Warn+
+--- style ---
+00: [0..0 fg=default bg=#24283b] [1..16 fg=#7aa2f7 bg=#24283b bold] [17..17 fg=default bg=#24283b] [18..18 fg=default bg=#283457] [19..28 fg=#7aa2f7 bg=#283457 bold] [29..29 fg=default bg=#283457] [30..30 fg=default bg=#24283b] [31..31 fg=default bg=#203344] [32..40 fg=#7dcfff bg=#203344 bold] [41..41 fg=default bg=#203344] [42..99 fg=default bg=#24283b]
+01: [0..0 fg=default bg=#16161e] [1..98 fg=#3b4261 bg=#24283b] [99..99 fg=default bg=#16161e]
+02: [0..0 fg=default bg=#16161e] [1..1 fg=#3b4261 bg=#24283b] [2..2 fg=default bg=#24283b] [3..3 fg=#7aa2f7 bg=#24283b bold] [4..4 fg=default bg=#24283b] [5..48 fg=#565f89 bg=#24283b] [49..97 fg=default bg=#24283b] [98..98 fg=#3b4261 bg=#24283b] [99..99 fg=default bg=#16161e]
+03: [0..0 fg=default bg=#16161e] [1..98 fg=#3b4261 bg=#24283b] [99..99 fg=default bg=#16161e]
+04: [0..0 fg=default bg=#16161e] [1..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+05: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..2 fg=default bg=#33467c] [3..14 fg=#565f89 bg=#33467c] [15..15 fg=default bg=#33467c] [16..20 fg=#7dcfff bg=#33467c bold] [21..21 fg=default bg=#33467c] [22..32 fg=#7aa2f7 bg=#33467c] [33..33 fg=default bg=#33467c] [34..46 fg=#c0caf5 bg=#33467c] [47..97 fg=default bg=#33467c] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+06: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..2 fg=default bg=#1a1b26] [3..14 fg=#565f89 bg=#1a1b26] [15..15 fg=default bg=#1a1b26] [16..20 fg=#e0af68 bg=#1a1b26 bold] [21..21 fg=default bg=#1a1b26] [22..32 fg=#7aa2f7 bg=#1a1b26] [33..33 fg=default bg=#1a1b26] [34..48 fg=#c0caf5 bg=#1a1b26] [49..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+07: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..2 fg=default bg=#1a1b26] [3..14 fg=#565f89 bg=#1a1b26] [15..15 fg=default bg=#1a1b26] [16..20 fg=#f7768e bg=#1a1b26 bold] [21..21 fg=default bg=#1a1b26] [22..32 fg=#7aa2f7 bg=#1a1b26] [33..33 fg=default bg=#1a1b26] [34..47 fg=#c0caf5 bg=#1a1b26] [48..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+08: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+09: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+10: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+11: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+12: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+13: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+14: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+15: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+16: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+17: [0..0 fg=default bg=#16161e] [1..1 fg=#7aa2f7 bg=#1a1b26] [2..97 fg=default bg=#1a1b26] [98..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+18: [0..0 fg=default bg=#16161e] [1..98 fg=#7aa2f7 bg=#1a1b26] [99..99 fg=default bg=#16161e]
+19: [0..0 fg=default bg=#24283b] [1..1 fg=default bg=#24332a] [2..5 fg=#9ece6a bg=#24332a bold] [6..6 fg=default bg=#24332a] [7..15 fg=default bg=#24283b] [16..16 fg=default bg=#292e42] [17..17 fg=#7aa2f7 bg=#292e42 bold] [18..18 fg=default bg=#292e42] [19..19 fg=default bg=#24283b] [20..25 fg=#a9b1d6 bg=#24283b] [26..27 fg=default bg=#24283b] [28..28 fg=default bg=#292e42] [29..29 fg=#7aa2f7 bg=#292e42 bold] [30..30 fg=default bg=#292e42] [31..31 fg=default bg=#24283b] [32..36 fg=#a9b1d6 bg=#24283b] [37..38 fg=default bg=#24283b] [39..39 fg=default bg=#292e42] [40..40 fg=#7aa2f7 bg=#292e42 bold] [41..41 fg=default bg=#292e42] [42..42 fg=default bg=#24283b] [43..46 fg=#a9b1d6 bg=#24283b] [47..48 fg=default bg=#24283b] [49..49 fg=default bg=#292e42] [50..52 fg=#7aa2f7 bg=#292e42 bold] [53..53 fg=default bg=#292e42] [54..54 fg=default bg=#24283b] [55..57 fg=#a9b1d6 bg=#24283b] [58..59 fg=default bg=#24283b] [60..60 fg=default bg=#292e42] [61..61 fg=#7aa2f7 bg=#292e42 bold] [62..62 fg=default bg=#292e42] [63..63 fg=default bg=#24283b] [64..69 fg=#a9b1d6 bg=#24283b] [70..71 fg=default bg=#24283b] [72..72 fg=default bg=#292e42] [73..73 fg=#7aa2f7 bg=#292e42 bold] [74..74 fg=default bg=#292e42] [75..75 fg=default bg=#24283b] [76..78 fg=#a9b1d6 bg=#24283b] [79..80 fg=default bg=#24283b] [81..81 fg=default bg=#292e42] [82..82 fg=#7aa2f7 bg=#292e42 bold] [83..83 fg=default bg=#292e42] [84..84 fg=default bg=#24283b] [85..89 fg=#a9b1d6 bg=#24283b] [90..99 fg=default bg=#24283b]

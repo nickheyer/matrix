@@ -9,7 +9,8 @@ import (
 	"github.com/nickheyer/matrix/style"
 )
 
-// Capabilities describes optional modern terminal features detected from the environment.
+// Capabilities describes optional modern terminal features and host environment flags
+// detected from the environment (or simulated by MemoryTerminal in tests).
 type Capabilities struct {
 	ColorProfile  style.ColorProfile
 	SyncOutput    bool // DEC Mode 2026 synchronized rendering
@@ -17,6 +18,10 @@ type Capabilities struct {
 	MouseSGR      bool // SGR 1006 extended mouse coordinates
 	OSC52         bool // Clipboard copy via OSC 52
 	OSC8          bool // Clickable hyperlinks via OSC 8
+	InVSCode      bool // Running inside VS Code / Cursor / VSCodium integrated terminal
+	InTmux        bool // Running inside a tmux session
+	InScreen      bool // Running inside a GNU screen session
+	InSSH         bool // Running inside an SSH session
 }
 
 // Terminal abstracts raw terminal I/O so both real TTYs and headless test drivers
@@ -62,6 +67,9 @@ func DetectCapabilities() Capabilities {
 	t := strings.ToLower(os.Getenv("TERM"))
 	tp := strings.ToLower(os.Getenv("TERM_PROGRAM"))
 	inTmux := os.Getenv("TMUX") != ""
+	inScreen := os.Getenv("STY") != ""
+	inSSH := os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != ""
+	inVSCode := tp == "vscode" || os.Getenv("VSCODE_INJECTION") != "" || os.Getenv("VSCODE_IPC_HOOK_CLI") != "" || os.Getenv("VSCODE_GIT_IPC_HANDLE") != ""
 	isKitty := os.Getenv("KITTY_WINDOW_ID") != "" || strings.Contains(t, "kitty")
 	isGhostty := os.Getenv("GHOSTTY_RESOURCES_DIR") != "" || strings.Contains(t, "ghostty") || tp == "ghostty"
 	isWezTerm := os.Getenv("WEZTERM_EXECUTABLE") != "" || tp == "wezterm"
@@ -78,7 +86,11 @@ func DetectCapabilities() Capabilities {
 		OSC52:        !isLegacy,
 		OSC8:         !isLegacy,
 		// Only push Kitty keyboard protocol on terminals known to support CSI > 1 u cleanly.
-		KittyKeyboard: !inTmux && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm || isWT),
+		KittyKeyboard: !inTmux && !inVSCode && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm || isWT),
+		InVSCode:      inVSCode,
+		InTmux:        inTmux,
+		InScreen:      inScreen,
+		InSSH:         inSSH,
 	}
 	return caps
 }

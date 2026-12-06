@@ -32,6 +32,7 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 	scrollIdx, setScrollIdx := matrix.UseState(c, 0)
+	prevSelectedRef := matrix.UseRef(c, p.Selected)
 	onMeasure, rect := matrix.UseMeasure(c)
 
 	rowH := p.RowHeight
@@ -43,6 +44,20 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 	visibleCount := max(1, viewH/rowH)
 
 	maxScroll := max(0, p.ItemCount-visibleCount)
+	// When Selected jumps externally (e.g. via keymap "g g" or "G"), keep it scrolled into view
+	// without fighting independent mouse-wheel scrolling.
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		if p.Selected == prevSelectedRef.Current {
+			return nil
+		}
+		prevSelectedRef.Current = p.Selected
+		if p.Selected < scrollIdx {
+			setScrollIdx(max(0, p.Selected))
+		} else if p.Selected >= scrollIdx+visibleCount {
+			setScrollIdx(min(maxScroll, p.Selected-visibleCount+1))
+		}
+		return nil
+	}, p.Selected, visibleCount)
 	if scrollIdx > maxScroll {
 		scrollIdx = maxScroll
 	}
@@ -79,7 +94,7 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 		case ev.Key == term.KeyPageDown || ev.Matches("ctrl+d"):
 			ev.StopPropagation()
 			moveSelection(p.Selected + visibleCount)
-		case ev.Key == term.KeyHome || (ev.Key == term.KeyRune && ev.Rune == 'g'):
+		case ev.Key == term.KeyHome:
 			ev.StopPropagation()
 			moveSelection(0)
 		case ev.Key == term.KeyEnd || (ev.Key == term.KeyRune && ev.Rune == 'G'):
@@ -199,11 +214,24 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 	scrollIdx, setScrollIdx := matrix.UseState(c, 0)
+	prevSelRef := matrix.UseRef(c, p.Selected)
 	onMeasure, rect := matrix.UseMeasure(c)
 
 	insetH := p.Style.BorderInsets().Vertical() + p.Style.Padding.Vertical() + 2 // header + divider
 	visibleRows := max(1, rect.H-insetH)
 	maxScroll := max(0, p.RowCount-visibleRows)
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		if p.Selected == prevSelRef.Current {
+			return nil
+		}
+		prevSelRef.Current = p.Selected
+		if p.Selected < scrollIdx {
+			setScrollIdx(max(0, p.Selected))
+		} else if p.Selected >= scrollIdx+visibleRows {
+			setScrollIdx(min(maxScroll, p.Selected-visibleRows+1))
+		}
+		return nil
+	}, p.Selected, visibleRows)
 	if scrollIdx > maxScroll {
 		scrollIdx = maxScroll
 	}
@@ -401,7 +429,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 					case ev.Key == term.KeyPageDown:
 						ev.StopPropagation()
 						moveSel(p.Selected + visibleRows)
-					case ev.Key == term.KeyHome || (ev.Key == term.KeyRune && ev.Rune == 'g'):
+					case ev.Key == term.KeyHome:
 						ev.StopPropagation()
 						moveSel(0)
 					case ev.Key == term.KeyEnd || (ev.Key == term.KeyRune && ev.Rune == 'G'):

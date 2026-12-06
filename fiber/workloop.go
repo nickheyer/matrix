@@ -29,13 +29,13 @@ type SlowRenderRecord struct {
 	Duration time.Duration
 }
 
-// FiberRoot is the top-level container anchoring the double-buffered Fiber trees.
-type FiberRoot struct {
-	Current      *Fiber
-	Container    *layout.Node
-	Portals      []*layout.Node
-	PendingLanes Lanes
-	RootElement  vdom.Node
+// fiberRoot is the top-level container anchoring the double-buffered Fiber trees.
+type fiberRoot struct {
+	current      *Fiber
+	container    *layout.Node
+	portals      []*layout.Node
+	pendingLanes Lanes
+	rootElement  vdom.Node
 }
 
 type contextEntry struct {
@@ -53,7 +53,7 @@ type scheduledUpdate struct {
 type Reconciler struct {
 	mu sync.Mutex
 
-	Root        *FiberRoot
+	root        *fiberRoot
 	Services    RuntimeServices
 	OnSchedule  func(Lanes)
 	ShouldYield func() bool
@@ -74,8 +74,8 @@ type Reconciler struct {
 	contextStack []contextEntry
 
 	// Queued effects from last commit
-	pendingLayoutEffects  []*Effect
-	pendingPassiveEffects []*Effect
+	pendingLayoutEffects  []*effect
+	pendingPassiveEffects []*effect
 	pendingDestroyEffects []Cleanup
 
 	// Watchdog threshold for slow-render profiling
@@ -89,27 +89,47 @@ func NewReconciler(container *layout.Node, services RuntimeServices) *Reconciler
 		container = layout.NewNode(layout.KindBox, "root")
 		container.Style.FlexDirection = style.Column
 	}
-	hostRoot := NewFiber(HostRoot, nil, "")
+	hostRoot := newFiber(HostRoot, nil, "")
 	hostRoot.Name = "HostRoot"
-	root := &FiberRoot{
-		Current:   hostRoot,
-		Container: container,
+	root := &fiberRoot{
+		current:   hostRoot,
+		container: container,
 	}
 	hostRoot.StateNode = root
 
 	return &Reconciler{
-		Root:          root,
+		root:          root,
 		Services:      services,
 		SlowThreshold: 8 * time.Millisecond,
 	}
 }
 
+// Container returns the root host layout container managed by this Reconciler.
+func (r *Reconciler) Container() *layout.Node {
+	return r.root.container
+}
+
+// Portals returns the currently committed top-level Portal overlay nodes.
+func (r *Reconciler) Portals() []*layout.Node {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.root.portals
+}
+
+// Snapshot returns a read-only FiberSnapshot of the currently committed Fiber tree.
+func (r *Reconciler) Snapshot() *FiberSnapshot {
+	r.mu.Lock()
+	cur := r.root.current
+	r.mu.Unlock()
+	return SnapshotTree(cur)
+}
+
 // Render schedules a root VDOM element update on SyncLane.
 func (r *Reconciler) Render(el vdom.Node) {
 	r.mu.Lock()
-	r.Root.RootElement = el
+	r.root.rootElement = el
 	r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{fiber: nil, lane: SyncLane})
-	r.Root.PendingLanes = MergeLanes(r.Root.PendingLanes, SyncLane)
+	r.root.pendingLanes = MergeLanes(r.root.pendingLanes, SyncLane)
 	cb := r.OnSchedule
 	r.mu.Unlock()
 	if cb != nil {
@@ -149,7 +169,7 @@ func (r *Reconciler) RequestUpdateLane() Lanes {
 func (r *Reconciler) ScheduleUpdateOnFiber(f *Fiber, lane Lanes) {
 	r.mu.Lock()
 	r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{fiber: f, lane: lane})
-	r.Root.PendingLanes = MergeLanes(r.Root.PendingLanes, lane)
+	r.root.pendingLanes = MergeLanes(r.root.pendingLanes, lane)
 	cb := r.OnSchedule
 	r.mu.Unlock()
 
@@ -170,7 +190,7 @@ func (r *Reconciler) drainScheduledUpdates() {
 
 	for _, s := range batch {
 		if s.fiber == nil {
-			r.Root.Current.Lanes = MergeLanes(r.Root.Current.Lanes, s.lane)
+			r.root.current.Lanes = MergeLanes(r.root.current.Lanes, s.lane)
 			continue
 		}
 		markUpdateLaneFromFiberToRoot(s.fiber, s.lane)
@@ -196,7 +216,7 @@ func markUpdateLaneFromFiberToRoot(f *Fiber, lane Lanes) {
 func (r *Reconciler) HasPendingWork() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.Root.PendingLanes != NoLanes
+	return r.root.pendingLanes != NoLanes
 }
 
 // LastStats returns telemetry from the most recent work slice / commit.
@@ -212,7 +232,7 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 	r.drainScheduledUpdates()
 
 	r.mu.Lock()
-	pending := r.Root.PendingLanes
+	pending := r.root.pendingLanes
 	if pending == NoLanes {
 		r.mu.Unlock()
 		return false, false
@@ -240,7 +260,7 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 			}
 			// Check if an urgent lane arrived mid-slice!
 			r.mu.Lock()
-			hasUrgent := IsUrgent(r.Root.PendingLanes)
+			hasUrgent := IsUrgent(r.root.pendingLanes)
 			r.mu.Unlock()
 			if hasUrgent {
 				stats.Interrupted = true
@@ -258,7 +278,7 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 		// Yielded mid-render; we will resume on the next frame slice (or after urgent work commits).
 		r.mu.Lock()
 		r.lastStats = stats
-		more := r.Root.PendingLanes != NoLanes
+		more := r.root.pendingLanes != NoLanes
 		r.mu.Unlock()
 		return false, more
 	}
@@ -274,7 +294,7 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 
 	r.mu.Lock()
 	r.lastStats = stats
-	more := r.Root.PendingLanes != NoLanes
+	more := r.root.pendingLanes != NoLanes
 	r.mu.Unlock()
 
 	return true, more
@@ -293,12 +313,12 @@ func (r *Reconciler) FlushPassiveEffects() {
 		safeCallCleanup(d)
 	}
 	for _, eff := range passives {
-		if eff.Destroy != nil {
-			safeCallCleanup(eff.Destroy)
-			eff.Destroy = nil
+		if eff.destroy != nil {
+			safeCallCleanup(eff.destroy)
+			eff.destroy = nil
 		}
-		if eff.Create != nil {
-			eff.Destroy = safeCallEffect(eff.Create)
+		if eff.create != nil {
+			eff.destroy = safeCallEffect(eff.create)
 		}
 	}
 }
@@ -306,7 +326,7 @@ func (r *Reconciler) FlushPassiveEffects() {
 // Unmount cleans up every mounted component's effects cleanly when the application exits.
 func (r *Reconciler) Unmount() {
 	r.mu.Lock()
-	cur := r.Root.Current
+	cur := r.root.current
 	r.mu.Unlock()
 	if cur != nil {
 		r.collectSubtreeCleanups(cur)
@@ -317,7 +337,7 @@ func (r *Reconciler) Unmount() {
 func (r *Reconciler) prepareFreshStack(lanes Lanes) {
 	r.contextStack = r.contextStack[:0]
 	r.wipRenderLanes = lanes
-	r.wipRoot = CreateWorkInProgress(r.Root.Current, nil)
+	r.wipRoot = createWorkInProgress(r.root.current, nil)
 	r.wip = r.wipRoot
 }
 
@@ -356,7 +376,9 @@ func (r *Reconciler) beginWork(current, wip *Fiber, renderLanes Lanes, stats *Re
 
 	// 2. Any fiber reached via parent bailout (ClonedWithoutUpdate) with no own scheduled lanes
 	//    skips rendering and descends ONLY down dirty ChildLanes paths!
-	if current != nil && wip.Tag != HostRoot && !IncludesSomeLane(wip.Lanes, renderLanes) {
+	//    A boundary re-entering beginWork after capturing an error/suspension (DidCapture)
+	//    must never bail out, or it would re-clone already-cloned WIP children.
+	if current != nil && wip.Tag != HostRoot && wip.Flags&DidCapture == 0 && !IncludesSomeLane(wip.Lanes, renderLanes) {
 		canBail := wip.ClonedWithoutUpdate
 		if !canBail && wip.Tag == MemoComponent {
 			if wip.CompareFn != nil {
@@ -382,7 +404,7 @@ func (r *Reconciler) beginWork(current, wip *Fiber, renderLanes Lanes, stats *Re
 	switch wip.Tag {
 	case HostRoot:
 		r.mu.Lock()
-		rootEl := r.Root.RootElement
+		rootEl := r.root.rootElement
 		r.mu.Unlock()
 		var children []vdom.Node
 		if rootEl != nil {
@@ -482,10 +504,6 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 	func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				if _, ok := rec.(suspensePending); ok {
-					suspended = true
-					return
-				}
 				if sig, ok := rec.(suspenseSignal); ok {
 					suspended = true
 					suspSig = sig
@@ -505,10 +523,9 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 	}()
 
 	if suspended {
-		// Unwind to nearest Suspense boundary and subscribe it to wake when ready.
-		if sb := r.findNearestAncestor(wip, Suspense); sb != nil {
+		// Unwind to nearest eligible Suspense boundary and subscribe it to wake when ready.
+		if sb := r.unwindToBoundary(wip, Suspense); sb != nil {
 			sb.Suspended = true
-			sb.Flags |= DidCapture
 			if suspSig.subscribe != nil {
 				target := sb
 				suspSig.subscribe(func() {
@@ -522,11 +539,10 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 	}
 
 	if caughtErr != nil {
-		// Unwind to nearest ErrorBoundary!
-		if eb := r.findNearestAncestor(wip, ErrorBoundary); eb != nil {
+		// Unwind to nearest eligible ErrorBoundary!
+		if eb := r.unwindToBoundary(wip, ErrorBoundary); eb != nil {
 			eb.CapturedError = caughtErr
 			eb.CapturedStack = caughtStack
-			eb.Flags |= DidCapture
 			if props, ok := eb.PendingProps.(vdom.ErrorBoundaryProps); ok && props.OnError != nil {
 				props.OnError(caughtErr, caughtStack)
 			}
@@ -557,18 +573,25 @@ func (r *Reconciler) bailoutOnAlreadyFinishedWork(current, wip *Fiber, renderLan
 }
 
 func cloneChildFibers(current, wip *Fiber) {
+	// Double-buffer invariant (ReactChildFiber.js): wip.Child must still point to the
+	// committed current.Child list. Calling createWorkInProgress on an already-cloned
+	// WIP child would follow wipChild.Alternate back into the live committed fiber and
+	// mutate current in place.
+	if current != nil && wip.Child != current.Child {
+		panic("matrix/fiber: cloneChildFibers called with already-cloned workInProgress children")
+	}
 	if wip.Child == nil {
 		return
 	}
 	curChild := wip.Child
-	newChild := CreateWorkInProgress(curChild, curChild.PendingProps)
+	newChild := createWorkInProgress(curChild, curChild.PendingProps)
 	newChild.ClonedWithoutUpdate = true
 	wip.Child = newChild
 	newChild.Return = wip
 
 	for curChild.Sibling != nil {
 		curChild = curChild.Sibling
-		next := CreateWorkInProgress(curChild, curChild.PendingProps)
+		next := createWorkInProgress(curChild, curChild.PendingProps)
 		next.ClonedWithoutUpdate = true
 		next.Return = wip
 		newChild.Sibling = next
@@ -593,7 +616,7 @@ func (r *Reconciler) completeUnitOfWork(unit *Fiber) {
 func (r *Reconciler) completeWork(current, wip *Fiber) {
 	switch wip.Tag {
 	case ContextProvider:
-		if len(r.contextStack) > 0 {
+		if _, ok := wip.PendingProps.(vdom.ContextProviderProps); ok && len(r.contextStack) > 0 {
 			r.contextStack = r.contextStack[:len(r.contextStack)-1]
 		}
 
@@ -668,7 +691,7 @@ func (r *Reconciler) commitRoot(finishedWork *Fiber, committedLanes Lanes) {
 	r.commitMutationEffects(finishedWork)
 
 	// Synchronize host container children cleanly from the committed fiber tree.
-	r.syncHostTree(r.Root.Container, finishedWork)
+	r.syncHostTree(r.root.container, finishedWork)
 
 	// Collect mounted Portal roots.
 	var portals []*layout.Node
@@ -676,24 +699,24 @@ func (r *Reconciler) commitRoot(finishedWork *Fiber, committedLanes Lanes) {
 
 	// 2. Swap current pointer atomically and preserve any lanes queued concurrently during render!
 	r.mu.Lock()
-	r.Root.Current = finishedWork
-	r.Root.Portals = portals
+	r.root.current = finishedWork
+	r.root.portals = portals
 	remaining := MergeLanes(finishedWork.Lanes, finishedWork.ChildLanes)
 	for _, s := range r.pendingSchedules {
 		remaining = MergeLanes(remaining, s.lane)
 	}
-	r.Root.PendingLanes = remaining
+	r.root.pendingLanes = remaining
 	_ = committedLanes
 	r.mu.Unlock()
 
 	// 3. Execute synchronous Layout effects.
 	for _, eff := range r.pendingLayoutEffects {
-		if eff.Destroy != nil {
-			safeCallCleanup(eff.Destroy)
-			eff.Destroy = nil
+		if eff.destroy != nil {
+			safeCallCleanup(eff.destroy)
+			eff.destroy = nil
 		}
-		if eff.Create != nil {
-			eff.Destroy = safeCallEffect(eff.Create)
+		if eff.create != nil {
+			eff.destroy = safeCallEffect(eff.create)
 		}
 	}
 	r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
@@ -703,9 +726,9 @@ func commitHookQueues(f *Fiber, committedLanes Lanes) {
 	if f == nil {
 		return
 	}
-	for hk := f.MemoizedState; hk != nil; hk = hk.Next {
-		if hk.Queue != nil {
-			hk.Queue.commit(committedLanes)
+	for hk := f.MemoizedState; hk != nil; hk = hk.next {
+		if hk.queue != nil {
+			hk.queue.commit(committedLanes)
 		}
 	}
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
@@ -747,7 +770,7 @@ func (r *Reconciler) commitMutationEffects(f *Fiber) {
 	if len(f.Effects) > 0 {
 		r.mu.Lock()
 		for _, eff := range f.Effects {
-			if eff.Kind == EffectLayout {
+			if eff.kind == effectLayout {
 				r.pendingLayoutEffects = append(r.pendingLayoutEffects, eff)
 			} else {
 				r.pendingPassiveEffects = append(r.pendingPassiveEffects, eff)
@@ -765,10 +788,10 @@ func (r *Reconciler) collectSubtreeCleanups(f *Fiber) {
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
 		r.collectSubtreeCleanups(ch)
 	}
-	for hk := f.MemoizedState; hk != nil; hk = hk.Next {
-		if eff, ok := hk.MemoizedState.(*Effect); ok && eff.Destroy != nil {
-			destroy := eff.Destroy
-			eff.Destroy = nil
+	for hk := f.MemoizedState; hk != nil; hk = hk.next {
+		if eff, ok := hk.memoizedState.(*effect); ok && eff.destroy != nil {
+			destroy := eff.destroy
+			eff.destroy = nil
 			r.mu.Lock()
 			r.pendingDestroyEffects = append(r.pendingDestroyEffects, destroy)
 			r.mu.Unlock()
@@ -952,13 +975,42 @@ func propagateContextChange(provider *Fiber, contextID uint64, renderLanes Lanes
 	}
 }
 
-func (r *Reconciler) findNearestAncestor(f *Fiber, tag WorkTag) *Fiber {
-	for cur := f.Return; cur != nil; cur = cur.Return {
-		if cur.Tag == tag {
-			return cur
+// unwindToBoundary locates the nearest eligible ancestor boundary (ErrorBoundary or
+// Suspense), unwinds any intermediate ContextProvider entries pushed on the way down
+// (since completeWork will be skipped for them), and resets the boundary's WIP state so
+// re-entering beginWork in DidCapture mode cannot bail out or leak stale deletions.
+func (r *Reconciler) unwindToBoundary(wip *Fiber, tag WorkTag) *Fiber {
+	var target *Fiber
+	for cur := wip.Return; cur != nil; cur = cur.Return {
+		if cur.Tag != tag || cur.Flags&DidCapture != 0 {
+			continue
+		}
+		if tag == ErrorBoundary && cur.CapturedError != nil {
+			continue
+		}
+		if tag == Suspense && cur.Suspended {
+			continue
+		}
+		target = cur
+		break
+	}
+	if target == nil {
+		return nil
+	}
+
+	for cur := wip.Return; cur != nil && cur != target; cur = cur.Return {
+		if cur.Tag == ContextProvider {
+			if _, ok := cur.PendingProps.(vdom.ContextProviderProps); ok && len(r.contextStack) > 0 {
+				r.contextStack = r.contextStack[:len(r.contextStack)-1]
+			}
 		}
 	}
-	return nil
+
+	target.ClonedWithoutUpdate = false
+	target.Deletions = target.Deletions[:0]
+	target.Flags &^= ChildDeletion
+	target.Flags |= DidCapture
+	return target
 }
 
 func childOf(f *Fiber) *Fiber {

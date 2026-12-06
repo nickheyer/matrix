@@ -96,6 +96,7 @@ type Node struct {
 	ClipRect    term.Rect
 	ContentW    int
 	ContentH    int
+	Truncated   bool // True when KindText clipped horizontally or vertically during Paint
 
 	// Callback for UseMeasure / layout refs
 	OnLayout func(term.Rect)

@@ -132,7 +132,7 @@ func Box(props HostProps, children ...Node) *Element {
 		TypeID:   "box",
 		Name:     "Box",
 		Props:    props,
-		Children: FlattenChildren(children),
+		Children: flattenChildren(children),
 	}
 }
 
@@ -161,7 +161,7 @@ func Fragment(children ...Node) *Element {
 		Kind:     KindFragment,
 		TypeID:   "fragment",
 		Name:     "Fragment",
-		Children: FlattenChildren(children),
+		Children: flattenChildren(children),
 	}
 }
 
@@ -175,7 +175,7 @@ func Provider[T any](key ContextKey[T], value T, children ...Node) *Element {
 			Name:      key.Name(),
 			Value:     value,
 		},
-		Children: FlattenChildren(children),
+		Children: flattenChildren(children),
 	}
 }
 
@@ -188,7 +188,7 @@ func Portal(props PortalProps, children ...Node) *Element {
 		TypeID:   "portal",
 		Name:     "Portal",
 		Props:    props,
-		Children: FlattenChildren(children),
+		Children: flattenChildren(children),
 	}
 }
 
@@ -198,7 +198,7 @@ func ErrorBoundary(props ErrorBoundaryProps, children ...Node) *Element {
 		TypeID:   "error-boundary",
 		Name:     "ErrorBoundary",
 		Props:    props,
-		Children: FlattenChildren(children),
+		Children: flattenChildren(children),
 	}
 }
 
@@ -208,7 +208,7 @@ func Suspense(fallback Node, children ...Node) *Element {
 		TypeID:   "suspense",
 		Name:     "Suspense",
 		Props:    SuspenseProps{Fallback: fallback},
-		Children: FlattenChildren(children),
+		Children: flattenChildren(children),
 	}
 }
 
@@ -261,8 +261,8 @@ func FuncPointer(fn any) uintptr {
 	return v.Pointer()
 }
 
-// FlattenChildren strips nil nodes cleanly so conditional rendering works idiomatically.
-func FlattenChildren(children []Node) []Node {
+// flattenChildren strips nil nodes cleanly so conditional rendering works idiomatically.
+func flattenChildren(children []Node) []Node {
 	if len(children) == 0 {
 		return nil
 	}

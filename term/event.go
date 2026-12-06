@@ -67,7 +67,9 @@ type KeyEvent struct {
 
 func (KeyEvent) isEvent() {}
 
-// String formats the key event in canonical shortcut notation, e.g. "ctrl+k", "shift+tab", "f12".
+// String formats the key event in canonical shortcut notation, e.g. "ctrl+k", "shift+tab", "shift+g", "f12".
+// Uppercase ASCII letters ('A'-'Z') normalize to "shift+<lower>" so terminals sending either
+// ('G', ModNone), ('G', ModShift), or Kitty ('g', ModShift) all match identically.
 func (k KeyEvent) String() string {
 	var parts []string
 	if k.Mod.Has(ModCtrl) {
@@ -79,14 +81,26 @@ func (k KeyEvent) String() string {
 	if k.Mod.Has(ModSuper) {
 		parts = append(parts, "super")
 	}
-	if k.Mod.Has(ModShift) && k.Key != KeyBackTab && !(k.Key == KeyRune && k.Rune >= 'A' && k.Rune <= 'Z') {
-		parts = append(parts, "shift")
+
+	isUpperASCII := k.Key == KeyRune && k.Rune >= 'A' && k.Rune <= 'Z'
+	if k.Key != KeyBackTab {
+		if isUpperASCII {
+			parts = append(parts, "shift")
+		} else if k.Mod.Has(ModShift) {
+			if k.Key != KeyRune || (k.Rune >= 'a' && k.Rune <= 'z') || k.Mod&(ModCtrl|ModAlt|ModSuper) != 0 {
+				parts = append(parts, "shift")
+			}
+		}
 	}
 
 	var name string
 	switch k.Key {
 	case KeyRune:
-		name = strings.ToLower(string(k.Rune))
+		if isUpperASCII {
+			name = string(k.Rune + ('a' - 'A'))
+		} else {
+			name = string(k.Rune)
+		}
 	case KeyEnter:
 		name = "enter"
 	case KeyTab:
@@ -151,9 +165,15 @@ func (k KeyEvent) String() string {
 	return strings.Join(parts, "+")
 }
 
-// Matches checks whether the key event matches a canonical shortcut string (case-insensitive).
+// Matches checks whether the key event matches a canonical shortcut string.
+// Single uppercase ASCII letters like "G" match "shift+g" (distinguishing "G" from "g"),
+// while multi-token patterns like "Ctrl+K" or "Shift+Tab" match case-insensitively.
 func (k KeyEvent) Matches(pattern string) bool {
-	return strings.EqualFold(k.String(), strings.TrimSpace(pattern))
+	p := strings.TrimSpace(pattern)
+	if len(p) == 1 && p[0] >= 'A' && p[0] <= 'Z' {
+		return k.String() == "shift+"+string(p[0]+('a'-'A'))
+	}
+	return strings.EqualFold(k.String(), p)
 }
 
 // MouseButton identifies which mouse button was pressed or released.

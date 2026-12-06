@@ -32,7 +32,13 @@ type (
 	Resource[T any]   = fiber.Resource[T]
 	FocusOpts         = fiber.FocusOpts
 	FocusHandle       = fiber.FocusHandle
+	ClipboardHandle   = fiber.ClipboardHandle
+	Orientation       = fiber.Orientation
+	MediaQuery        = fiber.MediaQuery
+	AppHandle         = fiber.AppHandle
 	RuntimeServices   = fiber.RuntimeServices
+	Clock             = fiber.Clock
+	FakeClock         = fiber.FakeClock
 
 	Style               = style.Style
 	Color               = style.Color
@@ -44,14 +50,34 @@ type (
 	SyntheticKeyEvent   = layout.SyntheticKeyEvent
 	SyntheticMouseEvent = layout.SyntheticMouseEvent
 
-	Rect        = term.Rect
-	KeyEvent    = term.KeyEvent
-	MouseEvent  = term.MouseEvent
-	PasteEvent  = term.PasteEvent
-	ResizeEvent = term.ResizeEvent
+	Rect         = term.Rect
+	KeyEvent     = term.KeyEvent
+	MouseEvent   = term.MouseEvent
+	PasteEvent   = term.PasteEvent
+	ResizeEvent  = term.ResizeEvent
+	FocusEvent   = term.FocusEvent
+	Capabilities = term.Capabilities
 
-	Engine  = runtime.Engine
-	Options = runtime.Options
+	Engine          = runtime.Engine
+	Options         = runtime.Options
+	DevToolsFactory = runtime.DevToolsFactory
+)
+
+// NewFakeClock creates a deterministic Clock for testing time-based Hooks and keymaps.
+func NewFakeClock(start time.Time) *FakeClock {
+	return fiber.NewFakeClock(start)
+}
+
+// RealClock returns the standard OS-backed Clock.
+func RealClock() Clock {
+	return fiber.RealClock()
+}
+
+// Orientation constants for UseMediaQuery.
+const (
+	OrientationAny       = fiber.OrientationAny
+	OrientationLandscape = fiber.OrientationLandscape
+	OrientationPortrait  = fiber.OrientationPortrait
 )
 
 // OnMount is a sentinel dependency for running UseEffect / UseMemo once on initial mount.
@@ -74,9 +100,11 @@ func WithFPS(fps int) Option               { return func(o *Options) { o.TargetF
 func WithTimeSlice(d time.Duration) Option { return func(o *Options) { o.TimeSlice = d } }
 func WithInlineMode() Option               { return func(o *Options) { o.Inline = true } }
 func WithTerminal(t term.Terminal) Option  { return func(o *Options) { o.Terminal = t } }
-func WithoutSyncOutput() Option            { return func(o *Options) { o.SyncOutput = false } }
-func WithoutDevTools() Option              { return func(o *Options) { o.EnableDevTools = false } }
-func WithDevTools(fn runtime.DevToolsFactory) Option {
+func WithClock(clk Clock) Option           { return func(o *Options) { o.Clock = clk } }
+func WithoutSyncOutput() Option       { return func(o *Options) { o.SyncOutput = false } }
+func WithoutDevTools() Option         { return func(o *Options) { o.EnableDevTools = false } }
+func WithoutOverflowTooltips() Option { return func(o *Options) { o.DisableOverflowTooltips = true } }
+func WithDevTools(fn DevToolsFactory) Option {
 	return func(o *Options) {
 		o.EnableDevTools = true
 		o.DevToolsFactory = fn
@@ -313,4 +341,32 @@ func UseScopedKey(c *Ctx, scopeID string, global bool, fn func(*SyntheticKeyEven
 
 func UseMeasure(c *Ctx) (func(Rect), Rect) {
 	return fiber.UseMeasure(c)
+}
+
+func UseDebounce[T any](c *Ctx, value T, delay time.Duration) T {
+	return fiber.UseDebounce(c, value, delay)
+}
+
+func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
+	return fiber.UseThrottle(c, value, interval)
+}
+
+func UseClipboard(c *Ctx) ClipboardHandle {
+	return fiber.UseClipboard(c)
+}
+
+func UseMediaQuery(c *Ctx, query MediaQuery) bool {
+	return fiber.UseMediaQuery(c, query)
+}
+
+func UseSyncExternalStore[T any](c *Ctx, subscribe func(onStoreChange func()) Cleanup, getSnapshot func() T, deps ...any) T {
+	return fiber.UseSyncExternalStore(c, subscribe, getSnapshot, deps...)
+}
+
+func UseSyncExternalStoreWithEqual[T any](c *Ctx, subscribe func(onStoreChange func()) Cleanup, getSnapshot func() T, equal func(a, b T) bool, deps ...any) T {
+	return fiber.UseSyncExternalStoreWithEqual(c, subscribe, getSnapshot, equal, deps...)
+}
+
+func UseApp(c *Ctx) AppHandle {
+	return fiber.UseApp(c)
 }

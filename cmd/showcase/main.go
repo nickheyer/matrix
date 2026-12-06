@@ -193,10 +193,10 @@ func MissionControl(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 		pushToast("Theme Switched", "Active theme: "+themes[next].Name, ui.VariantSuccess)
 	}
 
-	// Global keyboard shortcuts
+	// Global keyboard shortcuts (includes ":" and Alt+P fallbacks for VS Code terminal where Ctrl+K is intercepted).
 	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
 		switch {
-		case ev.Matches("ctrl+k"):
+		case ev.Matches("ctrl+k") || ev.Matches("alt+p") || (ev.Key == term.KeyRune && ev.Rune == ':'):
 			ev.StopPropagation()
 			setPaletteOpen(!paletteOpen)
 		case ev.Matches("ctrl+t"):

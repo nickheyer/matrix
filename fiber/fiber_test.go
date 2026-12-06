@@ -59,7 +59,7 @@ func TestKeyedReconciliationPreservesHookState(t *testing.T) {
 	setOrder([]string{"c", "b", "a"})
 	flushAll(rec)
 
-	box := rec.Root.Container.Children[0]
+	box := rec.Container().Children[0]
 	got := []string{box.Children[0].Text, box.Children[1].Text, box.Children[2].Text}
 	want := []string{"c=1", "b=0", "a=2"}
 	for i := range want {
@@ -167,20 +167,20 @@ func TestErrorBoundaryRecoversAndResets(t *testing.T) {
 
 	rec.Render(FC0(app))
 	flushAll(rec)
-	if rec.Root.Container.Children[0].Text != "safe" {
-		t.Fatalf("expected safe, got %q", rec.Root.Container.Children[0].Text)
+	if rec.Container().Children[0].Text != "safe" {
+		t.Fatalf("expected safe, got %q", rec.Container().Children[0].Text)
 	}
 
 	setBoom(true)
 	flushAll(rec)
-	if got := rec.Root.Container.Children[0].Text; got != "caught:kaboom in component" {
+	if got := rec.Container().Children[0].Text; got != "caught:kaboom in component" {
 		t.Fatalf("expected error fallback, got %q", got)
 	}
 
 	setBoom(false)
 	resetBoundary()
 	flushAll(rec)
-	if got := rec.Root.Container.Children[0].Text; got != "safe" {
+	if got := rec.Container().Children[0].Text; got != "safe" {
 		t.Fatalf("expected recovery back to safe, got %q", got)
 	}
 }
@@ -207,7 +207,7 @@ func TestSuspenseAndUseResource(t *testing.T) {
 
 	rec.Render(FC0(app))
 	flushAll(rec)
-	if got := rec.Root.Container.Children[0].Text; got != "loading..." {
+	if got := rec.Container().Children[0].Text; got != "loading..." {
 		t.Fatalf("expected Suspense fallback, got %q", got)
 	}
 
@@ -217,13 +217,13 @@ func TestSuspenseAndUseResource(t *testing.T) {
 	for time.Now().Before(deadline) {
 		if rec.HasPendingWork() {
 			flushAll(rec)
-			if rec.Root.Container.Children[0].Text == "loaded-data" {
+			if rec.Container().Children[0].Text == "loaded-data" {
 				return
 			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("expected Suspense to resolve to loaded-data, got %q", rec.Root.Container.Children[0].Text)
+	t.Fatalf("expected Suspense to resolve to loaded-data, got %q", rec.Container().Children[0].Text)
 }
 
 func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
@@ -282,7 +282,7 @@ func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
 	if !committed2 {
 		t.Fatalf("expected SyncLane urgent update to commit immediately")
 	}
-	topText := rec.Root.Container.Children[0].Children[0].Text
+	topText := rec.Container().Children[0].Children[0].Text
 	if topText != "urgent:keypress!" {
 		t.Fatalf("expected urgent keypress committed immediately, got %q", topText)
 	}
@@ -292,7 +292,7 @@ func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
 
 	// Now finish the deferred transition!
 	flushAll(rec)
-	listBox := rec.Root.Container.Children[0].Children[1]
+	listBox := rec.Container().Children[0].Children[1]
 	if len(listBox.Children) != 500 {
 		t.Fatalf("expected 500 transition items after completion, got %d", len(listBox.Children))
 	}
@@ -324,14 +324,14 @@ func TestThreadSafeSetStateFromManyGoroutines(t *testing.T) {
 	wg.Wait()
 	flushAll(rec)
 
-	if got := rec.Root.Container.Children[0].Text; got != "800" {
+	if got := rec.Container().Children[0].Text; got != "800" {
 		t.Fatalf("expected 800 atomic increments across 16 goroutines, got %q", got)
 	}
 }
 
 func TestContextChangePiercesMemoBailout(t *testing.T) {
 	rec := NewReconciler(nil, nil)
-	ctxKey := vdom.NewContext[string]("Accent", "blue")
+	ctxKey := vdom.NewContext("Accent", "blue")
 	var setAccent func(string)
 	var siblingRenders atomic.Int32
 
@@ -360,7 +360,7 @@ func TestContextChangePiercesMemoBailout(t *testing.T) {
 
 	rec.Render(FC0(app))
 	flushAll(rec)
-	if got := rec.Root.Container.Children[0].Children[0].Text; got != "accent:blue" {
+	if got := rec.Container().Children[0].Children[0].Text; got != "accent:blue" {
 		t.Fatalf("expected accent:blue, got %q", got)
 	}
 	if siblingRenders.Load() != 1 {
@@ -370,12 +370,347 @@ func TestContextChangePiercesMemoBailout(t *testing.T) {
 	// Update Provider value — consumer MUST pierce Memo, sibling MUST remain bailed out!
 	setAccent("emerald")
 	flushAll(rec)
-	if got := rec.Root.Container.Children[0].Children[0].Text; got != "accent:emerald" {
+	if got := rec.Container().Children[0].Children[0].Text; got != "accent:emerald" {
 		t.Fatalf("expected Context change to pierce Memo bailout to accent:emerald, got %q", got)
 	}
 	if siblingRenders.Load() != 1 {
 		t.Fatalf("expected non-consuming Memo sibling to stay at 1 render, got %d", siblingRenders.Load())
 	}
+}
+
+func TestCloneChildFibersPanicsOnAlreadyClonedChildren(t *testing.T) {
+	curChild := newFiber(HostText, nil, "child")
+	curParent := newFiber(HostComponent, nil, "parent")
+	curParent.Child = curChild
+	curChild.Return = curParent
+
+	wipParent := createWorkInProgress(curParent, nil)
+	// First clone transitions wipParent.Child from curChild to curChild.Alternate (valid).
+	cloneChildFibers(curParent, wipParent)
+	if wipParent.Child == curParent.Child {
+		t.Fatalf("expected cloneChildFibers to clone wipParent.Child away from curParent.Child")
+	}
+
+	// Second clone with wipParent.Child != curParent.Child must panic instead of
+	// calling createWorkInProgress on the WIP child and corrupting curChild in place.
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		cloneChildFibers(curParent, wipParent)
+	}()
+	if recovered == nil {
+		t.Fatalf("expected cloneChildFibers to panic when wip.Child != current.Child")
+	}
+	if curChild.ClonedWithoutUpdate {
+		t.Fatalf("expected committed curChild not to be mutated in place")
+	}
+}
+
+func TestErrorBoundaryCatchesPanicFromBailedOutDescendantAndUnwindsContext(t *testing.T) {
+	rec := NewReconciler(nil, nil)
+	themeCtx := vdom.NewContext("theme", "default")
+
+	var setCrash func(bool)
+	var resetBoundary func()
+	var childCleanups atomic.Int32
+	var appRenders atomic.Int32
+
+	fallbackView := func(c *Ctx, errMsg string) vdom.Node {
+		theme := UseContext(c, themeCtx)
+		return vdom.Text(fmt.Sprintf("caught:%s@%s", errMsg, theme), vdom.HostProps{})
+	}
+
+	child := func(c *Ctx) vdom.Node {
+		crash, setC := UseState(c, false)
+		setCrash = setC
+		UseEffect(c, func() Cleanup {
+			return func() { childCleanups.Add(1) }
+		}, []any{})
+		theme := UseContext(c, themeCtx)
+		if crash {
+			panic("descendant boom")
+		}
+		return vdom.Text("ok:"+theme, vdom.HostProps{})
+	}
+
+	sibling := func(c *Ctx) vdom.Node {
+		theme := UseContext(c, themeCtx)
+		return vdom.Text("sib:"+theme, vdom.HostProps{})
+	}
+
+	app := func(c *Ctx) vdom.Node {
+		appRenders.Add(1)
+		return vdom.Provider(themeCtx, "outer",
+			vdom.Box(
+				vdom.HostProps{},
+				vdom.ErrorBoundary(
+					vdom.ErrorBoundaryProps{
+						Fallback: func(err error, _ string, reset func()) vdom.Node {
+							resetBoundary = reset
+							return FC(fallbackView, err.Error())
+						},
+					},
+					vdom.Provider(themeCtx, "inner", FC0(child)),
+				),
+				FC0(sibling),
+			),
+		)
+	}
+
+	rec.Render(FC0(app))
+	flushAll(rec)
+	if got := rec.Container().Children[0].Children[0].Text; got != "ok:inner" {
+		t.Fatalf("expected ok:inner, got %q", got)
+	}
+	if got := rec.Container().Children[0].Children[1].Text; got != "sib:outer" {
+		t.Fatalf("expected sib:outer, got %q", got)
+	}
+	if len(rec.contextStack) != 0 {
+		t.Fatalf("expected empty contextStack after mount, got %d", len(rec.contextStack))
+	}
+
+	// Trigger state update strictly BELOW ErrorBoundary so ErrorBoundary enters via bailout.
+	setCrash(true)
+	flushAll(rec)
+	if appRenders.Load() != 1 {
+		t.Fatalf("expected App to bail out (1 render), got %d", appRenders.Load())
+	}
+	if got := rec.Container().Children[0].Children[0].Text; got != "caught:descendant boom@outer" {
+		t.Fatalf("expected fallback with outer context, got %q", got)
+	}
+	if got := rec.Container().Children[0].Children[1].Text; got != "sib:outer" {
+		t.Fatalf("expected sibling with outer context, got %q", got)
+	}
+	if len(rec.contextStack) != 0 {
+		t.Fatalf("expected empty contextStack after ErrorBoundary unwind, got %d", len(rec.contextStack))
+	}
+	if childCleanups.Load() != 1 {
+		t.Fatalf("expected crashed child unmount cleanup to run once, got %d", childCleanups.Load())
+	}
+
+	// Resetting ErrorBoundary remounts the child cleanly (with fresh non-crashing state).
+	resetBoundary()
+	flushAll(rec)
+	if got := rec.Container().Children[0].Children[0].Text; got != "ok:inner" {
+		t.Fatalf("expected recovery to ok:inner, got %q", got)
+	}
+}
+
+func TestNestedErrorBoundaryCatchesFallbackPanic(t *testing.T) {
+	rec := NewReconciler(nil, nil)
+	var setCrash func(bool)
+
+	badFallback := func(c *Ctx) vdom.Node {
+		panic("fallback boom")
+	}
+
+	child := func(c *Ctx) vdom.Node {
+		crash, setC := UseState(c, false)
+		setCrash = setC
+		if crash {
+			panic("child boom")
+		}
+		return vdom.Text("ok", vdom.HostProps{})
+	}
+
+	app := func(c *Ctx) vdom.Node {
+		return vdom.ErrorBoundary(
+			vdom.ErrorBoundaryProps{
+				Fallback: func(err error, _ string, _ func()) vdom.Node {
+					return vdom.Text("outer:"+err.Error(), vdom.HostProps{})
+				},
+			},
+			vdom.ErrorBoundary(
+				vdom.ErrorBoundaryProps{
+					Fallback: func(_ error, _ string, _ func()) vdom.Node {
+						return FC0(badFallback)
+					},
+				},
+				FC0(child),
+			),
+		)
+	}
+
+	rec.Render(FC0(app))
+	flushAll(rec)
+	if got := rec.Container().Children[0].Text; got != "ok" {
+		t.Fatalf("expected ok, got %q", got)
+	}
+
+	setCrash(true)
+	flushAll(rec)
+	if got := rec.Container().Children[0].Text; got != "outer:fallback boom" {
+		t.Fatalf("expected outer ErrorBoundary to catch fallback panic, got %q", got)
+	}
+}
+
+func TestSuspenseCatchesPostMountDescendantSuspendAndUnwindsContext(t *testing.T) {
+	rec := NewReconciler(nil, nil)
+	themeCtx := vdom.NewContext("theme", "default")
+	gate := make(chan struct{})
+	res := NewResource(context.Background(), func(_ context.Context) (string, error) {
+		<-gate
+		return "loaded", nil
+	})
+
+	var shouldLoad atomic.Bool
+	var setTick func(int)
+
+	fallbackView := func(c *Ctx) vdom.Node {
+		theme := UseContext(c, themeCtx)
+		return vdom.Text("loading:"+theme, vdom.HostProps{})
+	}
+
+	child := func(c *Ctx) vdom.Node {
+		tick, setT := UseState(c, 0)
+		setTick = setT
+		_ = tick
+		theme := UseContext(c, themeCtx)
+		if shouldLoad.Load() {
+			val, _ := UseResource(c, res)
+			return vdom.Text(val+":"+theme, vdom.HostProps{})
+		}
+		return vdom.Text("idle:"+theme, vdom.HostProps{})
+	}
+
+	sibling := func(c *Ctx) vdom.Node {
+		theme := UseContext(c, themeCtx)
+		return vdom.Text("sib:"+theme, vdom.HostProps{})
+	}
+
+	app := func(c *Ctx) vdom.Node {
+		return vdom.Provider(themeCtx, "outer",
+			vdom.Box(
+				vdom.HostProps{},
+				vdom.Suspense(
+					FC0(fallbackView),
+					vdom.Provider(themeCtx, "inner", FC0(child)),
+				),
+				FC0(sibling),
+			),
+		)
+	}
+
+	rec.Render(FC0(app))
+	flushAll(rec)
+	if got := rec.Container().Children[0].Children[0].Text; got != "idle:inner" {
+		t.Fatalf("expected idle:inner, got %q", got)
+	}
+
+	// Trigger suspension strictly BELOW already-mounted Suspense (bailout path).
+	shouldLoad.Store(true)
+	setTick(1)
+	flushAll(rec)
+	if got := rec.Container().Children[0].Children[0].Text; got != "loading:outer" {
+		t.Fatalf("expected loading:outer fallback, got %q", got)
+	}
+	if got := rec.Container().Children[0].Children[1].Text; got != "sib:outer" {
+		t.Fatalf("expected sib:outer, got %q", got)
+	}
+	if len(rec.contextStack) != 0 {
+		t.Fatalf("expected empty contextStack after Suspense unwind, got %d", len(rec.contextStack))
+	}
+
+	close(gate)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if rec.HasPendingWork() {
+			flushAll(rec)
+			if got := rec.Container().Children[0].Children[0].Text; got == "loaded:inner" {
+				if len(rec.contextStack) != 0 {
+					t.Fatalf("expected empty contextStack after Suspense resolve, got %d", len(rec.contextStack))
+				}
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected Suspense to resolve to loaded:inner, got %q", rec.Container().Children[0].Children[0].Text)
+}
+
+func TestSuspenseDoubleSuspendPreservesFallbackEffects(t *testing.T) {
+	rec := NewReconciler(nil, nil)
+	gate1 := make(chan struct{})
+	gate2 := make(chan struct{})
+
+	res1 := NewResource(context.Background(), func(_ context.Context) (string, error) {
+		<-gate1
+		return "a", nil
+	})
+	res2 := NewResource(context.Background(), func(_ context.Context) (string, error) {
+		<-gate2
+		return "b", nil
+	})
+
+	var fallbackMounts atomic.Int32
+	var fallbackCleanups atomic.Int32
+
+	fallbackView := func(c *Ctx) vdom.Node {
+		UseEffect(c, func() Cleanup {
+			fallbackMounts.Add(1)
+			return func() { fallbackCleanups.Add(1) }
+		}, []any{})
+		return vdom.Text("loading", vdom.HostProps{})
+	}
+
+	reader := func(c *Ctx) vdom.Node {
+		v1, _ := UseResource(c, res1)
+		v2, _ := UseResource(c, res2)
+		return vdom.Text("both:"+v1+"+"+v2, vdom.HostProps{})
+	}
+
+	app := func(c *Ctx) vdom.Node {
+		return vdom.Suspense(FC0(fallbackView), FC0(reader))
+	}
+
+	rec.Render(FC0(app))
+	flushAll(rec)
+	if got := rec.Container().Children[0].Text; got != "loading" {
+		t.Fatalf("expected loading, got %q", got)
+	}
+	if fallbackMounts.Load() != 1 || fallbackCleanups.Load() != 0 {
+		t.Fatalf("expected 1 fallback mount / 0 cleanups, got %d / %d", fallbackMounts.Load(), fallbackCleanups.Load())
+	}
+
+	// Resolve res1 only: Suspense retries reader, which suspends again on res2.
+	// The fallback remains mounted and its effect cleanup MUST NOT fire!
+	close(gate1)
+	deadline := time.Now().Add(time.Second)
+	retried := false
+	for time.Now().Before(deadline) {
+		if rec.HasPendingWork() {
+			flushAll(rec)
+			retried = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !retried {
+		t.Fatalf("expected Suspense wake-up after res1 resolved")
+	}
+	if got := rec.Container().Children[0].Text; got != "loading" {
+		t.Fatalf("expected fallback to remain mounted after second suspend, got %q", got)
+	}
+	if fallbackCleanups.Load() != 0 {
+		t.Fatalf("expected still-mounted fallback cleanup not to fire on re-suspend, got %d", fallbackCleanups.Load())
+	}
+
+	// Now resolve res2: reader succeeds and fallback unmounts cleanly once.
+	close(gate2)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if rec.HasPendingWork() {
+			flushAll(rec)
+			if got := rec.Container().Children[0].Text; got == "both:a+b" {
+				if fallbackCleanups.Load() != 1 {
+					t.Fatalf("expected fallback cleanup to fire once upon resolution, got %d", fallbackCleanups.Load())
+				}
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected both:a+b, got %q", rec.Container().Children[0].Text)
 }
 
 func BenchmarkReconcile1000Nodes(b *testing.B) {
@@ -394,8 +729,8 @@ func BenchmarkReconcile1000Nodes(b *testing.B) {
 	flushAll(rec)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for i := 0; b.Loop(); i++ {
 		setTick(i + 1)
 		rec.PerformWork(100 * time.Millisecond)
 	}
@@ -421,8 +756,8 @@ func BenchmarkMemoBailout1000(b *testing.B) {
 	flushAll(rec)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for i := 0; b.Loop(); i++ {
 		setTick(i + 1)
 		rec.PerformWork(100 * time.Millisecond)
 	}

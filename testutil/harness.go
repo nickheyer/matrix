@@ -13,24 +13,50 @@ import (
 )
 
 // Harness drives a complete Matrix application deterministically in-memory without a real TTY.
+// By default it installs a deterministic FakeClock so time-based Hooks (UseInterval, UseDebounce,
+// UseThrottle, UseSpring, and keymap chords) run without real sleeps or flakiness.
 type Harness struct {
 	engine *runtime.Engine
 	mem    *term.MemoryTerminal
+	clock  *fiber.FakeClock
 }
 
-// New mounts rootFn inside an in-memory terminal of size width x height and performs the initial render.
+// New mounts rootFn inside an in-memory terminal of size width x height with a deterministic
+// FakeClock and performs the initial render.
 func New(rootFn func(c *matrix.Ctx) matrix.Node, width, height int) (*Harness, error) {
+	return NewWithOptions(rootFn, width, height)
+}
+
+// NewWithOptions mounts rootFn inside an in-memory terminal of size width x height, applying
+// any additional matrix.Option overrides (for example matrix.WithTheme or matrix.WithClock).
+func NewWithOptions(rootFn func(c *matrix.Ctx) matrix.Node, width, height int, optFns ...matrix.Option) (*Harness, error) {
 	mem := term.NewMemoryTerminal(width, height)
+	fc := fiber.NewFakeClock(time.Time{})
+
 	opts := devtools.Attach(runtime.DefaultOptions())
 	opts.Terminal = mem
+	opts.Clock = fc
 	opts.Headless = true
+	for _, fn := range optFns {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	if opts.Terminal == nil {
+		opts.Terminal = mem
+	}
+	if chosen, ok := opts.Clock.(*fiber.FakeClock); ok {
+		fc = chosen
+	} else {
+		fc = nil
+	}
 
 	eng, err := runtime.NewEngine(rootFn, opts)
 	if err != nil {
 		return nil, err
 	}
 	eng.FlushSync()
-	return &Harness{engine: eng, mem: mem}, nil
+	return &Harness{engine: eng, mem: mem, clock: fc}, nil
 }
 
 // Engine exposes the underlying runtime Engine for assertions and DevTools inspection.
@@ -38,6 +64,9 @@ func (h *Harness) Engine() *runtime.Engine { return h.engine }
 
 // Terminal exposes the backing MemoryTerminal.
 func (h *Harness) Terminal() *term.MemoryTerminal { return h.mem }
+
+// Clock returns the Harness's deterministic FakeClock (or nil if overridden with a custom Clock).
+func (h *Harness) Clock() *matrix.FakeClock { return h.clock }
 
 // SendKey injects a synthetic KeyEvent and flushes updates synchronously.
 func (h *Harness) SendKey(ev term.KeyEvent) {
@@ -76,7 +105,7 @@ func (h *Harness) Click(x, y int) {
 	h.engine.FlushSync()
 }
 
-// Drag presses left mouse at (x0, y0), drags through intermediate points to (x1, y1), and releases.
+// Drag presses left mouse at (x0, y0), drags to (x1, y1), and releases.
 func (h *Harness) Drag(x0, y0, x1, y1 int) {
 	h.engine.InjectEvent(term.MouseEvent{X: x0, Y: y0, Button: term.MouseLeft, Action: term.MousePress})
 	h.engine.FlushSync()
@@ -111,14 +140,42 @@ func (h *Harness) Resize(w, hgt int) {
 	h.engine.FlushSync()
 }
 
-// Step advances the engine clock by dt (useful for testing UseSpring animations).
+// Step advances the engine animations by dt and performs one render frame.
 func (h *Harness) Step(dt time.Duration) {
 	h.engine.Step(dt)
+}
+
+// AdvanceClock deterministically advances the Harness FakeClock by d, firing all due timers
+// (UseInterval, UseDebounce, UseThrottle, keymap chords) in chronological order, stepping
+// UseSpring animations smoothly at frame intervals, and flushing all renders & passive effects.
+func (h *Harness) AdvanceClock(d time.Duration) {
+	h.engine.AdvanceClock(d)
 }
 
 // Flush drains all pending Fiber lanes and passive effects.
 func (h *Harness) Flush() {
 	h.engine.FlushSync()
+}
+
+// WaitFor repeatedly flushes until pred returns true or timeout elapses.
+// Useful for waiting on genuine background goroutines (UseAsync, UseResource, UseStream).
+func (h *Harness) WaitFor(timeout time.Duration, pred func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		h.Flush()
+		if pred() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Clipboard returns the current text stored in the simulated terminal clipboard.
+func (h *Harness) Clipboard() string {
+	return h.mem.Clipboard()
 }
 
 // ScreenText returns the current rendered screen as plain multiline text.
@@ -142,9 +199,33 @@ func (h *Harness) FindByTestID(testID string) *layout.Node {
 	return findTestIDInSnap(snap, testID)
 }
 
+// FindAllByTestID returns all mounted host layout nodes matching testID in tree order.
+func (h *Harness) FindAllByTestID(testID string) []*layout.Node {
+	var out []*layout.Node
+	findAllTestIDInSnap(h.engine.FiberTreeSnapshot(), testID, &out)
+	return out
+}
+
+// FindByText returns the first mounted host text node whose Text contains substr.
+func (h *Harness) FindByText(substr string) *layout.Node {
+	return findTextInSnap(h.engine.FiberTreeSnapshot(), substr)
+}
+
 // ClickTestID locates a node by TestID and clicks the center of its bounding Rect.
 func (h *Harness) ClickTestID(testID string) bool {
 	n := h.FindByTestID(testID)
+	if n == nil || n.Rect.Empty() {
+		return false
+	}
+	cx := n.Rect.X + n.Rect.W/2
+	cy := n.Rect.Y + n.Rect.H/2
+	h.Click(cx, cy)
+	return true
+}
+
+// ClickText locates a text node containing substr and clicks the center of its bounding Rect.
+func (h *Harness) ClickText(substr string) bool {
+	n := h.FindByText(substr)
 	if n == nil || n.Rect.Empty() {
 		return false
 	}
@@ -169,6 +250,33 @@ func findTestIDInSnap(s *fiber.FiberSnapshot, id string) *layout.Node {
 	}
 	for _, ch := range s.Children {
 		if found := findTestIDInSnap(ch, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func findAllTestIDInSnap(s *fiber.FiberSnapshot, id string, out *[]*layout.Node) {
+	if s == nil {
+		return
+	}
+	if s.Rect != nil && s.Rect.TestID == id {
+		*out = append(*out, s.Rect)
+	}
+	for _, ch := range s.Children {
+		findAllTestIDInSnap(ch, id, out)
+	}
+}
+
+func findTextInSnap(s *fiber.FiberSnapshot, substr string) *layout.Node {
+	if s == nil {
+		return nil
+	}
+	if s.Rect != nil && s.Rect.Kind == layout.KindText && strings.Contains(s.Rect.Text, substr) {
+		return s.Rect
+	}
+	for _, ch := range s.Children {
+		if found := findTextInSnap(ch, substr); found != nil {
 			return found
 		}
 	}

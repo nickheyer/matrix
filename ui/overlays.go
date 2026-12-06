@@ -36,6 +36,11 @@ func Modal(props ModalProps, children ...matrix.Node) matrix.Node {
 func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 	p := mp.props
 	th := matrix.UseTheme(c)
+	win := matrix.UseWindowSize(c)
+	scrollY, setScrollY := matrix.UseState(c, 0)
+	onBodyMeasure, bodyRect := matrix.UseMeasure(c)
+	onContentMeasure, contentRect := matrix.UseMeasure(c)
+
 	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
 		if ev.Key == term.KeyEscape {
 			ev.StopPropagation()
@@ -49,6 +54,16 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 	if w.IsAuto() {
 		w = style.Cells(56)
 	}
+	maxW := max(20, win.W-4)
+	maxH := max(8, win.H-4)
+
+	maxScroll := max(0, contentRect.H-max(1, bodyRect.H))
+	if scrollY > maxScroll {
+		scrollY = maxScroll
+	}
+	if scrollY < 0 {
+		scrollY = 0
+	}
 
 	var body []matrix.Node
 	body = append(body, matrix.Row(
@@ -59,11 +74,37 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 				NoShrink:       true,
 			},
 		},
-		matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
-		matrix.Text("[ESC]", style.Style{FG: th.TextMuted}),
+		matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
+		matrix.Text("[ESC]", style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true}),
 	))
 	body = append(body, Divider(""))
-	body = append(body, matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(0, 1)}}, mp.children...))
+	body = append(body, matrix.Box(
+		matrix.HostProps{
+			ScrollY:  scrollY,
+			OnLayout: onBodyMeasure,
+			Style:    style.Style{FlexGrow: 1, Overflow: style.OverflowScroll, Padding: style.PadXY(0, 1)},
+			Handlers: matrix.EventHandlers{
+				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
+					if maxScroll <= 0 {
+						return
+					}
+					ev.StopPropagation()
+					if ev.Action == term.MouseWheelUp {
+						setScrollY(max(0, scrollY-2))
+					} else if ev.Action == term.MouseWheelDown {
+						setScrollY(min(maxScroll, scrollY+2))
+					}
+				},
+			},
+		},
+		matrix.Col(
+			matrix.HostProps{
+				OnLayout: onContentMeasure,
+				Style:    style.Style{NoShrink: true, Gap: 0},
+			},
+			mp.children...,
+		),
+	))
 	if p.Footer != nil {
 		body = append(body, Divider(""))
 		body = append(body, matrix.Row(
@@ -95,7 +136,9 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 				matrix.HostProps{
 					Style: style.Style{
 						Width:       w,
+						MaxWidth:    maxW,
 						Height:      p.Height,
+						MaxHeight:   maxH,
 						BG:          th.SurfaceOverlay,
 						Border:      th.BorderPreset,
 						BorderColor: th.BorderFocused,

@@ -23,7 +23,7 @@ This document defines the complete end-state architecture of `github.com/nickhey
 |---|---|---|
 | Double-buffered Fiber tree & keyed diff | Implemented | Pooled element/fiber slabs to drive steady-state render allocs near zero |
 | Priority Lanes & time-sliced preemption | Implemented | Automatic lane starvation expiration (low-priority lanes promote after deadline so work never starves under continuous input) |
-| `Memo`, early bailout & `Context` piercing | Implemented | Bitmask-accelerated context propagation + `UseSyncExternalStore` for external store adapters (Redux/Zustand-style zero-tearing subscriptions) |
+| `Memo`, early bailout & `Context` piercing | Implemented + `UseSyncExternalStore` | Bitmask-accelerated context propagation |
 | `ErrorBoundary` & `Suspense` | Implemented | Nested `SuspenseList` (reveal order: `forwards`, `backwards`, `together`), `Activity` / `Offscreen` boundary (hide tabs/panes while preserving Hook state, scroll offsets, and suspending effects cleanly) |
 | Dev-mode correctness checks | Partial | Strict mode opt-in (double-invoke pure render + effect mount/cleanup verification to catch impure components and leaked goroutines during `go test`) |
 
@@ -113,7 +113,7 @@ This document defines the complete end-state architecture of `github.com/nickhey
 
 ## Phased Delivery Roadmap
 
-### `v0.1` — Core Foundation *(Current Milestone — Complete)*
+### `v0.1` — Core Foundation *(Complete)*
 - Literal React Fiber concurrent reconciler (`Lanes`, time-slicing, keyed diff, `Memo`, early bailout, `Context` piercing `Memo`, `Portal`, `ErrorBoundary`, `Suspense`).
 - Full generic Hook suite (`UseState` through `UseSpring` / `UseStream` / `UseAsync`).
 - Retained Flexbox layout with dirty-subtree cache, z-ordered hit-testing, `PointerEvents`, and pointer capture.
@@ -121,12 +121,12 @@ This document defines the complete end-state architecture of `github.com/nickhey
 - 6 themes, 20+ widgets (including 1M-row `VirtualTable`, interactive draggable `Scrollbar`, `TextInput`/`TextArea` with undo/redo & scroll, `CommandPalette`, `Modal`, `ToastStack`, `SplitPane`, `TreeView`, `BrailleChart`, `Markdown`).
 - Draggable `F12` DevTools, headless `testutil` harness, 100k-row Mission Control showcase, cross-platform CI.
 
-### `v0.2` — Adoption & Ergonomics
-- Encapsulate internal reconciler details (`internal/` boundary review) and freeze ergonomic root APIs.
-- Declarative `keymap` package (chords, modes, auto-wired `StatusBar` & `CommandPalette`).
-- `examples/` gallery (`counter`, `form`, `logtail`, `kanban`, `3d-braille-renderer`) + *"Migrating from Bubble Tea"* guide + VHS demo recordings in `README.md`.
-- Additional Hooks: `UseDebounce`, `UseThrottle`, `UseClipboard`, `UseMediaQuery`, `UseSyncExternalStore`.
-- `testutil` golden snapshot testing (`AssertSnapshot`) and deterministic fake clock.
+### `v0.2` — Adoption & Ergonomics *(Current Milestone — Complete)*
+- Package boundary review & root API freeze: unexported internal reconciler state (`hook`, `effect`, `updateQueue`, `fiberRoot`, internal Fiber constructors), added `UseApp`, `Clock`/`FakeClock`, and canonical Shift/uppercase `KeyEvent` matching while keeping extension packages cleanly importable.
+- Declarative `keymap` package: multi-key chords (`g g`, `ctrl+x ctrl+s`, `space f f`), modal modes (`ModeNormal`/`ModeInsert`/`ModeVisual`), focus scopes, `When` predicates, startup conflict validation (`NewStrict`), and automatic `StatusBar`, `CommandPalette`, and `HelpModal` adapters.
+- Tested `examples/` gallery (`counter`, `form`, `logtail`, `kanban`, `3d-braille-renderer`) + [Migrating from Bubble Tea](MIGRATING_FROM_BUBBLE_TEA.md) guide + VHS demo tapes in `docs/demos/`.
+- Additional Hooks: `UseDebounce`, `UseThrottle`, `UseClipboard`, `UseMediaQuery`, `UseSyncExternalStore` (+ `UseSyncExternalStoreWithEqual`), `UseApp`, and deterministic Clock-backed `UseInterval`.
+- `testutil` golden snapshot testing (`AssertSnapshot` / `AssertPlainSnapshot` with `-update` flag), semantic queries (`FindByText`, `ClickText`, `FindAllByTestID`, `WaitFor`), and deterministic `FakeClock` (`AdvanceClock`).
 
 ### `v0.3` — Rich Graphics, Grid & Editor Engine
 - Active terminal capability probing (`DECRQM`, `OSC 11` auto dark/light theme).
