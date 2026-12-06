@@ -1,0 +1,154 @@
+package term
+
+import (
+	"bytes"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/nickheyer/matrix/style"
+)
+
+func TestCellBufferUnicodeAndAlphaCompositing(t *testing.T) {
+	buf := NewBuffer(20, 4)
+	buf.Clear(style.RGB(20, 20, 40))
+
+	// Draw wide CJK and emoji characters.
+	w := buf.DrawText(0, 0, 20, "Hi世界🚀!", style.RGB(255, 255, 255), style.NoColor, style.NoColor, style.AttrBold, "")
+	if w != 9 { // H(1) i(1) 世(2) 界(2) 🚀(2) !(1)
+		t.Fatalf("expected display width 9, got %d", w)
+	}
+	if buf.At(2, 0).Width != 2 || buf.At(3, 0).Width != 0 {
+		t.Fatalf("expected wide char width=2 at x=2 and continuation width=0 at x=3, got %d and %d", buf.At(2, 0).Width, buf.At(3, 0).Width)
+	}
+
+	// Overwriting continuation half of wide char must clean up its leading half.
+	buf.SetCell(3, 0, Cell{Rune: 'X', Width: 1, FG: style.RGB(255, 0, 0)})
+	if buf.At(2, 0).Rune != ' ' || buf.At(2, 0).Width != 1 {
+		t.Fatalf("expected orphaned left half of wide char to be cleared to space, got %+v", buf.At(2, 0))
+	}
+
+	// Translucent backdrop fill should blend over existing BG while preserving glyphs!
+	buf.FillRect(Rect{0, 0, 20, 1}, style.RGBA(0, 0, 0, 128), 0)
+	c := buf.At(0, 0)
+	if c.Rune != 'H' {
+		t.Fatalf("expected translucent FillRect with ch=0 to preserve glyph 'H', got %q", c.Rune)
+	}
+	if c.BG.B >= 40 {
+		t.Fatalf("expected BG blue channel to be darkened from 40, got %d", c.BG.B)
+	}
+}
+
+func TestDiffRendererIncrementalEfficiency(t *testing.T) {
+	dr := NewDiffRenderer(80, 24, style.ProfileTrueColor)
+	dr.Back.Clear(style.RGB(22, 22, 30))
+	dr.Back.DrawText(2, 2, 40, "Hello Matrix", style.RGB(122, 162, 247), style.NoColor, style.NoColor, style.AttrBold, "")
+
+	var out bytes.Buffer
+	st1, err := dr.DiffAndFlush(&out, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st1.FullRedraw || st1.CellsChanged != 80*24 {
+		t.Fatalf("expected initial full redraw of %d cells, got %+v", 80*24, st1)
+	}
+	if !strings.HasPrefix(out.String(), "\x1b[?2026h") || !strings.HasSuffix(out.String(), "\x1b[?2026l") {
+		t.Fatalf("expected DEC 2026 synchronized output framing")
+	}
+
+	// Now change ONE single cell and verify incremental diff!
+	out.Reset()
+	dr.Back.SetCell(10, 5, Cell{Rune: '★', Width: 1, FG: style.RGB(0, 245, 160), BG: style.RGB(22, 22, 30)})
+	st2, err := dr.DiffAndFlush(&out, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.FullRedraw || st2.CellsChanged != 1 {
+		t.Fatalf("expected incremental diff of exactly 1 cell, got %+v", st2)
+	}
+	if st2.BytesWritten > 80 {
+		t.Fatalf("expected tiny ANSI delta (<80 bytes), got %d bytes", st2.BytesWritten)
+	}
+}
+
+func TestInputParserProtocols(t *testing.T) {
+	var p InputParser
+
+	// Kitty keyboard protocol: Ctrl+K -> ESC[107;5u
+	evs := p.Feed([]byte("\x1b[107;5u"), false)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 kitty key event, got %d", len(evs))
+	}
+	ke, ok := evs[0].(KeyEvent)
+	if !ok || !ke.Matches("ctrl+k") {
+		t.Fatalf("expected ctrl+k, got %+v (%s)", evs[0], ke.String())
+	}
+
+	// SGR 1006 Mouse Press at (15, 8) -> 0-based (14, 7)
+	evs = p.Feed([]byte("\x1b[<0;15;8M"), false)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 mouse event, got %d", len(evs))
+	}
+	me, ok := evs[0].(MouseEvent)
+	if !ok || me.X != 14 || me.Y != 7 || me.Button != MouseLeft || me.Action != MousePress {
+		t.Fatalf("unexpected SGR mouse event: %+v", me)
+	}
+
+	// Bracketed paste spanning two chunks
+	evs = p.Feed([]byte("\x1b[200~hello "), false)
+	if len(evs) != 0 {
+		t.Fatalf("expected 0 events mid-paste, got %d", len(evs))
+	}
+	evs = p.Feed([]byte("world\x1b[201~"), false)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 paste event, got %d", len(evs))
+	}
+	if pe, ok := evs[0].(PasteEvent); !ok || pe.Text != "hello world" {
+		t.Fatalf("unexpected paste event: %+v", evs[0])
+	}
+
+	// F12 + Focus In
+	evs = p.Feed([]byte("\x1b[24~\x1b[I"), false)
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(evs))
+	}
+	if ke2, ok := evs[0].(KeyEvent); !ok || ke2.Key != KeyF12 {
+		t.Fatalf("expected F12, got %+v", evs[0])
+	}
+	if fe, ok := evs[1].(FocusEvent); !ok || !fe.Focused {
+		t.Fatalf("expected FocusIn, got %+v", evs[1])
+	}
+}
+
+func BenchmarkDiffIncremental240x80(b *testing.B) {
+	dr := NewDiffRenderer(240, 80, style.ProfileTrueColor)
+	dr.Back.Clear(style.RGB(22, 22, 30))
+	_, _ = dr.DiffAndFlush(io.Discard, true)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r := rune('A' + (i % 26))
+		dr.Back.SetCell(i%240, (i/240)%80, Cell{
+			Rune:  r,
+			Width: 1,
+			FG:    style.RGB(122, 162, 247),
+			BG:    style.RGB(22, 22, 30),
+		})
+		_, _ = dr.DiffAndFlush(io.Discard, false)
+	}
+}
+
+func BenchmarkDiffFull240x80(b *testing.B) {
+	dr := NewDiffRenderer(240, 80, style.ProfileTrueColor)
+	dr.Back.Clear(style.RGB(22, 22, 30))
+	for y := 0; y < 80; y++ {
+		dr.Back.DrawText(0, y, 240, "Matrix concurrent virtual DOM TUI benchmark line with ANSI diffing", style.RGB(192, 202, 245), style.NoColor, style.NoColor, style.AttrNone, "")
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = dr.DiffAndFlush(io.Discard, true)
+	}
+}

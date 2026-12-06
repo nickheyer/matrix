@@ -1,0 +1,151 @@
+# Matrix — Long-Term Vision & Complete Roadmap
+
+This document defines the complete end-state architecture of `github.com/nickheyer/matrix`: what a production-grade, full-featured, zero-lag Virtual DOM TUI platform for Go looks like without time constraints, and the phased milestones to get there from today's codebase.
+
+---
+
+## Design Principles (Non-Negotiable Invariants)
+
+1. **Input never blocks.** Raw terminal reads, escape parsing, and urgent `SyncLane` updates always preempt background work, transitions, and heavy renders.
+2. **0% idle CPU.** When no input, animation, or state update is pending, the runtime blocks completely on OS readiness / Go channels.
+3. **Zero-allocation steady-state diffing.** Terminal frame diffing and ANSI emission stay zero-alloc in the hot path regardless of terminal resolution.
+4. **Minimal core dependency footprint.** Core `matrix` stays restricted to Go stdlib + `golang.org/x/sys` + `github.com/rivo/uniseg`. Heavy integrations (Tree-sitter, SSH servers, SQL/Arrow tables, image decoders) live in optional extension modules.
+5. **Single-writer Fiber tree.** Background goroutines enqueue state/lane updates through bounded/coalesced inboxes; only the reconciler goroutine mutates Fiber and layout trees.
+6. **Look finished out of the box.** Cohesive semantic design tokens, crisp Unicode geometry, smooth motion, and desktop-grade mouse + keyboard ergonomics are defaults, not add-ons.
+
+---
+
+## The Complete Form (End-State Capabilities)
+
+### 1. Reconciler & Reactive Core (`vdom`, `fiber`)
+
+| Capability | Current Status | Complete End-State |
+|---|---|---|
+| Double-buffered Fiber tree & keyed diff | Implemented | Pooled element/fiber slabs to drive steady-state render allocs near zero |
+| Priority Lanes & time-sliced preemption | Implemented | Automatic lane starvation expiration (low-priority lanes promote after deadline so work never starves under continuous input) |
+| `Memo`, early bailout & `Context` piercing | Implemented | Bitmask-accelerated context propagation + `UseSyncExternalStore` for external store adapters (Redux/Zustand-style zero-tearing subscriptions) |
+| `ErrorBoundary` & `Suspense` | Implemented | Nested `SuspenseList` (reveal order: `forwards`, `backwards`, `together`), `Activity` / `Offscreen` boundary (hide tabs/panes while preserving Hook state, scroll offsets, and suspending effects cleanly) |
+| Dev-mode correctness checks | Partial | Strict mode opt-in (double-invoke pure render + effect mount/cleanup verification to catch impure components and leaked goroutines during `go test`) |
+
+---
+
+### 2. Layout, Layering & Compositing (`layout`)
+
+- **CSS Flexbox (complete):** Full spec parity including `Order`, `AlignContent`, `AspectRatio`, `min-content` / `max-content` / `fit-content` sizing, and pooled scratch slices (0-alloc cached layout passes).
+- **CSS Grid:** Native 2D grid tracks (`GridTemplateColumns`, `GridTemplateRows`, `fr`, `minmax()`, `ColSpan`, `RowSpan`, `GridAutoFlow`) for dense IDE and observability layouts.
+- **Sticky Positioning (`PositionSticky`):** Pinned section headers inside `ScrollView`/`VirtualList` and pinned left/right columns inside `VirtualTable`.
+- **Composited Offscreen Layer Surfaces:**
+  - Independent `term.Buffer` backing stores for high-frequency regions (scrollable viewports, floating windows, overlays).
+  - Dragging a floating window or scrolling a pane becomes an O(viewport) cell-blit + dirty-rect composite without re-painting untouched background panes.
+- **Spatial Focus Navigation:** Geometric directional focus (`MoveFocus(Up|Down|Left|Right)`) computed directly from host `Rect`s alongside Tab order and scoped focus traps.
+
+---
+
+### 3. Terminal Engine, Protocols & Graphics (`term`, `runtime`)
+
+- **Active Terminal Capability Negotiation:**
+  - Startup query (`DA1`, `XTVERSION`, `DECRQM` for Mode 2026, `CSI ? u` for Kitty keyboard, `OSC 11` background luminance query for automatic Dark/Light theme selection!) with tight timeout fallback so legacy terminals (`Apple_Terminal`, `linux`, `dumb`, older `screen`/`tmux`) degrade cleanly.
+- **Unified Graphics Surface on `Canvas`:**
+  - **Kitty Graphics Protocol** (true pixel RGBA images, alpha blending, animations).
+  - **Sixel** fallback for xterm/mlterm/foot/WezTerm.
+  - **Sub-cell Software Framebuffer** (`HalfBlock` 1×2 RGBA, `Quadrant`/`Sextant` 2×3, and `Braille` 2×4) with built-in 2D raster primitives (lines, circles, filled polygons, image downscaler) so charts, image previews, and real-time 2D/3D canvases run smoothly in *any* terminal.
+- **Full Modern Protocol Suite:**
+  - Kitty Keyboard Protocol (press/repeat/release, unambiguous modifiers, functional keys).
+  - SGR 1006 Mouse (press, release, drag, hover, horizontal/vertical wheel, pointer capture, double/triple click synthesis).
+  - Bracketed Paste, Focus In/Out, OSC 52 Clipboard (both write and async read), OSC 8 Hyperlinks, OSC 9/99 Desktop Notifications, OSC 7 CWD reporting.
+  - Unix `SIGWINCH`, `SIGTSTP`/`SIGCONT` suspend-resume; Windows Virtual Terminal + native console resize/input events.
+- **Dual Rendering Modes:**
+  - **AltScreen Mode** (full-viewport apps).
+  - **Inline Mode** (renders dynamically sized interactive components directly beneath the shell prompt while preserving terminal scrollback — ideal for CLIs, installers, wizards, and progress UIs).
+- **Pluggable Transport Backends (`term.Terminal`):**
+  - Local TTY (Linux, macOS, BSD, Windows).
+  - In-memory deterministic backend (`term.MemoryTerminal` for `testutil`).
+  - Optional extension adapters: **SSH Server Backend** (serve any Matrix app over SSH via `golang.org/x/crypto/ssh`) and **WebSocket / xterm.js Backend** (run the exact same TUI in a browser!).
+
+---
+
+### 4. Text Editing, Typography & Rich Content (`ui/editor`, `ui/markdown`)
+
+- **Piece-Table / Rope Text Engine:**
+  - O(log N) editing on 10MB+ files without whole-file string copies.
+  - Multi-cursor, Shift+Arrow & mouse drag text selection, word/line double/triple-click selection, clipboard copy/cut/paste, grouped undo/redo transactions, soft-wrap, code folding, incremental regex find & replace.
+  - Gutter slots (line numbers, git diff markers, breakpoints) and inline diagnostic squiggles using native terminal curly/colored underlines (`SGR 4:3` + `58:2`).
+  - Pluggable syntax highlighter interface (zero-dep core; optional `matrix-syntax` extension wrapping Chroma or Tree-sitter).
+- **Rich Markdown & Document Viewer:**
+  - Full CommonMark + GFM tables, task lists, nested blockquotes, clickable OSC 8 links, inline code/bold/italic/strikethrough spans, fenced code blocks with copy button, and embedded `Canvas` images.
+
+---
+
+### 5. Enterprise Widget Suite & Window Management (`ui`)
+
+- **Virtual DataGrid Pro:**
+  - Variable-height virtualized rows (measured & cached Fenwick/prefix-sum height tree for O(log N) scroll offset lookup across millions of rows).
+  - Mouse-draggable column resizing and column reordering, pinned left/right columns, multi-row selection, inline cell editing, grouped/collapsible sections, streaming data source adapter.
+- **Docking & Floating Window Manager (`ui.Workspace`):**
+  - Tiling splits, tabbed pane groups, tear-off floating draggable/resizable windows with snap-to-edge drop zones, maximize/minimize, and JSON layout persistence (enables IDE-class multi-pane TUIs).
+- **Declarative Keymap & Command System (`keymap`):**
+  - Single source of truth binding chords (`g g`, `ctrl+x ctrl+s`), modal modes (Normal/Insert/Visual), and contextual scopes (`when` predicates) — automatically populates `StatusBar` hints, `CommandPalette`, and help overlays with compile/startup conflict detection.
+- **Data Visualization Suite:**
+  - High-res Braille & Half-Block Line, Area, Scatter, Candlestick, Stacked Bar, Histogram, Heatmap, Gauge, Flamegraph, and DAG/Node Graph widgets with mouse hover tooltips and pan/zoom.
+- **Forms & Navigation:**
+  - Schema-validated Forms, Date/Time picker, File/Directory browser, Combobox/MultiSelect, Breadcrumbs, Stepper/Wizard, Accordion, Context Menu (right-click via Portal), Popover, and Tooltip (hover-delayed via Portal).
+- **Screen Router (optional `matrix-router`):**
+  - Stack/tab/nested route navigation, typed route params, transitions, deep-link state restoration.
+
+---
+
+### 6. Developer Experience, DevTools Pro & Testing (`devtools`, `testutil`)
+
+- **DevTools Pro:**
+  - **Live Performance & Flamegraph:** Phase timings, frame-time sparkline, per-commit Fiber flamegraph.
+  - **Paint Flashing Mode:** Temporarily tints every cell redrawn in the previous frame so developers immediately spot accidental over-rendering.
+  - **Live Hook & Props Inspector:** Expand any mounted Fiber to inspect current `UseState`/`UseReducer`/`UseContext` values, render count, and bounding rect.
+  - **Event & Focus Trace Log:** Live stream of dispatched key/mouse/focus events showing which node handled or stopped propagation.
+  - **Remote Out-of-Process DevTools:** Expose a Unix domain socket (`MATRIX_DEVTOOLS_SOCK`) so a second terminal can run `matrix-devtools attach` without covering a single cell of the app under inspection.
+- **Testing & Quality (`testutil`):**
+  - Deterministic virtual terminal (`testutil.New`), synthetic key/mouse/drag/wheel/paste/resize drivers, semantic queries (`FindByTestID`, `FindByText`, `FindByRole`), deterministic fake clock (`AdvanceClock`) for testing `UseInterval`/`UseSpring`/`UseDebounce` without real sleeps.
+  - **Golden Snapshot Testing:** `h.AssertSnapshot(t, "name")` comparing plain text + ANSI style diffs with `-update` flag.
+  - **Fuzzing & Benchmark Gates:** Continuous fuzzing of the ANSI input parser, Flexbox layout solver, and keyed reconciler; `benchstat` regression gates in CI.
+- **Accessibility & Graceful Degradation:**
+  - Full keyboard-only operation for every widget, high-contrast light/dark themes, `NO_COLOR` compliance, and non-TTY fallback rendering for piped/CI output.
+
+---
+
+## Phased Delivery Roadmap
+
+### `v0.1` — Core Foundation *(Current Milestone — Complete)*
+- Literal React Fiber concurrent reconciler (`Lanes`, time-slicing, keyed diff, `Memo`, early bailout, `Context` piercing `Memo`, `Portal`, `ErrorBoundary`, `Suspense`).
+- Full generic Hook suite (`UseState` through `UseSpring` / `UseStream` / `UseAsync`).
+- Retained Flexbox layout with dirty-subtree cache, z-ordered hit-testing, `PointerEvents`, and pointer capture.
+- Zero-alloc double-buffered ANSI diff renderer with DEC 2026, `uniseg` grapheme clusters, alpha compositing, Unix `SIGTSTP`/`SIGCONT`, Windows resize watcher, capability detection, inline mode.
+- 6 themes, 20+ widgets (including 1M-row `VirtualTable`, interactive draggable `Scrollbar`, `TextInput`/`TextArea` with undo/redo & scroll, `CommandPalette`, `Modal`, `ToastStack`, `SplitPane`, `TreeView`, `BrailleChart`, `Markdown`).
+- Draggable `F12` DevTools, headless `testutil` harness, 100k-row Mission Control showcase, cross-platform CI.
+
+### `v0.2` — Adoption & Ergonomics
+- Encapsulate internal reconciler details (`internal/` boundary review) and freeze ergonomic root APIs.
+- Declarative `keymap` package (chords, modes, auto-wired `StatusBar` & `CommandPalette`).
+- `examples/` gallery (`counter`, `form`, `logtail`, `kanban`, `3d-braille-renderer`) + *"Migrating from Bubble Tea"* guide + VHS demo recordings in `README.md`.
+- Additional Hooks: `UseDebounce`, `UseThrottle`, `UseClipboard`, `UseMediaQuery`, `UseSyncExternalStore`.
+- `testutil` golden snapshot testing (`AssertSnapshot`) and deterministic fake clock.
+
+### `v0.3` — Rich Graphics, Grid & Editor Engine
+- Active terminal capability probing (`DECRQM`, `OSC 11` auto dark/light theme).
+- Unified `Canvas` graphics: Half-Block RGBA framebuffer + Kitty Graphics Protocol + Sixel fallback.
+- CSS Grid layout + `PositionSticky` + spatial directional focus navigation.
+- Piece-Table text engine for `TextArea` / `CodeEditor` (selection, find/replace, soft-wrap, multi-cursor, curly diagnostic underlines).
+
+### `v0.5` — Enterprise Scale & DevTools Pro
+- Variable-height `VirtualList` & `VirtualTable` (draggable column resize/reorder, pinned columns, inline editing).
+- `Activity`/`Offscreen` Fiber boundary (hidden tabs preserve state & scroll cleanly) + lane starvation expiration + StrictMode dev checks.
+- Composited offscreen layer surfaces for fast floating-window blitting.
+- DevTools Pro: Paint Flashing, Commit Flamegraph, live Hook state viewer, and remote Unix-socket attach.
+- Context Menu, Tooltip, Popover, Combobox, and File Browser widgets.
+
+### `v1.0` — Stable Release & Ecosystem
+- Full `pkg.go.dev` documentation coverage, >=85% test coverage across core packages, fuzz suites, and SemVer stability guarantee.
+- Official optional extension modules:
+  - `matrix-syntax` (Tree-sitter / Chroma highlighting)
+  - `matrix-ssh` (serve Matrix apps over SSH)
+  - `matrix-web` (WebSocket / xterm.js browser transport)
+  - `matrix-router` (declarative multi-screen routing)
+  - `matrix-dock` (IDE-style tiling & floating window manager)

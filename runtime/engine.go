@@ -1,0 +1,938 @@
+package runtime
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nickheyer/matrix/fiber"
+	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/term"
+	"github.com/nickheyer/matrix/vdom"
+)
+
+// DevToolsFactory injects the live DevTools overlay without creating circular package imports.
+type DevToolsFactory func(engine *Engine) vdom.Node
+
+// Options configures the Matrix application runtime.
+type Options struct {
+	Terminal        term.Terminal
+	TargetFPS       int
+	TimeSlice       time.Duration
+	Theme           *style.Theme
+	Title           string
+	SyncOutput      bool
+	Inline          bool // Render without entering the alternate screen buffer
+	EnableDevTools  bool
+	DevToolsFactory DevToolsFactory
+	Headless        bool
+}
+
+// DefaultOptions returns production-ready defaults (60fps VSync, 4ms concurrent slice, TokyoNight).
+func DefaultOptions() Options {
+	return Options{
+		TargetFPS:      60,
+		TimeSlice:      4 * time.Millisecond,
+		Theme:          &style.TokyoNight,
+		SyncOutput:     true,
+		EnableDevTools: true,
+	}
+}
+
+type keySub struct {
+	id      uint64
+	scopeID string
+	global  bool
+	fn      func(*layout.SyntheticKeyEvent)
+}
+
+type animSub struct {
+	id uint64
+	fn func(dt time.Duration) bool
+}
+
+type sizeSub struct {
+	id uint64
+	fn func(term.Rect)
+}
+
+// Engine is the lag-proof, multi-goroutine TUI runtime orchestrating:
+// - Dedicated non-blocking terminal input reader
+// - React Fiber concurrent reconciler
+// - Retained Flexbox layout & hit-testing
+// - Double-buffered zero-alloc ANSI cell diff renderer
+// - Off-UI worker pool & post-paint passive effect runner
+// - Adaptive VSync pacer with 0% idle CPU
+type Engine struct {
+	opts       Options
+	term       term.Terminal
+	renderer   *term.DiffRenderer
+	reconciler *fiber.Reconciler
+	focus      *FocusManager
+	metrics    *Metrics
+
+	rootFn func(c *fiber.Ctx) vdom.Node
+
+	mu            sync.Mutex
+	width, height int
+	theme         *style.Theme
+	devToolsOpen  bool
+	highlightRect *term.Rect
+	hoveredNode   *layout.Node
+	capturedNode  *layout.Node
+	forceFull     bool
+
+	subSeq    atomic.Uint64
+	keySubs   []keySub
+	animSubs  []animSub
+	sizeSubs  []sizeSub
+
+	eventCh  chan term.Event
+	wakeCh   chan struct{}
+	effectCh chan struct{}
+	quitOnce sync.Once
+	quitCh   chan struct{}
+	workerWG sync.WaitGroup
+	baseCtx  context.Context
+	cancel   context.CancelFunc
+}
+
+// NewEngine creates an Engine ready to Run (real TTY) or step deterministically (headless testing).
+func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, error) {
+	if opts.TargetFPS <= 0 {
+		opts.TargetFPS = 60
+	}
+	if opts.TimeSlice <= 0 {
+		opts.TimeSlice = 4 * time.Millisecond
+	}
+	if opts.Theme == nil {
+		opts.Theme = &style.TokyoNight
+	}
+
+	t := opts.Terminal
+	if t == nil {
+		var err error
+		t, err = term.OpenDefault()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.Inline {
+		if altSetter, ok := t.(interface{ SetAltScreen(bool) }); ok {
+			altSetter.SetAltScreen(false)
+		}
+	}
+	if capProvider, ok := t.(interface{ Capabilities() term.Capabilities }); ok && !capProvider.Capabilities().SyncOutput {
+		opts.SyncOutput = false
+	}
+
+	w, h, err := t.Size()
+	if err != nil || w <= 0 || h <= 0 {
+		w, h = 80, 24
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	e := &Engine{
+		opts:     opts,
+		term:     t,
+		width:    w,
+		height:   h,
+		theme:    opts.Theme,
+		metrics:  &Metrics{},
+		rootFn:   rootFn,
+		eventCh:  make(chan term.Event, 512),
+		wakeCh:   make(chan struct{}, 1),
+		effectCh: make(chan struct{}, 1),
+		quitCh:   make(chan struct{}),
+		baseCtx:  ctx,
+		cancel:   cancel,
+	}
+
+	e.renderer = term.NewDiffRenderer(w, h, t.ColorProfile())
+	e.renderer.SyncOutput = opts.SyncOutput
+
+	e.focus = NewFocusManager(func() {
+		e.scheduleRootRefresh(fiber.SyncLane)
+	})
+
+	container := layout.NewNode(layout.KindBox, "Viewport")
+	container.Style.FlexDirection = style.Column
+	container.Style.Width = style.Cells(w)
+	container.Style.Height = style.Cells(h)
+
+	e.reconciler = fiber.NewReconciler(container, e)
+	e.reconciler.OnSchedule = func(_ fiber.Lanes) {
+		e.wake()
+	}
+	e.reconciler.ShouldYield = func() bool {
+		return len(e.eventCh) > 0
+	}
+
+	// Mount root wrapper (provides ThemeContext + ErrorBoundary + optional DevTools Portal).
+	e.reconciler.Render(e.buildRootElement())
+	return e, nil
+}
+
+// buildRootElement wraps the user's app in a reactive shell with ThemeContext and optional DevTools overlay.
+func (e *Engine) buildRootElement() vdom.Node {
+	return fiber.FC0(func(c *fiber.Ctx) vdom.Node {
+		e.mu.Lock()
+		th := e.theme
+		dtOpen := e.devToolsOpen
+		dtFactory := e.opts.DevToolsFactory
+		e.mu.Unlock()
+
+		var children []vdom.Node
+		if e.rootFn != nil {
+			children = append(children, fiber.FC0(e.rootFn))
+		}
+		if dtOpen && dtFactory != nil {
+			children = append(children, vdom.Portal(vdom.PortalProps{ZIndex: 9999}, dtFactory(e)))
+		}
+		return vdom.Provider(fiber.ThemeContext, th, children...)
+	})
+}
+
+// Run starts the full multi-goroutine terminal application and blocks until Quit.
+func (e *Engine) Run() error {
+	if !e.opts.Headless {
+		if err := e.term.EnterRaw(); err != nil {
+			return err
+		}
+		defer func() {
+			_ = e.term.Restore()
+		}()
+		if e.opts.Title != "" {
+			_ = e.term.SetTitle(e.opts.Title)
+		}
+	}
+
+	// 1. Start dedicated non-blocking input reader goroutine.
+	go e.inputLoop()
+
+	// 2. Start off-UI passive effect runner goroutine (UseEffect never blocks paint!).
+	e.workerWG.Add(1)
+	go func() {
+		defer e.workerWG.Done()
+		for {
+			select {
+			case <-e.quitCh:
+				return
+			case <-e.effectCh:
+				e.reconciler.FlushPassiveEffects()
+			}
+		}
+	}()
+
+	// Initial synchronous paint so the screen appears instantly.
+	e.Step(0)
+
+	frameInterval := time.Second / time.Duration(e.opts.TargetFPS)
+	lastTick := time.Now()
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+
+	startTicker := func() {
+		if ticker == nil {
+			ticker = time.NewTicker(frameInterval)
+			tickCh = ticker.C
+			lastTick = time.Now()
+		}
+	}
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tickCh = nil
+		}
+	}
+	defer stopTicker()
+
+	for {
+		active := e.hasPendingActivity()
+		if active {
+			startTicker()
+		} else {
+			// 0% IDLE CPU: sleep completely until an input event or state update arrives!
+			stopTicker()
+		}
+
+		select {
+		case <-e.quitCh:
+			e.shutdown()
+			return nil
+
+		case ev := <-e.eventCh:
+			e.processEventBurst(ev)
+			// Render immediately on input for ultra-low input-to-photon latency!
+			now := time.Now()
+			e.Step(now.Sub(lastTick))
+			lastTick = now
+
+		case <-e.wakeCh:
+			if !active {
+				now := time.Now()
+				e.Step(0)
+				lastTick = now
+			}
+
+		case now := <-tickCh:
+			dt := now.Sub(lastTick)
+			lastTick = now
+			e.drainAllQueuedEvents()
+			e.Step(dt)
+		}
+	}
+}
+
+func (e *Engine) shutdown() {
+	e.cancel()
+	e.reconciler.Unmount()
+	_ = e.term.Close()
+	e.workerWG.Wait()
+}
+
+// Step advances one deterministic frame cycle: animations -> fiber reconcile -> layout -> paint -> diff flush.
+// Used both by the live VSync loop and synchronously by headless tests!
+func (e *Engine) Step(dt time.Duration) {
+	frameStart := time.Now()
+
+	// Step active animations (UseSpring, etc.).
+	if dt > 0 {
+		e.stepAnimations(dt)
+	}
+
+	// Reconcile Fiber tree (synchronous for urgent lanes, time-sliced for transitions).
+	committed, _ := e.reconciler.PerformWork(e.opts.TimeSlice)
+	recStats := e.reconciler.LastStats()
+
+	e.mu.Lock()
+	forceFull := e.forceFull
+	e.forceFull = false
+	w, h := e.width, e.height
+	th := e.theme
+	hl := e.highlightRect
+	e.mu.Unlock()
+
+	if !committed && !forceFull {
+		return
+	}
+
+	// Layout pass (with O(1) dirty-subtree cache!).
+	layoutStart := time.Now()
+	e.reconciler.Root.Container.Style.Width = style.Cells(w)
+	e.reconciler.Root.Container.Style.Height = style.Cells(h)
+	layoutStats := layout.ComputeLayout(e.reconciler.Root.Container, w, h)
+	portals := e.reconciler.Root.Portals
+	for _, p := range portals {
+		ps := layout.ComputePortalLayout(p, w, h)
+		layoutStats.NodesVisited += ps.NodesVisited
+		layoutStats.NodesSkipped += ps.NodesSkipped
+	}
+	layoutDur := time.Since(layoutStart)
+
+	// Paint pass into back CellBuffer.
+	paintStart := time.Now()
+	baseBG := style.Default
+	if th != nil && th.Canvas.IsSet() {
+		baseBG = th.Canvas
+	}
+	paintRes := layout.Paint(e.reconciler.Root.Container, portals, e.renderer.Back, baseBG, hl)
+	e.renderer.Cursor = paintRes.Cursor
+	paintDur := time.Since(paintStart)
+
+	// Double-buffered zero-alloc ANSI diff & single-write flush.
+	diffStats, _ := e.renderer.DiffAndFlush(e.term, forceFull)
+
+	totalDur := time.Since(frameStart)
+	e.metrics.Record(FrameSample{
+		Timestamp:     frameStart,
+		Total:         totalDur,
+		Reconcile:     recStats.RenderDuration,
+		Commit:        recStats.CommitDuration,
+		Layout:        layoutDur,
+		Paint:         paintDur,
+		Diff:          diffStats.DiffDuration,
+		CellsChanged:  diffStats.CellsChanged,
+		TotalCells:    diffStats.TotalCells,
+		BytesWritten:  diffStats.BytesWritten,
+		LayoutVisited: layoutStats.NodesVisited,
+		LayoutSkipped: layoutStats.NodesSkipped,
+		UnitsWorked:   recStats.UnitsProcessed,
+		FibersBailed:  recStats.FibersBailed,
+		Interrupted:   recStats.Interrupted,
+	}, recStats.SlowComponents)
+
+	// Trigger post-paint passive effects (UseEffect).
+	if e.opts.Headless {
+		e.reconciler.FlushPassiveEffects()
+	} else {
+		select {
+		case e.effectCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// InjectEvent synchronously delivers an event on UrgentLane (used by headless test harness).
+func (e *Engine) InjectEvent(ev term.Event) {
+	e.reconciler.RunWithUrgentLane(func() {
+		e.handleEvent(ev)
+	})
+}
+
+// FlushSync runs reconciliation, layout, paint, and passive effects until quiescent (for headless tests).
+func (e *Engine) FlushSync() {
+	for i := 0; i < 16; i++ {
+		e.Step(16 * time.Millisecond)
+		if !e.reconciler.HasPendingWork() {
+			break
+		}
+	}
+}
+
+func (e *Engine) inputLoop() {
+	var parser term.InputParser
+	readCh := make(chan []byte, 32)
+
+	// Raw reader goroutine
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := e.term.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				select {
+				case readCh <- chunk:
+				case <-e.quitCh:
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var escTimer *time.Timer
+	var escCh <-chan time.Time
+	var lastCtrlC time.Time
+
+	push := func(ev term.Event) {
+		// Emergency double Ctrl+C escape hatch right at the input boundary:
+		// guarantees a buggy user component can NEVER trap the terminal!
+		if ke, ok := ev.(term.KeyEvent); ok && ke.Matches("ctrl+c") {
+			now := time.Now()
+			if now.Sub(lastCtrlC) < 400*time.Millisecond {
+				e.Quit()
+				return
+			}
+			lastCtrlC = now
+		}
+		select {
+		case e.eventCh <- ev:
+		default:
+			// Drop oldest mouse-move if channel full under extreme storm
+			select {
+			case <-e.eventCh:
+			default:
+			}
+			select {
+			case e.eventCh <- ev:
+			default:
+			}
+		}
+	}
+
+	for {
+		select {
+		case <-e.quitCh:
+			if escTimer != nil {
+				escTimer.Stop()
+			}
+			return
+
+		case rs := <-e.term.ResizeCh():
+			push(rs)
+
+		case chunk := <-readCh:
+			if escTimer != nil {
+				escTimer.Stop()
+				escCh = nil
+			}
+			events := parser.Feed(chunk, false)
+			for _, ev := range events {
+				push(ev)
+			}
+			if parser.HasPendingEscape() {
+				escTimer = time.NewTimer(25 * time.Millisecond)
+				escCh = escTimer.C
+			}
+
+		case <-escCh:
+			escCh = nil
+			events := parser.Feed(nil, true)
+			for _, ev := range events {
+				push(ev)
+			}
+		}
+	}
+}
+
+func (e *Engine) drainAllQueuedEvents() {
+	select {
+	case ev := <-e.eventCh:
+		e.processEventBurst(ev)
+	default:
+	}
+}
+
+// processEventBurst drains all immediately available events and coalesces floods
+// (consecutive MouseMoves and ResizeEvents collapse into the latest value!).
+func (e *Engine) processEventBurst(first term.Event) {
+	batch := []term.Event{first}
+	for {
+		select {
+		case ev := <-e.eventCh:
+			batch = append(batch, ev)
+		default:
+			goto done
+		}
+	}
+done:
+	// Coalesce consecutive MouseMove and Resize events.
+	coalesced := make([]term.Event, 0, len(batch))
+	for _, ev := range batch {
+		if n := len(coalesced); n > 0 {
+			if mm, ok := ev.(term.MouseEvent); ok && mm.Action == term.MouseMove {
+				if prev, ok2 := coalesced[n-1].(term.MouseEvent); ok2 && prev.Action == term.MouseMove {
+					coalesced[n-1] = mm
+					continue
+				}
+			}
+			if rs, ok := ev.(term.ResizeEvent); ok {
+				if _, ok2 := coalesced[n-1].(term.ResizeEvent); ok2 {
+					coalesced[n-1] = rs
+					continue
+				}
+			}
+		}
+		coalesced = append(coalesced, ev)
+	}
+
+	e.reconciler.RunWithUrgentLane(func() {
+		for _, ev := range coalesced {
+			e.handleEvent(ev)
+		}
+	})
+}
+
+func (e *Engine) handleEvent(ev term.Event) {
+	switch ev := ev.(type) {
+	case term.ResizeEvent:
+		if ev.Width <= 0 || ev.Height <= 0 {
+			return
+		}
+		e.mu.Lock()
+		e.width = ev.Width
+		e.height = ev.Height
+		e.forceFull = true
+		subs := make([]sizeSub, len(e.sizeSubs))
+		copy(subs, e.sizeSubs)
+		e.mu.Unlock()
+
+		e.renderer.Resize(ev.Width, ev.Height)
+		e.reconciler.Root.Container.MarkDirty()
+		r := term.Rect{W: ev.Width, H: ev.Height}
+		for _, s := range subs {
+			s.fn(r)
+		}
+		e.scheduleRootRefresh(fiber.SyncLane)
+
+	case term.KeyEvent:
+		// Toggle live DevTools on F12 or Ctrl+Shift+D.
+		if e.opts.EnableDevTools && (ev.Key == term.KeyF12 || ev.Matches("ctrl+shift+d")) {
+			e.ToggleDevTools()
+			return
+		}
+
+		syn := &layout.SyntheticKeyEvent{KeyEvent: ev}
+		activeID := e.focus.Active()
+		focusedNode := FindFocusedNode(e.reconciler.Root.Container, e.reconciler.Root.Portals, activeID)
+		syn.Target = focusedNode
+
+		// 1. Focused host node OnKeyDown (bubbling up).
+		for cur := focusedNode; cur != nil && !syn.PropagationStopped(); cur = cur.Parent {
+			if cur.Handlers.OnKeyDown != nil {
+				cur.Handlers.OnKeyDown(syn)
+			}
+		}
+
+		// 2. Scoped UseScopedKey subscribers for focused component.
+		e.mu.Lock()
+		subs := make([]keySub, len(e.keySubs))
+		copy(subs, e.keySubs)
+		e.mu.Unlock()
+
+		for _, s := range subs {
+			if syn.PropagationStopped() {
+				break
+			}
+			if !s.global && s.scopeID != "" && s.scopeID == activeID {
+				s.fn(syn)
+			}
+		}
+
+		// 3. Global UseKey subscribers (reverse order so newest overlay/modal gets first crack!).
+		for i := len(subs) - 1; i >= 0 && !syn.PropagationStopped(); i-- {
+			if subs[i].global {
+				subs[i].fn(syn)
+			}
+		}
+
+		// 4. Built-in Tab / Shift+Tab focus ring cycling if unhandled.
+		if !syn.PropagationStopped() {
+			if ev.Key == term.KeyTab {
+				e.focus.Cycle(e.reconciler.Root.Container, e.reconciler.Root.Portals, +1)
+				return
+			}
+			if ev.Key == term.KeyBackTab {
+				e.focus.Cycle(e.reconciler.Root.Container, e.reconciler.Root.Portals, -1)
+				return
+			}
+			// Default Ctrl+C quits cleanly if application didn't intercept it.
+			if ev.Matches("ctrl+c") {
+				e.Quit()
+			}
+		}
+
+	case term.PasteEvent:
+		activeID := e.focus.Active()
+		focusedNode := FindFocusedNode(e.reconciler.Root.Container, e.reconciler.Root.Portals, activeID)
+		for cur := focusedNode; cur != nil; cur = cur.Parent {
+			if cur.Handlers.OnPaste != nil {
+				cur.Handlers.OnPaste(ev)
+				break
+			}
+		}
+
+	case term.MouseEvent:
+		hitTarget := layout.HitTest(e.reconciler.Root.Container, e.reconciler.Root.Portals, ev.X, ev.Y)
+
+		// Pointer capture: while dragging with a captured node (e.g. Scrollbar thumb or SplitPane
+		// divider), route drag/release events directly to the captured node even when cursor drifts
+		// off its narrow 1-cell column!
+		e.mu.Lock()
+		captured := e.capturedNode
+		prevHover := e.hoveredNode
+		if captured == nil {
+			e.hoveredNode = hitTarget
+		}
+		e.mu.Unlock()
+
+		if captured == nil && prevHover != hitTarget {
+			if prevHover != nil {
+				leaveEv := &layout.SyntheticMouseEvent{MouseEvent: ev, Target: prevHover}
+				layout.DispatchMouseEvent(prevHover, leaveEv, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+					return h.OnMouseLeave
+				})
+			}
+			if hitTarget != nil {
+				enterEv := &layout.SyntheticMouseEvent{MouseEvent: ev, Target: hitTarget}
+				layout.DispatchMouseEvent(hitTarget, enterEv, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+					return h.OnMouseEnter
+				})
+			}
+		}
+
+		target := hitTarget
+		if captured != nil && (ev.Action == term.MouseDrag || ev.Action == term.MouseRelease) {
+			target = captured
+		}
+		if target == nil {
+			if ev.Action == term.MouseRelease {
+				e.mu.Lock()
+				e.capturedNode = nil
+				e.mu.Unlock()
+			}
+			return
+		}
+		syn := &layout.SyntheticMouseEvent{MouseEvent: ev, Target: target}
+
+		switch ev.Action {
+		case term.MousePress:
+			if ev.Button == term.MouseLeft {
+				e.mu.Lock()
+				e.capturedNode = target
+				e.mu.Unlock()
+			}
+			// Auto-focus clicked focusable element (or nearest focusable ancestor).
+			for cur := target; cur != nil; cur = cur.Parent {
+				if cur.Focusable && cur.FocusID != "" {
+					e.focus.SetFocus(cur.FocusID)
+					break
+				}
+			}
+			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+				return h.OnMouseDown
+			})
+			if ev.Button == term.MouseLeft {
+				clickEv := &layout.SyntheticMouseEvent{MouseEvent: ev, Target: target}
+				layout.DispatchMouseEvent(target, clickEv, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+					return h.OnClick
+				})
+			}
+		case term.MouseRelease:
+			e.mu.Lock()
+			e.capturedNode = nil
+			e.mu.Unlock()
+			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+				return h.OnMouseUp
+			})
+		case term.MouseMove, term.MouseDrag:
+			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+				return h.OnMouseMove
+			})
+		case term.MouseWheelUp, term.MouseWheelDown, term.MouseWheelLeft, term.MouseWheelRight:
+			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
+				return h.OnWheel
+			})
+		}
+	}
+}
+
+func (e *Engine) hasPendingActivity() bool {
+	if e.reconciler.HasPendingWork() || len(e.eventCh) > 0 {
+		return true
+	}
+	e.mu.Lock()
+	hasAnim := len(e.animSubs) > 0
+	force := e.forceFull
+	e.mu.Unlock()
+	return hasAnim || force
+}
+
+func (e *Engine) stepAnimations(dt time.Duration) {
+	e.mu.Lock()
+	if len(e.animSubs) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	subs := make([]animSub, len(e.animSubs))
+	copy(subs, e.animSubs)
+	e.mu.Unlock()
+
+	var expired []uint64
+	for _, s := range subs {
+		if !s.fn(dt) {
+			expired = append(expired, s.id)
+		}
+	}
+	if len(expired) > 0 {
+		e.mu.Lock()
+		filtered := e.animSubs[:0]
+		for _, s := range e.animSubs {
+			drop := false
+			for _, id := range expired {
+				if s.id == id {
+					drop = true
+					break
+				}
+			}
+			if !drop {
+				filtered = append(filtered, s)
+			}
+		}
+		e.animSubs = filtered
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) wake() {
+	select {
+	case e.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) scheduleRootRefresh(lane fiber.Lanes) {
+	e.reconciler.Render(e.buildRootElement())
+	_ = lane
+}
+
+// --- Public Engine inspection & control API (used by DevTools, tests, and apps) ---
+
+// SetTheme dynamically switches the application theme at runtime.
+func (e *Engine) SetTheme(th *style.Theme) {
+	if th == nil {
+		return
+	}
+	e.mu.Lock()
+	e.theme = th
+	e.forceFull = true
+	e.mu.Unlock()
+	e.scheduleRootRefresh(fiber.SyncLane)
+}
+
+// Theme returns the currently active theme.
+func (e *Engine) Theme() *style.Theme {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.theme
+}
+
+// ToggleDevTools opens or closes the live F12 DevTools overlay.
+func (e *Engine) ToggleDevTools() {
+	e.mu.Lock()
+	e.devToolsOpen = !e.devToolsOpen
+	if !e.devToolsOpen {
+		e.highlightRect = nil
+	}
+	e.forceFull = true
+	e.mu.Unlock()
+	e.scheduleRootRefresh(fiber.SyncLane)
+}
+
+// DevToolsOpen reports whether the DevTools overlay is active.
+func (e *Engine) DevToolsOpen() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.devToolsOpen
+}
+
+// SetHighlightRect sets or clears the DevTools live bounding-box overlay highlight.
+func (e *Engine) SetHighlightRect(r *term.Rect) {
+	e.mu.Lock()
+	if r == nil {
+		e.highlightRect = nil
+	} else {
+		cp := *r
+		e.highlightRect = &cp
+	}
+	e.forceFull = true
+	e.mu.Unlock()
+	e.wake()
+}
+
+// MetricsSnapshot returns live frame timing, FPS, diff ratio, and slow-render diagnostics.
+func (e *Engine) MetricsSnapshot() MetricsSnapshot {
+	return e.metrics.Snapshot()
+}
+
+// FiberTreeSnapshot returns a read-only snapshot of the mounted Fiber tree for DevTools.
+func (e *Engine) FiberTreeSnapshot() *fiber.FiberSnapshot {
+	return fiber.SnapshotTree(e.reconciler.Root.Current)
+}
+
+// ScreenBuffer returns the current front CellBuffer (used by testutil).
+func (e *Engine) ScreenBuffer() *term.Buffer {
+	return e.renderer.Front
+}
+
+// FocusManager exposes focus ring operations.
+func (e *Engine) Focus() *FocusManager {
+	return e.focus
+}
+
+// --- fiber.RuntimeServices implementation ---
+
+func (e *Engine) WindowSize() term.Rect {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return term.Rect{W: e.width, H: e.height}
+}
+
+func (e *Engine) SubscribeWindowSize(fn func(term.Rect)) fiber.Cleanup {
+	id := e.subSeq.Add(1)
+	e.mu.Lock()
+	e.sizeSubs = append(e.sizeSubs, sizeSub{id: id, fn: fn})
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for i, s := range e.sizeSubs {
+			if s.id == id {
+				e.sizeSubs = append(e.sizeSubs[:i], e.sizeSubs[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) RegisterFocus(id string, autoFocus bool) (bool, func(), fiber.Cleanup) {
+	focused := e.focus.Register(id, autoFocus)
+	focusFn := func() { e.focus.SetFocus(id) }
+	unreg := func() { e.focus.Unregister(id) }
+	return focused, focusFn, unreg
+}
+
+func (e *Engine) SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) fiber.Cleanup {
+	id := e.subSeq.Add(1)
+	e.mu.Lock()
+	e.keySubs = append(e.keySubs, keySub{id: id, scopeID: scopeID, global: global, fn: fn})
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for i, s := range e.keySubs {
+			if s.id == id {
+				e.keySubs = append(e.keySubs[:i], e.keySubs[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) RegisterAnimation(fn func(dt time.Duration) bool) fiber.Cleanup {
+	id := e.subSeq.Add(1)
+	e.mu.Lock()
+	e.animSubs = append(e.animSubs, animSub{id: id, fn: fn})
+	e.mu.Unlock()
+	e.wake()
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for i, s := range e.animSubs {
+			if s.id == id {
+				e.animSubs = append(e.animSubs[:i], e.animSubs[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) SpawnWorker(ctx context.Context, fn func(context.Context)) {
+	e.workerWG.Add(1)
+	go func() {
+		defer e.workerWG.Done()
+		defer func() {
+			_ = recover()
+		}()
+		merged, cancel := context.WithCancel(e.baseCtx)
+		defer cancel()
+		if ctx != nil {
+			go func() {
+				select {
+				case <-ctx.Done():
+					cancel()
+				case <-merged.Done():
+				}
+			}()
+		}
+		fn(merged)
+	}()
+}
+
+func (e *Engine) CopyClipboard(text string) {
+	_ = e.term.CopyClipboard(text)
+}
+
+func (e *Engine) Quit() {
+	e.quitOnce.Do(func() {
+		close(e.quitCh)
+	})
+}

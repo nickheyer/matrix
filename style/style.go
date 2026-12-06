@@ -1,0 +1,400 @@
+package style
+
+// ColorProfile describes the terminal's supported color fidelity.
+type ColorProfile uint8
+
+const (
+	ProfileTrueColor ColorProfile = iota
+	ProfileANSI256
+	ProfileANSI16
+	ProfileNone
+)
+
+// TextAttr is a bitmask of terminal character attributes.
+type TextAttr uint16
+
+const (
+	AttrNone            TextAttr = 0
+	AttrBold            TextAttr = 1 << iota
+	AttrDim
+	AttrItalic
+	AttrUnderline
+	AttrCurlyUnderline
+	AttrDottedUnderline
+	AttrDashedUnderline
+	AttrBlink
+	AttrReverse
+	AttrStrikethrough
+)
+
+// Has reports whether all bits in flag are present.
+func (a TextAttr) Has(flag TextAttr) bool {
+	return a&flag == flag
+}
+
+// BorderKind selects the box-drawing glyph set for a container border.
+type BorderKind uint8
+
+const (
+	BorderNone BorderKind = iota
+	BorderRounded
+	BorderSingle
+	BorderDouble
+	BorderHeavy
+	BorderDashed
+	BorderHalfBlock
+	BorderHidden
+)
+
+// BorderSides controls which edges of a border are drawn (default 0 means all when Border != BorderNone).
+type BorderSides uint8
+
+const (
+	BorderAll    BorderSides = 0
+	BorderTop    BorderSides = 1 << 0
+	BorderRight  BorderSides = 1 << 1
+	BorderBottom BorderSides = 1 << 2
+	BorderLeft   BorderSides = 1 << 3
+)
+
+// HasTop reports whether the top border side is enabled.
+func (s BorderSides) HasTop() bool { return s == 0 || s&BorderTop != 0 }
+
+// HasRight reports whether the right border side is enabled.
+func (s BorderSides) HasRight() bool { return s == 0 || s&BorderRight != 0 }
+
+// HasBottom reports whether the bottom border side is enabled.
+func (s BorderSides) HasBottom() bool { return s == 0 || s&BorderBottom != 0 }
+
+// HasLeft reports whether the left border side is enabled.
+func (s BorderSides) HasLeft() bool { return s == 0 || s&BorderLeft != 0 }
+
+// BorderGlyphs holds the 8 box-drawing runes for a border preset.
+type BorderGlyphs struct {
+	TopLeft, Top, TopRight       rune
+	Left, Right                  rune
+	BottomLeft, Bottom, BotRight rune
+}
+
+// Glyphs returns the Unicode box-drawing runes for the border kind.
+func (b BorderKind) Glyphs() BorderGlyphs {
+	switch b {
+	case BorderRounded:
+		return BorderGlyphs{'╭', '─', '╮', '│', '│', '╰', '─', '╯'}
+	case BorderSingle:
+		return BorderGlyphs{'┌', '─', '┐', '│', '│', '└', '─', '┘'}
+	case BorderDouble:
+		return BorderGlyphs{'╔', '═', '╗', '║', '║', '╚', '═', '╝'}
+	case BorderHeavy:
+		return BorderGlyphs{'┏', '━', '┓', '┃', '┃', '┗', '━', '┛'}
+	case BorderDashed:
+		return BorderGlyphs{'┌', '┄', '┐', '┆', '┆', '└', '┄', '┘'}
+	case BorderHalfBlock:
+		return BorderGlyphs{'▛', '▀', '▜', '▌', '▐', '▙', '▄', '▟'}
+	case BorderHidden:
+		return BorderGlyphs{' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}
+	default:
+		return BorderGlyphs{}
+	}
+}
+
+// UnitKind defines how a Dimension is measured.
+type UnitKind uint8
+
+const (
+	UnitAuto UnitKind = iota
+	UnitCells
+	UnitPercent
+)
+
+// Dimension represents an auto, fixed cell, or percentage length.
+type Dimension struct {
+	Value float64
+	Unit  UnitKind
+}
+
+// Auto returns an auto-sized dimension.
+func Auto() Dimension { return Dimension{Unit: UnitAuto} }
+
+// Cells returns a fixed terminal-cell dimension.
+func Cells(n int) Dimension { return Dimension{Value: float64(n), Unit: UnitCells} }
+
+// Pct returns a percentage dimension (0..100).
+func Pct(p float64) Dimension { return Dimension{Value: p, Unit: UnitPercent} }
+
+// IsAuto reports whether the dimension is auto.
+func (d Dimension) IsAuto() bool { return d.Unit == UnitAuto }
+
+// Resolve computes the concrete cell count given a parent extent.
+func (d Dimension) Resolve(parent int) (int, bool) {
+	switch d.Unit {
+	case UnitCells:
+		v := int(d.Value)
+		if v < 0 {
+			v = 0
+		}
+		return v, true
+	case UnitPercent:
+		if parent <= 0 {
+			return 0, true
+		}
+		v := int((d.Value * float64(parent)) / 100.0)
+		if v < 0 {
+			v = 0
+		}
+		return v, true
+	default:
+		return 0, false
+	}
+}
+
+// Edges represents top/right/bottom/left spacing in terminal cells.
+type Edges struct {
+	Top, Right, Bottom, Left int
+}
+
+// Pad creates uniform spacing on all four sides.
+func Pad(all int) Edges {
+	return Edges{Top: all, Right: all, Bottom: all, Left: all}
+}
+
+// PadXY creates horizontal (x) and vertical (y) spacing.
+func PadXY(x, y int) Edges {
+	return Edges{Top: y, Right: x, Bottom: y, Left: x}
+}
+
+// PadTRBL creates explicit top, right, bottom, left spacing.
+func PadTRBL(t, r, b, l int) Edges {
+	return Edges{Top: t, Right: r, Bottom: b, Left: l}
+}
+
+// Horizontal returns Left + Right.
+func (e Edges) Horizontal() int { return e.Left + e.Right }
+
+// Vertical returns Top + Bottom.
+func (e Edges) Vertical() int { return e.Top + e.Bottom }
+
+// FlexDirection defines the main axis of a flex container.
+type FlexDirection uint8
+
+const (
+	Column FlexDirection = iota
+	Row
+	ColumnReverse
+	RowReverse
+)
+
+// IsRow reports whether the direction is horizontal.
+func (d FlexDirection) IsRow() bool { return d == Row || d == RowReverse }
+
+// IsReverse reports whether the items are ordered in reverse.
+func (d FlexDirection) IsReverse() bool { return d == RowReverse || d == ColumnReverse }
+
+// FlexWrap controls whether flex items wrap onto multiple lines.
+type FlexWrap uint8
+
+const (
+	NoWrap FlexWrap = iota
+	Wrap
+)
+
+// JustifyContent aligns items along the main axis.
+type JustifyContent uint8
+
+const (
+	JustifyStart JustifyContent = iota
+	JustifyCenter
+	JustifyEnd
+	JustifySpaceBetween
+	JustifySpaceAround
+	JustifySpaceEvenly
+)
+
+// AlignItems aligns items along the cross axis.
+type AlignItems uint8
+
+const (
+	AlignStretch AlignItems = iota
+	AlignStart
+	AlignCenter
+	AlignEnd
+)
+
+// Position controls normal flow vs absolute overlay positioning.
+type Position uint8
+
+const (
+	PositionRelative Position = iota
+	PositionAbsolute
+)
+
+// Overflow controls clipping and scrolling of overflowing children.
+type Overflow uint8
+
+const (
+	OverflowVisible Overflow = iota
+	OverflowHidden
+	OverflowScroll
+)
+
+// PointerEvents controls whether a node itself captures mouse hit-tests (children can still receive events).
+type PointerEvents uint8
+
+const (
+	PointerAuto PointerEvents = iota
+	PointerNone
+)
+
+// TextAlign controls horizontal alignment of text lines.
+type TextAlign uint8
+
+const (
+	TextLeft TextAlign = iota
+	TextCenter
+	TextRight
+)
+
+// TextWrap controls how overflowing text is wrapped or truncated.
+type TextWrap uint8
+
+const (
+	WrapNone TextWrap = iota
+	WrapWord
+	WrapChar
+	WrapTruncate
+)
+
+// Style specifies layout, spacing, border, color, and typography properties for a VNode.
+type Style struct {
+	// Sizing
+	Width     Dimension
+	Height    Dimension
+	MinWidth  int
+	MaxWidth  int
+	MinHeight int
+	MaxHeight int
+
+	// Flexbox container & item properties
+	FlexDirection  FlexDirection
+	FlexWrap       FlexWrap
+	JustifyContent JustifyContent
+	AlignItems     AlignItems
+	AlignSelf      AlignItems // 0 (AlignStretch) inherits parent unless explicitly overridden via HasAlignSelf
+	HasAlignSelf   bool
+	FlexGrow       float64
+	FlexShrink     float64 // 0 defaults to 1 if FlexShrinkSet is false; use NoShrink: true to disable shrinking
+	NoShrink       bool
+	FlexBasis      Dimension
+	Gap            int
+	RowGap         int
+	ColGap         int
+
+	// Box model
+	Padding Edges
+	Margin  Edges
+
+	// Positioning & Layering
+	Position Position
+	Top      *int
+	Right    *int
+	Bottom   *int
+	Left     *int
+	ZIndex        int
+	Overflow      Overflow
+	PointerEvents PointerEvents
+
+	// Visuals
+	Border           BorderKind
+	BorderSides      BorderSides
+	BorderColor      Color
+	BorderTitle      string
+	BorderTitleAlign TextAlign
+	FG               Color
+	BG               Color
+	Attrs            TextAttr
+	UnderlineColor   Color
+	GradientFrom     Color
+	GradientTo       Color
+	Shadow           bool
+	ShadowColor      Color
+
+	// Text formatting
+	TextAlign TextAlign
+	TextWrap  TextWrap
+	LinkURL   string
+}
+
+// IntPtr is a small helper for setting Top/Right/Bottom/Left offsets in Style literals.
+func IntPtr(v int) *int { return &v }
+
+func intPtrEqual(a, b *int) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// Equal performs an exact, zero-allocation value comparison of two Style structs,
+// comparing pointer offsets by dereferenced value and all other fields directly.
+func (s Style) Equal(o Style) bool {
+	if !intPtrEqual(s.Top, o.Top) || !intPtrEqual(s.Right, o.Right) ||
+		!intPtrEqual(s.Bottom, o.Bottom) || !intPtrEqual(s.Left, o.Left) {
+		return false
+	}
+	s.Top, o.Top = nil, nil
+	s.Right, o.Right = nil, nil
+	s.Bottom, o.Bottom = nil, nil
+	s.Left, o.Left = nil, nil
+	return s == o
+}
+
+// EffectiveShrink returns the effective flex-shrink factor (CSS default is 1.0 unless NoShrink is set).
+func (s Style) EffectiveShrink() float64 {
+	if s.NoShrink {
+		return 0
+	}
+	if s.FlexShrink > 0 {
+		return s.FlexShrink
+	}
+	return 1
+}
+
+// EffectiveRowGap returns RowGap if non-zero, otherwise Gap.
+func (s Style) EffectiveRowGap() int {
+	if s.RowGap > 0 {
+		return s.RowGap
+	}
+	return s.Gap
+}
+
+// EffectiveColGap returns ColGap if non-zero, otherwise Gap.
+func (s Style) EffectiveColGap() int {
+	if s.ColGap > 0 {
+		return s.ColGap
+	}
+	return s.Gap
+}
+
+// BorderInsets returns the cell thickness occupied by borders on each edge.
+func (s Style) BorderInsets() Edges {
+	if s.Border == BorderNone {
+		return Edges{}
+	}
+	var e Edges
+	if s.BorderSides.HasTop() {
+		e.Top = 1
+	}
+	if s.BorderSides.HasRight() {
+		e.Right = 1
+	}
+	if s.BorderSides.HasBottom() {
+		e.Bottom = 1
+	}
+	if s.BorderSides.HasLeft() {
+		e.Left = 1
+	}
+	return e
+}

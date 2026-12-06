@@ -1,0 +1,151 @@
+package anim
+
+import "math"
+
+// SpringConfig configures a damped harmonic spring animation.
+type SpringConfig struct {
+	Stiffness float64
+	Damping   float64
+	Mass      float64
+	Precision float64
+}
+
+var (
+	// SpringSnappy is fast and crisp, ideal for focus rings and tab indicators.
+	SpringSnappy = SpringConfig{Stiffness: 320, Damping: 28, Mass: 1, Precision: 0.005}
+	// SpringSmooth is fluid with zero overshoot, ideal for drawers and progress bars.
+	SpringSmooth = SpringConfig{Stiffness: 180, Damping: 26, Mass: 1, Precision: 0.005}
+	// SpringBouncy gives slight playful overshoot.
+	SpringBouncy = SpringConfig{Stiffness: 240, Damping: 16, Mass: 1, Precision: 0.005}
+	// SpringGentle is calm and subtle.
+	SpringGentle = SpringConfig{Stiffness: 120, Damping: 20, Mass: 1, Precision: 0.005}
+)
+
+// Spring simulates a 1D spring-damper system.
+type Spring struct {
+	Value    float64
+	Velocity float64
+	Target   float64
+	Config   SpringConfig
+}
+
+// NewSpring creates a spring initialized at initial with the given config.
+func NewSpring(initial float64, cfg SpringConfig) Spring {
+	if cfg.Mass <= 0 {
+		cfg.Mass = 1
+	}
+	if cfg.Stiffness <= 0 {
+		cfg.Stiffness = 180
+	}
+	if cfg.Damping <= 0 {
+		cfg.Damping = 24
+	}
+	if cfg.Precision <= 0 {
+		cfg.Precision = 0.005
+	}
+	return Spring{
+		Value:  initial,
+		Target: initial,
+		Config: cfg,
+	}
+}
+
+// Step advances the spring simulation by dt seconds using sub-stepping for stability.
+func (s *Spring) Step(dt float64) float64 {
+	if dt <= 0 {
+		return s.Value
+	}
+	// Clamp large frame spikes to keep physics stable.
+	if dt > 0.064 {
+		dt = 0.064
+	}
+	// Semi-implicit Euler in small substeps (~4ms max) for unconditional stability.
+	const maxStep = 0.004
+	rem := dt
+	for rem > 0 {
+		h := rem
+		if h > maxStep {
+			h = maxStep
+		}
+		force := -s.Config.Stiffness * (s.Value - s.Target)
+		damping := -s.Config.Damping * s.Velocity
+		accel := (force + damping) / s.Config.Mass
+		s.Velocity += accel * h
+		s.Value += s.Velocity * h
+		rem -= h
+	}
+	if s.IsSettled() {
+		s.Value = s.Target
+		s.Velocity = 0
+	}
+	return s.Value
+}
+
+// IsSettled reports whether the spring has reached its target within Precision.
+func (s *Spring) IsSettled() bool {
+	return math.Abs(s.Value-s.Target) <= s.Config.Precision && math.Abs(s.Velocity) <= s.Config.Precision
+}
+
+// Easing functions operating on normalized t in [0, 1].
+
+func Clamp(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func Lerp(a, b, t float64) float64 {
+	return a + (b-a)*t
+}
+
+func Linear(t float64) float64 { return Clamp(t, 0, 1) }
+
+func EaseInQuad(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	return t * t
+}
+
+func EaseOutQuad(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	return 1 - (1-t)*(1-t)
+}
+
+func EaseInOutQuad(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	if t < 0.5 {
+		return 2 * t * t
+	}
+	return 1 - math.Pow(-2*t+2, 2)/2
+}
+
+func EaseOutCubic(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	return 1 - math.Pow(1-t, 3)
+}
+
+func EaseInOutCubic(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	if t < 0.5 {
+		return 4 * t * t * t
+	}
+	return 1 - math.Pow(-2*t+2, 3)/2
+}
+
+func EaseOutExpo(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	if t == 1 {
+		return 1
+	}
+	return 1 - math.Pow(2, -10*t)
+}
+
+func EaseOutBack(t float64) float64 {
+	t = Clamp(t, 0, 1)
+	const c1 = 1.70158
+	const c3 = c1 + 1
+	return 1 + c3*math.Pow(t-1, 3) + c1*math.Pow(t-1, 2)
+}
