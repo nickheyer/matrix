@@ -73,6 +73,7 @@ func (m *mockServices) RegisterFocus(string, bool) (bool, func(), Cleanup) {
 }
 func (m *mockServices) ActiveFocusID() string                                          { return "" }
 func (m *mockServices) SetFocus(string)                                                {}
+func (m *mockServices) MoveFocus(FocusDirection) bool                                  { return false }
 func (m *mockServices) SubscribeKey(string, bool, func(*layout.SyntheticKeyEvent)) Cleanup { return func() {} }
 func (m *mockServices) RegisterAnimation(func(time.Duration) bool) Cleanup             { return func() {} }
 func (m *mockServices) SpawnWorker(ctx context.Context, fn func(context.Context))      { go fn(ctx) }

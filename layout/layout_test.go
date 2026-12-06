@@ -99,8 +99,8 @@ func buildDeepLayoutTree(depth, breadth int) *Node {
 func BenchmarkLayoutDeepTreeFull(b *testing.B) {
 	root := buildDeepLayoutTree(4, 3) // ~121 containers + 81 leaves
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for i := 0; b.Loop(); i++ {
 		root.MarkDirty()
 		// Force full recompute by alternating width slightly
 		ComputeLayout(root, 160+(i%2), 60)
@@ -112,8 +112,8 @@ func BenchmarkLayoutDeepTreeCached(b *testing.B) {
 	ComputeLayout(root, 160, 60)
 	leaf := root.Children[0].Children[0].Children[0].Children[0]
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		leaf.MarkDirty()
 		ComputeLayout(root, 160, 60)
 	}

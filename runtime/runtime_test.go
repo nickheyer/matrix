@@ -375,3 +375,150 @@ func TestActiveProbeTimeoutAndLateResponse(t *testing.T) {
 		t.Fatalf("Engine.Run returned error: %v", err)
 	}
 }
+
+func TestSpatialFocusNavigationGridAsymmetricAndFocusTrap(t *testing.T) {
+	// 1. 3x2 CSS Grid of focusable cells + wide spanning header.
+	grid := layout.NewNode(layout.KindBox, "grid")
+	grid.Style = style.Style{
+		Display:             style.DisplayGrid,
+		GridTemplateColumns: style.Repeat(3, style.TrackCells(10)),
+		GridTemplateRows:    style.Tracks(style.TrackCells(2), style.TrackCells(4), style.TrackCells(4)),
+		Gap:                 1,
+	}
+	makeFocusBox := func(id string, colSpan int) *layout.Node {
+		n := layout.NewNode(layout.KindBox, id)
+		n.Focusable = true
+		n.FocusID = id
+		n.Style.ColSpan = colSpan
+		return n
+	}
+
+	hdr := makeFocusBox("hdr", 3)
+	c00, c01, c02 := makeFocusBox("c00", 1), makeFocusBox("c01", 1), makeFocusBox("c02", 1)
+	c10, c11, c12 := makeFocusBox("c10", 1), makeFocusBox("c11", 1), makeFocusBox("c12", 1)
+	for _, n := range []*layout.Node{hdr, c00, c01, c02, c10, c11, c12} {
+		grid.AppendChild(n)
+	}
+	layout.ComputeLayout(grid, 32, 12)
+
+	fm := NewFocusManager(nil)
+	fm.SetFocus("hdr")
+
+	// Down from wide centered header lands on middle column c01!
+	if !fm.MoveSpatial(grid, nil, fiber.FocusDown) || fm.Active() != "c01" {
+		t.Fatalf("expected Down from header -> c01, got %q", fm.Active())
+	}
+	// Right -> c02, Right again at edge -> false (stays c02).
+	if !fm.MoveSpatial(grid, nil, fiber.FocusRight) || fm.Active() != "c02" {
+		t.Fatalf("expected Right -> c02, got %q", fm.Active())
+	}
+	if fm.MoveSpatial(grid, nil, fiber.FocusRight) || fm.Active() != "c02" {
+		t.Fatalf("expected Right at right edge to return false and stay c02, got %q", fm.Active())
+	}
+	// Down -> c12, Left -> c11, Left -> c10, Up -> c00, Up -> hdr.
+	steps := []struct {
+		dir  fiber.FocusDirection
+		want string
+	}{
+		{fiber.FocusDown, "c12"},
+		{fiber.FocusLeft, "c11"},
+		{fiber.FocusLeft, "c10"},
+		{fiber.FocusUp, "c00"},
+		{fiber.FocusUp, "hdr"},
+	}
+	for _, st := range steps {
+		if !fm.MoveSpatial(grid, nil, st.dir) || fm.Active() != st.want {
+			t.Fatalf("MoveSpatial(%v) -> %q, want %q", st.dir, fm.Active(), st.want)
+		}
+	}
+
+	// 2. Asymmetric IDE layout: full-height left sidebar + top-right editor (no bottom-right pane).
+	// Pressing Down from top-right editor must NOT falsely jump sideways to the full-height sidebar!
+	ide := layout.NewNode(layout.KindBox, "ide")
+	ide.Style = style.Style{
+		Display:             style.DisplayGrid,
+		GridTemplateColumns: style.Tracks(style.TrackCells(20), style.Fr(1)),
+		GridTemplateRows:    style.Tracks(style.TrackCells(10), style.TrackCells(10)),
+		Gap:                 1,
+	}
+	sidebar := makeFocusBox("sidebar", 1)
+	sidebar.Style.RowSpan = 2
+	editor := makeFocusBox("editor", 1)
+	ide.AppendChild(sidebar)
+	ide.AppendChild(editor)
+	layout.ComputeLayout(ide, 80, 21)
+
+	fm.SetFocus("editor")
+	if fm.MoveSpatial(ide, nil, fiber.FocusDown) {
+		t.Fatalf("Down from top-right editor should not jump sideways to full-height sidebar, got %q", fm.Active())
+	}
+	if !fm.MoveSpatial(ide, nil, fiber.FocusLeft) || fm.Active() != "sidebar" {
+		t.Fatalf("Left from top-right editor should reach sidebar, got %q", fm.Active())
+	}
+
+	// 3. Portal FocusTrap restricts spatial navigation strictly to the modal!
+	portal := layout.NewNode(layout.KindBox, "Portal")
+	portal.FocusTrap = true
+	portal.Style = style.Style{FlexDirection: style.Row, Gap: 2}
+	mLeft := makeFocusBox("m-left", 1)
+	mLeft.Style = style.Style{Width: style.Cells(10), Height: style.Cells(3)}
+	mRight := makeFocusBox("m-right", 1)
+	mRight.Style = style.Style{Width: style.Cells(10), Height: style.Cells(3)}
+	portal.AppendChild(mLeft)
+	portal.AppendChild(mRight)
+	layout.ComputePortalLayout(portal, 80, 24)
+
+	fm.SetFocus("m-left")
+	if !fm.MoveSpatial(grid, []*layout.Node{portal}, fiber.FocusRight) || fm.Active() != "m-right" {
+		t.Fatalf("expected trapped spatial Right -> m-right, got %q", fm.Active())
+	}
+	if fm.MoveSpatial(grid, []*layout.Node{portal}, fiber.FocusDown) || fm.Active() != "m-right" {
+		t.Fatalf("trapped spatial Down must not escape modal into background grid, got %q", fm.Active())
+	}
+}
+
+func TestEngineSpatialNavigationAltArrows(t *testing.T) {
+	mem := term.NewMemoryTerminal(60, 12)
+	opts := DefaultOptions()
+	opts.Terminal = mem
+	opts.Headless = true
+	opts.SpatialNavigation = true
+
+	root := func(c *fiber.Ctx) vdom.Node {
+		fA := fiber.UseFocus(c, fiber.FocusOpts{ID: "a", AutoFocus: true})
+		fB := fiber.UseFocus(c, fiber.FocusOpts{ID: "b"})
+		return vdom.Box(vdom.HostProps{
+			Style: style.Style{
+				Display:             style.DisplayGrid,
+				GridTemplateColumns: style.Repeat(2, style.Fr(1)),
+				GridTemplateRows:    style.Tracks(style.TrackCells(4)),
+				Width:               style.Pct(100),
+				Height:              style.Pct(100),
+			},
+		},
+			vdom.Box(vdom.HostProps{Focusable: true, FocusID: fA.ID}),
+			vdom.Box(vdom.HostProps{Focusable: true, FocusID: fB.ID}),
+		)
+	}
+
+	eng, err := NewEngine(root, opts)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	eng.FlushSync()
+	if eng.Focus().Active() != "a" {
+		t.Fatalf("expected initial focus 'a', got %q", eng.Focus().Active())
+	}
+
+	eng.InjectEvent(term.KeyEvent{Key: term.KeyRight, Mod: term.ModAlt})
+	eng.FlushSync()
+	if eng.Focus().Active() != "b" {
+		t.Fatalf("expected Alt+Right to move focus spatially to 'b', got %q", eng.Focus().Active())
+	}
+
+	eng.InjectEvent(term.KeyEvent{Key: term.KeyLeft, Mod: term.ModAlt})
+	eng.FlushSync()
+	if eng.Focus().Active() != "a" {
+		t.Fatalf("expected Alt+Left to move focus spatially back to 'a', got %q", eng.Focus().Active())
+	}
+}

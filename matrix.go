@@ -33,6 +33,7 @@ type (
 	Resource[T any]   = fiber.Resource[T]
 	FocusOpts         = fiber.FocusOpts
 	FocusHandle       = fiber.FocusHandle
+	FocusDirection    = fiber.FocusDirection
 	ClipboardHandle   = fiber.ClipboardHandle
 	Orientation       = fiber.Orientation
 	MediaQuery        = fiber.MediaQuery
@@ -46,6 +47,7 @@ type (
 	Theme               = style.Theme
 	Edges               = style.Edges
 	Dimension           = style.Dimension
+	GridTrack           = style.GridTrack
 	EventHandlers       = layout.EventHandlers
 	CursorRequest       = layout.CursorRequest
 	SyntheticKeyEvent   = layout.SyntheticKeyEvent
@@ -99,6 +101,14 @@ func PixelBufferFromImage(img image.Image) *PixelBuffer {
 	return term.PixelBufferFromImage(img)
 }
 
+// FocusDirection constants for spatial directional focus navigation (MoveFocus).
+const (
+	FocusUp    = fiber.FocusUp
+	FocusDown  = fiber.FocusDown
+	FocusLeft  = fiber.FocusLeft
+	FocusRight = fiber.FocusRight
+)
+
 // Orientation constants for UseMediaQuery.
 const (
 	OrientationAny       = fiber.OrientationAny
@@ -146,6 +156,7 @@ func WithClock(clk Clock) Option              { return func(o *Options) { o.Cloc
 func WithoutSyncOutput() Option               { return func(o *Options) { o.SyncOutput = false } }
 func WithoutProbe() Option                    { return func(o *Options) { o.DisableProbe = true } }
 func WithProbeTimeout(d time.Duration) Option { return func(o *Options) { o.ProbeTimeout = d } }
+func WithSpatialNavigation() Option           { return func(o *Options) { o.SpatialNavigation = true } }
 func WithoutDevTools() Option                 { return func(o *Options) { o.EnableDevTools = false } }
 func WithoutOverflowTooltips() Option         { return func(o *Options) { o.DisableOverflowTooltips = true } }
 func WithDevTools(fn DevToolsFactory) Option {
@@ -214,6 +225,12 @@ func Row(props HostProps, children ...Node) *Element {
 // Col creates a vertical Flexbox container (FlexDirection: style.Column).
 func Col(props HostProps, children ...Node) *Element {
 	props.Style.FlexDirection = style.Column
+	return vdom.Box(props, children...)
+}
+
+// Grid creates a 2D CSS Grid container (Display: style.DisplayGrid).
+func Grid(props HostProps, children ...Node) *Element {
+	props.Style.Display = style.DisplayGrid
 	return vdom.Box(props, children...)
 }
 

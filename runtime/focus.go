@@ -1,10 +1,13 @@
 package runtime
 
 import (
+	"math"
 	"slices"
 	"sync"
 
+	"github.com/nickheyer/matrix/fiber"
 	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/term"
 )
 
 // FocusManager tracks active keyboard focus, Tab/Shift+Tab ordering, and modal focus traps.
@@ -118,6 +121,163 @@ func (fm *FocusManager) Cycle(root *layout.Node, portals []*layout.Node, delta i
 	fm.mu.Unlock()
 	if changed && cb != nil {
 		cb()
+	}
+}
+
+// MoveSpatial moves keyboard focus geometrically in dir (Up, Down, Left, Right) using
+// visible host node bounding Rects, respecting active Portal FocusTraps.
+// Returns true if focus moved to a different focusable node.
+func (fm *FocusManager) MoveSpatial(root *layout.Node, portals []*layout.Node, dir fiber.FocusDirection) bool {
+	nodes := collectFocusableNodes(root, portals)
+	if len(nodes) == 0 {
+		return false
+	}
+
+	activeID := fm.Active()
+	var current *layout.Node
+	for _, n := range nodes {
+		if n.FocusID == activeID {
+			current = n
+			break
+		}
+	}
+	if current == nil {
+		// Nothing currently focused in the active scope: focus the first visible candidate.
+		fm.SetFocus(nodes[0].FocusID)
+		return nodes[0].FocusID != activeID
+	}
+
+	cur := current.Rect
+	curCX := float64(cur.X) + float64(cur.W)/2.0
+	curCY := float64(cur.Y) + float64(cur.H)/2.0
+
+	var best *layout.Node
+	bestScore := math.Inf(1)
+
+	for _, cand := range nodes {
+		if cand == current || cand.FocusID == current.FocusID {
+			continue
+		}
+		score, ok := spatialScore(cur, curCX, curCY, cand.Rect, dir)
+		if !ok {
+			continue
+		}
+		if score < bestScore {
+			bestScore = score
+			best = cand
+		}
+	}
+	if best == nil {
+		return false
+	}
+	fm.SetFocus(best.FocusID)
+	return true
+}
+
+// spatialScore scores candidate rect cand relative to cur along dir using W3C Spatial Navigation
+// geometry: strict directional half-plane filtering, strong preference for cross-axis aligned
+// corridors, and closest primary-axis edge distance.
+func spatialScore(cur term.Rect, curCX, curCY float64, cand term.Rect, dir fiber.FocusDirection) (float64, bool) {
+	candCX := float64(cand.X) + float64(cand.W)/2.0
+	candCY := float64(cand.Y) + float64(cand.H)/2.0
+
+	xOverlap := min(cur.X+cur.W, cand.X+cand.W) - max(cur.X, cand.X)
+	yOverlap := min(cur.Y+cur.H, cand.Y+cand.H) - max(cur.Y, cand.Y)
+
+	var primaryDist float64
+	var edgeOrthoDist float64
+	var centerOrtho float64
+
+	switch dir {
+	case fiber.FocusRight:
+		if cand.X >= cur.X+cur.W {
+			primaryDist = float64(cand.X - (cur.X + cur.W))
+		} else if yOverlap > 0 && cand.X > cur.X && cand.X+cand.W > cur.X+cur.W {
+			primaryDist = candCX - curCX
+		} else {
+			return 0, false
+		}
+		if yOverlap <= 0 {
+			edgeOrthoDist = float64(-yOverlap)
+		}
+		centerOrtho = math.Abs(candCY - curCY)
+
+	case fiber.FocusLeft:
+		if cand.X+cand.W <= cur.X {
+			primaryDist = float64(cur.X - (cand.X + cand.W))
+		} else if yOverlap > 0 && cand.X < cur.X && cand.X+cand.W < cur.X+cur.W {
+			primaryDist = curCX - candCX
+		} else {
+			return 0, false
+		}
+		if yOverlap <= 0 {
+			edgeOrthoDist = float64(-yOverlap)
+		}
+		centerOrtho = math.Abs(candCY - curCY)
+
+	case fiber.FocusDown:
+		if cand.Y >= cur.Y+cur.H {
+			primaryDist = float64(cand.Y - (cur.Y + cur.H))
+		} else if xOverlap > 0 && cand.Y > cur.Y && cand.Y+cand.H > cur.Y+cur.H {
+			primaryDist = candCY - curCY
+		} else {
+			return 0, false
+		}
+		if xOverlap <= 0 {
+			edgeOrthoDist = float64(-xOverlap)
+		}
+		centerOrtho = math.Abs(candCX - curCX)
+
+	case fiber.FocusUp:
+		if cand.Y+cand.H <= cur.Y {
+			primaryDist = float64(cur.Y - (cand.Y + cand.H))
+		} else if xOverlap > 0 && cand.Y < cur.Y && cand.Y+cand.H < cur.Y+cur.H {
+			primaryDist = curCY - candCY
+		} else {
+			return 0, false
+		}
+		if xOverlap <= 0 {
+			edgeOrthoDist = float64(-xOverlap)
+		}
+		centerOrtho = math.Abs(candCX - curCX)
+
+	default:
+		return 0, false
+	}
+
+	if primaryDist < 0 {
+		primaryDist = 0
+	}
+	return primaryDist + 4.0*edgeOrthoDist + 0.15*centerOrtho, true
+}
+
+func collectFocusableNodes(root *layout.Node, portals []*layout.Node) []*layout.Node {
+	for i := len(portals) - 1; i >= 0; i-- {
+		if portals[i] != nil && portals[i].FocusTrap {
+			var trapped []*layout.Node
+			walkFocusableNodes(portals[i], &trapped)
+			if len(trapped) > 0 {
+				return trapped
+			}
+		}
+	}
+	var out []*layout.Node
+	walkFocusableNodes(root, &out)
+	for _, p := range portals {
+		walkFocusableNodes(p, &out)
+	}
+	return out
+}
+
+func walkFocusableNodes(n *layout.Node, out *[]*layout.Node) {
+	if n == nil {
+		return
+	}
+	if n.Focusable && n.FocusID != "" && !n.Rect.Empty() && !n.ClipRect.Empty() {
+		*out = append(*out, n)
+	}
+	for _, ch := range n.Children {
+		walkFocusableNodes(ch, out)
 	}
 }
 

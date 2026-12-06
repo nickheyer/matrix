@@ -317,7 +317,7 @@ func paintChildren(parent *Node, buf *term.Buffer, res *PaintResult) {
 	}
 	needsSort := false
 	for _, ch := range parent.Children {
-		if ch.Style.ZIndex != 0 {
+		if ch.Style.ZIndex != 0 || ch.Style.Position == style.PositionSticky {
 			needsSort = true
 			break
 		}
@@ -330,10 +330,23 @@ func paintChildren(parent *Node, buf *term.Buffer, res *PaintResult) {
 	}
 	ordered := make([]*Node, len(parent.Children))
 	copy(ordered, parent.Children)
-	slices.SortStableFunc(ordered, func(a, b *Node) int {
-		return a.Style.ZIndex - b.Style.ZIndex
-	})
+	slices.SortStableFunc(ordered, compareStackOrder)
 	for _, ch := range ordered {
 		paintNode(ch, buf, res)
 	}
+}
+
+func compareStackOrder(a, b *Node) int {
+	if a.Style.ZIndex != b.Style.ZIndex {
+		return a.Style.ZIndex - b.Style.ZIndex
+	}
+	// Per CSS Positioned Layout, PositionSticky paints above non-positioned normal-flow siblings.
+	sa, sb := 0, 0
+	if a.Style.Position == style.PositionSticky {
+		sa = 1
+	}
+	if b.Style.Position == style.PositionSticky {
+		sb = 1
+	}
+	return sa - sb
 }

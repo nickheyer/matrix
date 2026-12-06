@@ -1,6 +1,9 @@
 package style
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestColorParsingBlendingAndDownsampling(t *testing.T) {
 	c := Hex("#7aa2f7")
@@ -74,5 +77,79 @@ func TestThemesAndLayoutPrimitives(t *testing.T) {
 	b.Top = IntPtr(6)
 	if a.Equal(b) {
 		t.Fatal("expected Styles differing in *Top value to be unequal")
+	}
+}
+
+func TestStyleEqualCoversEveryField(t *testing.T) {
+	var zero Style
+	if !zero.Equal(zero) {
+		t.Fatal("zero Style should equal itself")
+	}
+
+	rt := reflect.TypeOf(Style{})
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		var mutated Style
+		fv := reflect.ValueOf(&mutated).Elem().Field(i)
+		switch f.Type.Kind() {
+		case reflect.Bool:
+			fv.SetBool(true)
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			fv.SetInt(1)
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			fv.SetUint(1)
+		case reflect.Float32, reflect.Float64:
+			fv.SetFloat(1.5)
+		case reflect.String:
+			fv.SetString("x")
+		case reflect.Ptr:
+			if f.Type == reflect.TypeOf((*int)(nil)) {
+				fv.Set(reflect.ValueOf(IntPtr(3)))
+			} else {
+				t.Fatalf("unhandled pointer field %s (%v)", f.Name, f.Type)
+			}
+		case reflect.Slice:
+			if f.Type == reflect.TypeOf([]GridTrack(nil)) {
+				fv.Set(reflect.ValueOf([]GridTrack{Fr(1)}))
+			} else {
+				t.Fatalf("unhandled slice field %s (%v)", f.Name, f.Type)
+			}
+		case reflect.Struct:
+			switch f.Type {
+			case reflect.TypeOf(Dimension{}):
+				fv.Set(reflect.ValueOf(Cells(5)))
+			case reflect.TypeOf(Edges{}):
+				fv.Set(reflect.ValueOf(Pad(1)))
+			case reflect.TypeOf(Color{}):
+				fv.Set(reflect.ValueOf(RGB(1, 2, 3)))
+			case reflect.TypeOf(GridTrack{}):
+				fv.Set(reflect.ValueOf(Fr(2)))
+			default:
+				t.Fatalf("unhandled struct field %s (%v)", f.Name, f.Type)
+			}
+		default:
+			t.Fatalf("unhandled field kind %s (%v)", f.Name, f.Type)
+		}
+
+		if zero.Equal(mutated) {
+			t.Errorf("Style.Equal missed field %q (zero equaled mutated)", f.Name)
+		}
+		if !mutated.Equal(mutated) {
+			t.Errorf("Style.Equal failed self-equality on mutated field %q", f.Name)
+		}
+	}
+}
+
+func TestGridTrackHelpers(t *testing.T) {
+	rep := Repeat(3, Fr(1))
+	if len(rep) != 3 || rep[0].Kind != TrackKindFr || rep[2].Value != 1 {
+		t.Fatalf("unexpected Repeat(3, Fr(1)): %+v", rep)
+	}
+	mm := MinMax(TrackCells(16), Fr(2))
+	if mm.Kind != TrackKindMinMax || mm.MinKind != TrackKindCells || mm.MinVal != 16 || mm.MaxKind != TrackKindFr || mm.MaxVal != 2 {
+		t.Fatalf("unexpected MinMax: %+v", mm)
 	}
 }

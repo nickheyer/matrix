@@ -101,7 +101,7 @@ type Node struct {
 	// Callback for UseMeasure / layout refs
 	OnLayout func(term.Rect)
 
-	// Dirty-subtree caching state
+	// Dirty-subtree caching & sticky offset state
 	Dirty            bool
 	lastAvailW       int
 	lastAvailH       int
@@ -110,6 +110,8 @@ type Node struct {
 	lastClip         term.Rect
 	lastScrollX      int
 	lastScrollY      int
+	stickyOffX       int
+	stickyOffY       int
 	intrinsicValid   bool
 	cachedMaxW       int
 	cachedIntrinsicW int

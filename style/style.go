@@ -14,8 +14,8 @@ const (
 type TextAttr uint16
 
 const (
-	AttrNone            TextAttr = 0
-	AttrBold            TextAttr = 1 << iota
+	AttrNone TextAttr = 0
+	AttrBold TextAttr = 1 << iota
 	AttrDim
 	AttrItalic
 	AttrUnderline
@@ -220,12 +220,13 @@ const (
 	AlignEnd
 )
 
-// Position controls normal flow vs absolute overlay positioning.
+// Position controls normal flow, absolute overlay, or scroll-pinned sticky positioning.
 type Position uint8
 
 const (
 	PositionRelative Position = iota
 	PositionAbsolute
+	PositionSticky
 )
 
 // Overflow controls clipping and scrolling of overflowing children.
@@ -276,6 +277,9 @@ type Style struct {
 	MinHeight int
 	MaxHeight int
 
+	// Layout mode
+	Display Display
+
 	// Flexbox container & item properties
 	FlexDirection  FlexDirection
 	FlexWrap       FlexWrap
@@ -291,16 +295,30 @@ type Style struct {
 	RowGap         int
 	ColGap         int
 
+	// CSS Grid container & item properties
+	GridTemplateColumns []GridTrack
+	GridTemplateRows    []GridTrack
+	GridAutoColumns     GridTrack
+	GridAutoRows        GridTrack
+	GridAutoFlow        GridAutoFlow
+	GridColumn          int        // 1-based explicit start column (0 = auto)
+	GridRow             int        // 1-based explicit start row (0 = auto)
+	ColSpan             int        // Columns spanned (<=1 means 1)
+	RowSpan             int        // Rows spanned (<=1 means 1)
+	JustifyItems        AlignItems // Horizontal alignment inside grid cells (default AlignStretch)
+	JustifySelf         AlignItems // Override parent JustifyItems when HasJustifySelf is true
+	HasJustifySelf      bool
+
 	// Box model
 	Padding Edges
 	Margin  Edges
 
 	// Positioning & Layering
-	Position Position
-	Top      *int
-	Right    *int
-	Bottom   *int
-	Left     *int
+	Position      Position
+	Top           *int
+	Right         *int
+	Bottom        *int
+	Left          *int
 	ZIndex        int
 	Overflow      Overflow
 	PointerEvents PointerEvents
@@ -340,17 +358,68 @@ func intPtrEqual(a, b *int) bool {
 }
 
 // Equal performs an exact, zero-allocation value comparison of two Style structs,
-// comparing pointer offsets by dereferenced value and all other fields directly.
+// comparing pointer offsets by dereferenced value and grid track slices by element equality.
 func (s Style) Equal(o Style) bool {
 	if !intPtrEqual(s.Top, o.Top) || !intPtrEqual(s.Right, o.Right) ||
 		!intPtrEqual(s.Bottom, o.Bottom) || !intPtrEqual(s.Left, o.Left) {
 		return false
 	}
-	s.Top, o.Top = nil, nil
-	s.Right, o.Right = nil, nil
-	s.Bottom, o.Bottom = nil, nil
-	s.Left, o.Left = nil, nil
-	return s == o
+	if !tracksEqual(s.GridTemplateColumns, o.GridTemplateColumns) ||
+		!tracksEqual(s.GridTemplateRows, o.GridTemplateRows) {
+		return false
+	}
+	return s.Width == o.Width &&
+		s.Height == o.Height &&
+		s.MinWidth == o.MinWidth &&
+		s.MaxWidth == o.MaxWidth &&
+		s.MinHeight == o.MinHeight &&
+		s.MaxHeight == o.MaxHeight &&
+		s.Display == o.Display &&
+		s.FlexDirection == o.FlexDirection &&
+		s.FlexWrap == o.FlexWrap &&
+		s.JustifyContent == o.JustifyContent &&
+		s.AlignItems == o.AlignItems &&
+		s.AlignSelf == o.AlignSelf &&
+		s.HasAlignSelf == o.HasAlignSelf &&
+		s.FlexGrow == o.FlexGrow &&
+		s.FlexShrink == o.FlexShrink &&
+		s.NoShrink == o.NoShrink &&
+		s.FlexBasis == o.FlexBasis &&
+		s.Gap == o.Gap &&
+		s.RowGap == o.RowGap &&
+		s.ColGap == o.ColGap &&
+		s.GridAutoColumns == o.GridAutoColumns &&
+		s.GridAutoRows == o.GridAutoRows &&
+		s.GridAutoFlow == o.GridAutoFlow &&
+		s.GridColumn == o.GridColumn &&
+		s.GridRow == o.GridRow &&
+		s.ColSpan == o.ColSpan &&
+		s.RowSpan == o.RowSpan &&
+		s.JustifyItems == o.JustifyItems &&
+		s.JustifySelf == o.JustifySelf &&
+		s.HasJustifySelf == o.HasJustifySelf &&
+		s.Padding == o.Padding &&
+		s.Margin == o.Margin &&
+		s.Position == o.Position &&
+		s.ZIndex == o.ZIndex &&
+		s.Overflow == o.Overflow &&
+		s.PointerEvents == o.PointerEvents &&
+		s.Border == o.Border &&
+		s.BorderSides == o.BorderSides &&
+		s.BorderColor == o.BorderColor &&
+		s.BorderTitle == o.BorderTitle &&
+		s.BorderTitleAlign == o.BorderTitleAlign &&
+		s.FG == o.FG &&
+		s.BG == o.BG &&
+		s.Attrs == o.Attrs &&
+		s.UnderlineColor == o.UnderlineColor &&
+		s.GradientFrom == o.GradientFrom &&
+		s.GradientTo == o.GradientTo &&
+		s.Shadow == o.Shadow &&
+		s.ShadowColor == o.ShadowColor &&
+		s.TextAlign == o.TextAlign &&
+		s.TextWrap == o.TextWrap &&
+		s.LinkURL == o.LinkURL
 }
 
 // EffectiveShrink returns the effective flex-shrink factor (CSS default is 1.0 unless NoShrink is set).

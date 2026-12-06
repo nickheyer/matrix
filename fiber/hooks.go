@@ -118,6 +118,16 @@ func (q *updateQueue) commit(committedLanes Lanes) {
 	q.appliedInWIP = 0
 }
 
+// FocusDirection specifies a geometric direction for spatial focus navigation.
+type FocusDirection uint8
+
+const (
+	FocusUp FocusDirection = iota
+	FocusDown
+	FocusLeft
+	FocusRight
+)
+
 // RuntimeServices bridges Hooks to the runtime (window size, focus, animations, clock,
 // worker pool, key listeners, clipboard, capabilities, and application controls).
 type RuntimeServices interface {
@@ -126,6 +136,7 @@ type RuntimeServices interface {
 	RegisterFocus(id string, autoFocus bool) (focused bool, focusFn func(), unregister Cleanup)
 	ActiveFocusID() string
 	SetFocus(id string)
+	MoveFocus(dir FocusDirection) bool
 	SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) Cleanup
 	RegisterAnimation(fn func(dt time.Duration) (keepAlive bool)) Cleanup
 	SpawnWorker(ctx context.Context, fn func(context.Context))
@@ -929,11 +940,12 @@ type FocusOpts struct {
 	AutoFocus bool
 }
 
-// FocusHandle reports live focus state and allows programmatic focus.
+// FocusHandle reports live focus state and allows programmatic and spatial focus movement.
 type FocusHandle struct {
 	ID      string
 	Focused bool
 	Focus   func()
+	Move    func(dir FocusDirection) bool
 }
 
 // UseFocus registers a focusable element with the runtime's focus manager.
@@ -946,14 +958,16 @@ func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 	services := c.Services()
 	focused := false
 	focusFn := func() {}
+	moveFn := func(FocusDirection) bool { return false }
 	if services != nil {
 		focused, focusFn, _ = services.RegisterFocus(id, false)
+		moveFn = services.MoveFocus
 		UseLayoutEffect(c, func() Cleanup {
 			_, _, unreg := services.RegisterFocus(id, opts.AutoFocus)
 			return unreg
 		}, id, opts.AutoFocus)
 	}
-	return FocusHandle{ID: id, Focused: focused, Focus: focusFn}
+	return FocusHandle{ID: id, Focused: focused, Focus: focusFn, Move: moveFn}
 }
 
 // UseKey subscribes to global keyboard events (or scoped to a focus ID if non-empty).
@@ -1047,11 +1061,12 @@ type AppHandle struct {
 	SetTitle       func(string)
 	ToggleDevTools func()
 	Capabilities   func() term.Capabilities
+	MoveFocus      func(dir FocusDirection) bool
 }
 
 // UseApp returns an AppHandle wired to the active runtime Engine, allowing components
-// to quit, switch themes, set the window title, or toggle DevTools without threading
-// *runtime.Engine pointers through props.
+// to quit, switch themes, move focus spatially, set the window title, or toggle DevTools
+// without threading *runtime.Engine pointers through props.
 func UseApp(c *Ctx) AppHandle {
 	services := c.Services()
 	return AppHandle{
@@ -1088,6 +1103,12 @@ func UseApp(c *Ctx) AppHandle {
 				return services.Capabilities()
 			}
 			return term.Capabilities{}
+		},
+		MoveFocus: func(dir FocusDirection) bool {
+			if services != nil {
+				return services.MoveFocus(dir)
+			}
+			return false
 		},
 	}
 }

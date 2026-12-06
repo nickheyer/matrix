@@ -31,6 +31,7 @@ type Options struct {
 	Inline                  bool          // Render without entering the alternate screen buffer
 	DisableProbe            bool          // Skip active startup capability probing (use env heuristics only)
 	ProbeTimeout            time.Duration // Maximum wait for active capability probing (default 120ms)
+	SpatialNavigation       bool          // Enable built-in Alt+Arrow geometric spatial focus navigation
 	EnableDevTools          bool
 	DevToolsFactory         DevToolsFactory
 	DisableOverflowTooltips bool // Disable automatic hover popover revealing truncated text
@@ -757,6 +758,22 @@ func (e *Engine) handleEvent(ev term.Event) {
 				e.focus.Cycle(e.reconciler.Container(), e.reconciler.Portals(), -1)
 				return
 			}
+			if e.opts.SpatialNavigation && ev.Mod == term.ModAlt {
+				switch ev.Key {
+				case term.KeyUp:
+					e.MoveFocus(fiber.FocusUp)
+					return
+				case term.KeyDown:
+					e.MoveFocus(fiber.FocusDown)
+					return
+				case term.KeyLeft:
+					e.MoveFocus(fiber.FocusLeft)
+					return
+				case term.KeyRight:
+					e.MoveFocus(fiber.FocusRight)
+					return
+				}
+			}
 			// Default Ctrl+C quits cleanly if application didn't intercept it.
 			if ev.Matches("ctrl+c") {
 				e.Quit()
@@ -1227,6 +1244,11 @@ func (e *Engine) ActiveFocusID() string {
 
 func (e *Engine) SetFocus(id string) {
 	e.focus.SetFocus(id)
+}
+
+// MoveFocus moves keyboard focus geometrically in dir using computed host layout Rects.
+func (e *Engine) MoveFocus(dir fiber.FocusDirection) bool {
+	return e.focus.MoveSpatial(e.reconciler.Container(), e.reconciler.Portals(), dir)
 }
 
 func (e *Engine) SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) fiber.Cleanup {

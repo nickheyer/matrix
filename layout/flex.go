@@ -75,6 +75,8 @@ func layoutNode(n *Node, x, y, availW, availH int, fixedW, fixedH bool, parentCl
 
 	n.Rect = term.Rect{X: x, Y: y, W: w, H: h}
 	n.ClipRect = n.Rect.Intersect(parentClip)
+	n.stickyOffX = 0
+	n.stickyOffY = 0
 
 	border := n.Style.BorderInsets()
 	pad := n.Style.Padding
@@ -90,7 +92,14 @@ func layoutNode(n *Node, x, y, availW, availH int, fixedW, fixedH bool, parentCl
 	}
 
 	if n.Kind == KindBox && len(n.Children) > 0 {
-		layoutChildren(n, childClip, st)
+		if n.Style.Display == style.DisplayGrid {
+			layoutGridChildren(n, childClip, st)
+		} else {
+			layoutChildren(n, childClip, st)
+		}
+		if n.Style.Overflow == style.OverflowScroll || n.Style.Overflow == style.OverflowHidden {
+			applyStickyOffsets(n, childClip)
+		}
 	} else {
 		n.ContentW = innerW
 		n.ContentH = innerH
@@ -448,7 +457,11 @@ func layoutChildren(parent *Node, childClip term.Rect, st *Stats) {
 		parent.ContentH = totalContentMain
 	}
 
-	// Layout PositionAbsolute children relative to parent's ContentRect (or Rect if no border).
+	layoutAbsoluteChildren(parent, absNodes, childClip, st)
+}
+
+// layoutAbsoluteChildren lays out PositionAbsolute children relative to parent.Rect.
+func layoutAbsoluteChildren(parent *Node, absNodes []*Node, childClip term.Rect, st *Stats) {
 	for _, abs := range absNodes {
 		box := parent.Rect
 		var w, h int
@@ -561,11 +574,6 @@ func measureIntrinsic(n *Node, maxW, maxH int) (int, int) {
 		h = extraH
 
 	case KindBox:
-		isRow := n.Style.FlexDirection.IsRow()
-		mainGap := n.Style.EffectiveRowGap()
-		if isRow {
-			mainGap = n.Style.EffectiveColGap()
-		}
 		innerMaxW := max(0, maxW-extraW)
 		if hasW {
 			innerMaxW = max(0, explicitW-extraW)
@@ -573,6 +581,18 @@ func measureIntrinsic(n *Node, maxW, maxH int) (int, int) {
 		innerMaxH := max(0, maxH-extraH)
 		if hasH {
 			innerMaxH = max(0, explicitH-extraH)
+		}
+		if n.Style.Display == style.DisplayGrid {
+			gw, gh := measureGridIntrinsic(n, innerMaxW, innerMaxH)
+			w = gw + extraW
+			h = gh + extraH
+			break
+		}
+
+		isRow := n.Style.FlexDirection.IsRow()
+		mainGap := n.Style.EffectiveRowGap()
+		if isRow {
+			mainGap = n.Style.EffectiveColGap()
 		}
 
 		flowCount := 0
