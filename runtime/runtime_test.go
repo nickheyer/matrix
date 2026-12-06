@@ -3,6 +3,8 @@ package runtime
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,5 +147,231 @@ func TestRootRefreshPreservesComponentStateAndFiberIdentity(t *testing.T) {
 	screen := eng.ScreenBuffer().PlainText()
 	if !strings.Contains(screen, "Count=42") {
 		t.Fatalf("root refresh lost component state, screen:\n%s", screen)
+	}
+}
+
+// probeResponderTerminal wraps MemoryTerminal and replies automatically when the startup
+// DA1 probe sequence is written, simulating a live TTY inside Engine.Run().
+type probeResponderTerminal struct {
+	*term.MemoryTerminal
+	onProbe func(m *term.MemoryTerminal)
+	once    sync.Once
+}
+
+func (p *probeResponderTerminal) Write(b []byte) (int, error) {
+	n, err := p.MemoryTerminal.Write(b)
+	if p.onProbe != nil && strings.Contains(string(b), term.SeqQueryDA1) {
+		p.once.Do(func() {
+			p.onProbe(p.MemoryTerminal)
+		})
+	}
+	return n, err
+}
+
+func TestActiveProbeEndToEndWithAutoThemeAndEarlyInput(t *testing.T) {
+	mem := term.NewMemoryTerminal(80, 24)
+	mem.SetCapabilities(term.Capabilities{
+		ColorProfile: style.ProfileANSI256,
+		MouseSGR:     true,
+		OSC8:         true,
+	})
+
+	pt := &probeResponderTerminal{
+		MemoryTerminal: mem,
+		onProbe: func(m *term.MemoryTerminal) {
+			// Interleave a real user keypress ('x') right before DA1 to ensure zero dropped input!
+			m.PushInput([]byte(
+				"\x1b[?2026;2$y" +
+					"\x1b[?2031;2$y" +
+					"\x1b]11;rgb:f6f6/f8f8/fafa\x1b\\" +
+					"\x1b[?1u" +
+					"\x1b[6;20;10t" +
+					"\x1bP>|ghostty 1.1.0\x1b\\" +
+					"\x1b_Gi=31;OK\x1b\\" +
+					"x" +
+					"\x1b[?62;1;2;4;22c",
+			))
+		},
+	}
+
+	var firstRenderTheme atomic.Value
+	var sawEarlyX atomic.Bool
+	var latestTheme atomic.Value
+	readyCh := make(chan struct{}, 1)
+
+	root := func(c *fiber.Ctx) vdom.Node {
+		th := fiber.UseTheme(c)
+		if firstRenderTheme.Load() == nil {
+			firstRenderTheme.Store(th.Name)
+		}
+		latestTheme.Store(th.Name)
+
+		fiber.UseKey(c, func(ev *layout.SyntheticKeyEvent) {
+			if ev.Key == term.KeyRune && ev.Rune == 'x' {
+				sawEarlyX.Store(true)
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+		return vdom.Text("Theme="+th.Name, vdom.HostProps{})
+	}
+
+	opts := DefaultOptions()
+	opts.Terminal = pt
+	opts.AutoTheme = true
+	opts.ProbeTimeout = 500 * time.Millisecond
+	opts.Headless = false
+
+	eng, err := NewEngine(root, opts)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	start := time.Now()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- eng.Run()
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(time.Second):
+		eng.Quit()
+		t.Fatalf("timed out waiting for early keypress 'x' after active probe")
+	}
+
+	if elapsed := time.Since(start); elapsed >= 400*time.Millisecond {
+		eng.Quit()
+		t.Fatalf("expected DA1 fence to terminate probe well before 500ms timeout, took %v", elapsed)
+	}
+	if !sawEarlyX.Load() {
+		eng.Quit()
+		t.Fatalf("expected early keypress 'x' typed during probe window to be delivered")
+	}
+	if got := firstRenderTheme.Load(); got != style.GitHubLight.Name {
+		eng.Quit()
+		t.Fatalf("expected initial paint to use GitHub Light from OSC 11, got %v", got)
+	}
+
+	caps := eng.Capabilities()
+	if !caps.Probed || caps.TerminalName != "ghostty 1.1.0" || !caps.KittyKeyboard || !caps.KittyGraphics || !caps.Sixel || !caps.ColorSchemeNotify {
+		eng.Quit()
+		t.Fatalf("unexpected probed capabilities: %+v", caps)
+	}
+	if caps.ColorProfile != style.ProfileTrueColor || caps.CellWidthPx != 10 || caps.CellHeightPx != 20 || caps.BackgroundIsDark {
+		eng.Quit()
+		t.Fatalf("unexpected probed profile/geometry/bg: %+v", caps)
+	}
+
+	// Send live Mode 2031 dark scheme notification -> AutoTheme switches to Tokyo Night!
+	mem.PushInput([]byte("\x1b[?997;1n"))
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if latestTheme.Load() == style.TokyoNight.Name {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if latestTheme.Load() != style.TokyoNight.Name {
+		eng.Quit()
+		t.Fatalf("expected Mode 2031 dark notification to switch theme to Tokyo Night, got %v", latestTheme.Load())
+	}
+
+	// Manual SetTheme locks out subsequent automatic Mode 2031 overrides.
+	eng.SetTheme(&style.Nord)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if latestTheme.Load() == style.Nord.Name {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mem.PushInput([]byte("\x1b[?997;2n"))
+	time.Sleep(30 * time.Millisecond)
+	if latestTheme.Load() != style.Nord.Name {
+		eng.Quit()
+		t.Fatalf("expected manual SetTheme(Nord) to resist Mode 2031 override, got %v", latestTheme.Load())
+	}
+
+	eng.Quit()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("Engine.Run returned error: %v", err)
+	}
+}
+
+func TestActiveProbeTimeoutAndLateResponse(t *testing.T) {
+	mem := term.NewMemoryTerminal(80, 24)
+	mem.SetCapabilities(term.Capabilities{
+		ColorProfile: style.ProfileTrueColor,
+		SyncOutput:   true,
+		MouseSGR:     true,
+		OSC8:         true,
+	})
+
+	var keyCount atomic.Int32
+	var latestTheme atomic.Value
+	paintedCh := make(chan struct{}, 1)
+
+	root := func(c *fiber.Ctx) vdom.Node {
+		th := fiber.UseTheme(c)
+		latestTheme.Store(th.Name)
+		select {
+		case paintedCh <- struct{}{}:
+		default:
+		}
+		fiber.UseKey(c, func(_ *layout.SyntheticKeyEvent) {
+			keyCount.Add(1)
+		})
+		return vdom.Text("Theme="+th.Name, vdom.HostProps{})
+	}
+
+	opts := DefaultOptions()
+	opts.Terminal = mem
+	opts.AutoTheme = true
+	opts.ProbeTimeout = 25 * time.Millisecond
+	opts.Headless = false
+
+	eng, err := NewEngine(root, opts)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- eng.Run()
+	}()
+
+	select {
+	case <-paintedCh:
+	case <-time.After(time.Second):
+		eng.Quit()
+		t.Fatalf("engine hung instead of timing out silent probe")
+	}
+
+	// Simulate a late SSH OSC 11 light response + XTVERSION arriving after timeout:
+	// must NOT leak Alt+]/Alt+P keystrokes and must still apply AutoTheme!
+	mem.PushInput([]byte("\x1b]11;rgb:ffff/ffff/ffff\x07\x1bP>|wezterm 2024\x1b\\"))
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if latestTheme.Load() == style.GitHubLight.Name && eng.Capabilities().TerminalName == "wezterm 2024" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if latestTheme.Load() != style.GitHubLight.Name {
+		eng.Quit()
+		t.Fatalf("expected late OSC 11 light response to switch theme to GitHub Light, got %v", latestTheme.Load())
+	}
+	if keyCount.Load() != 0 {
+		eng.Quit()
+		t.Fatalf("late OSC/DCS probe responses leaked %d keystroke(s) into app", keyCount.Load())
+	}
+
+	eng.Quit()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("Engine.Run returned error: %v", err)
 	}
 }

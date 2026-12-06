@@ -14,18 +14,20 @@ import (
 // UnixTerminal is a raw POSIX/Linux/macOS TTY implementation using golang.org/x/sys/unix,
 // with safe SIGWINCH resize and SIGTSTP/SIGCONT suspend-resume handling.
 type UnixTerminal struct {
-	in        *os.File
-	out       *os.File
-	orig      *unix.Termios
-	mu        sync.Mutex
-	raw       bool
-	altScreen bool
-	caps      Capabilities
-	resizeCh  chan ResizeEvent
-	sigCh     chan os.Signal
-	stopCh    chan struct{}
-	sigOnce   sync.Once
-	closed    bool
+	in                 *os.File
+	out                *os.File
+	orig               *unix.Termios
+	mu                 sync.Mutex
+	raw                bool
+	altScreen          bool
+	kittyPushed        bool
+	schemeNotifyPushed bool
+	caps               Capabilities
+	resizeCh           chan ResizeEvent
+	sigCh              chan os.Signal
+	stopCh             chan struct{}
+	sigOnce            sync.Once
+	closed             bool
 }
 
 // OpenDefault opens the active controlling TTY (stdin/stdout).
@@ -54,7 +56,46 @@ func (t *UnixTerminal) SetAltScreen(enabled bool) {
 }
 
 // Capabilities returns the detected terminal feature flags.
-func (t *UnixTerminal) Capabilities() Capabilities { return t.caps }
+func (t *UnixTerminal) Capabilities() Capabilities {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.caps
+}
+
+// ApplyCapabilities updates active capabilities (e.g. after startup probing) and
+// synchronizes optional terminal modes (Kitty keyboard, DEC Mode 2031) if already raw.
+func (t *UnixTerminal) ApplyCapabilities(caps Capabilities) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if caps.CellWidthPx == 0 && t.caps.CellWidthPx > 0 {
+		caps.CellWidthPx = t.caps.CellWidthPx
+	}
+	if caps.CellHeightPx == 0 && t.caps.CellHeightPx > 0 {
+		caps.CellHeightPx = t.caps.CellHeightPx
+	}
+	t.caps = caps
+	if !t.raw {
+		return
+	}
+	var seq string
+	if caps.KittyKeyboard && !t.kittyPushed {
+		seq += SeqPushKittyKeyboard
+		t.kittyPushed = true
+	} else if !caps.KittyKeyboard && t.kittyPushed {
+		seq += SeqPopKittyKeyboard
+		t.kittyPushed = false
+	}
+	if caps.ColorSchemeNotify && !t.schemeNotifyPushed {
+		seq += SeqEnableColorSchemeNotify
+		t.schemeNotifyPushed = true
+	} else if !caps.ColorSchemeNotify && t.schemeNotifyPushed {
+		seq += SeqDisableColorSchemeNotify
+		t.schemeNotifyPushed = false
+	}
+	if seq != "" {
+		_, _ = t.out.WriteString(seq)
+	}
+}
 
 func (t *UnixTerminal) EnterRaw() error {
 	t.mu.Lock()
@@ -109,6 +150,11 @@ func (t *UnixTerminal) enterRawLocked() error {
 	}
 	if t.caps.KittyKeyboard {
 		seq += SeqPushKittyKeyboard
+		t.kittyPushed = true
+	}
+	if t.caps.ColorSchemeNotify {
+		seq += SeqEnableColorSchemeNotify
+		t.schemeNotifyPushed = true
 	}
 	_, _ = t.out.WriteString(seq)
 	return nil
@@ -121,8 +167,13 @@ func (t *UnixTerminal) restoreLocked() error {
 	t.raw = false
 
 	var seq string
-	if t.caps.KittyKeyboard {
+	if t.schemeNotifyPushed {
+		seq += SeqDisableColorSchemeNotify
+		t.schemeNotifyPushed = false
+	}
+	if t.kittyPushed {
 		seq += SeqPopKittyKeyboard
+		t.kittyPushed = false
 	}
 	seq += SeqDisableFocus + SeqDisableBracketPaste
 	if t.caps.MouseSGR {
@@ -199,6 +250,12 @@ func (t *UnixTerminal) Size() (int, int, error) {
 	if h <= 0 {
 		h = 24
 	}
+	if ws.Xpixel > 0 && ws.Ypixel > 0 {
+		t.mu.Lock()
+		t.caps.CellWidthPx = int(ws.Xpixel) / w
+		t.caps.CellHeightPx = int(ws.Ypixel) / h
+		t.mu.Unlock()
+	}
 	return w, h, nil
 }
 
@@ -215,6 +272,8 @@ func (t *UnixTerminal) ResizeCh() <-chan ResizeEvent {
 }
 
 func (t *UnixTerminal) ColorProfile() style.ColorProfile {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.caps.ColorProfile
 }
 
@@ -224,7 +283,10 @@ func (t *UnixTerminal) SetTitle(title string) error {
 }
 
 func (t *UnixTerminal) CopyClipboard(text string) error {
-	if !t.caps.OSC52 {
+	t.mu.Lock()
+	osc52 := t.caps.OSC52
+	t.mu.Unlock()
+	if !osc52 {
 		return nil
 	}
 	_, err := t.out.WriteString(FormatOSC52Clipboard(text))

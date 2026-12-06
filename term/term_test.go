@@ -194,8 +194,8 @@ func BenchmarkDiffIncremental240x80(b *testing.B) {
 	_, _ = dr.DiffAndFlush(io.Discard, true)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for i := 0; b.Loop(); i++ {
 		r := rune('A' + (i % 26))
 		dr.Back.SetCell(i%240, (i/240)%80, Cell{
 			Rune:  r,
@@ -215,8 +215,8 @@ func BenchmarkDiffFull240x80(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		_, _ = dr.DiffAndFlush(io.Discard, true)
 	}
 }

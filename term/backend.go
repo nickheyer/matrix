@@ -4,24 +4,44 @@ import (
 	"encoding/base64"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/nickheyer/matrix/style"
 )
 
-// Capabilities describes optional modern terminal features and host environment flags
-// detected from the environment (or simulated by MemoryTerminal in tests).
+// Capabilities describes modern terminal features, geometry, appearance, and host
+// environment flags detected from environment variables and active terminal probing.
 type Capabilities struct {
-	ColorProfile  style.ColorProfile
-	SyncOutput    bool // DEC Mode 2026 synchronized rendering
-	KittyKeyboard bool // Kitty keyboard enhancement protocol (CSI > 1 u)
-	MouseSGR      bool // SGR 1006 extended mouse coordinates
-	OSC52         bool // Clipboard copy via OSC 52
-	OSC8          bool // Clickable hyperlinks via OSC 8
-	InVSCode      bool // Running inside VS Code / Cursor / VSCodium integrated terminal
-	InTmux        bool // Running inside a tmux session
-	InScreen      bool // Running inside a GNU screen session
-	InSSH         bool // Running inside an SSH session
+	ColorProfile      style.ColorProfile
+	SyncOutput        bool // DEC Mode 2026 synchronized rendering
+	KittyKeyboard     bool // Kitty keyboard enhancement protocol (CSI > 1 u)
+	KittyGraphics     bool // Kitty graphics protocol (APC G)
+	Sixel             bool // DEC Sixel graphics (DA1 attribute 4)
+	MouseSGR          bool // SGR 1006 extended mouse coordinates
+	OSC52             bool // Clipboard copy via OSC 52
+	OSC8              bool // Clickable hyperlinks via OSC 8
+	ColorSchemeNotify bool // DEC Mode 2031 live dark/light color-scheme notifications
+
+	// Terminal background appearance detected via OSC 11, Mode 2031, or COLORFGBG.
+	BackgroundColor  style.Color
+	HasBackground    bool
+	BackgroundIsDark bool // Valid when HasBackground is true
+
+	// Terminal cell pixel geometry reported by TIOCGWINSZ or XTWINOPS CSI 16 t (0 if unknown).
+	CellWidthPx  int
+	CellHeightPx int
+
+	// Terminal emulator identity reported by XTVERSION (e.g. "ghostty 1.1.0", "kitty(0.35.2)").
+	TerminalName string
+
+	// Probed reports whether active startup capability probing received at least one response.
+	Probed bool
+
+	InVSCode bool // Running inside VS Code / Cursor / VSCodium integrated terminal
+	InTmux   bool // Running inside a tmux session
+	InScreen bool // Running inside a GNU screen session
+	InSSH    bool // Running inside an SSH session
 }
 
 // Terminal abstracts raw terminal I/O so both real TTYs and headless test drivers
@@ -87,12 +107,38 @@ func DetectCapabilities() Capabilities {
 		OSC8:         !isLegacy,
 		// Only push Kitty keyboard protocol on terminals known to support CSI > 1 u cleanly.
 		KittyKeyboard: !inTmux && !inVSCode && (isKitty || isGhostty || isWezTerm || isAlacritty || isFoot || isITerm || isWT),
+		// Conservative env hints for graphics protocols; active probing confirms or refutes these at startup.
+		KittyGraphics: !inTmux && !inScreen && !inVSCode && (isKitty || isGhostty || isWezTerm),
+		Sixel:         !inTmux && !inScreen && isFoot,
 		InVSCode:      inVSCode,
 		InTmux:        inTmux,
 		InScreen:      inScreen,
 		InSSH:         inSSH,
 	}
+	if dark, ok := detectColorFGBGDark(os.Getenv("COLORFGBG")); ok {
+		caps.HasBackground = true
+		caps.BackgroundIsDark = dark
+	}
 	return caps
+}
+
+// detectColorFGBGDark interprets the legacy COLORFGBG environment variable (e.g. "15;0" dark,
+// "0;15" light) as a fallback dark/light hint when active OSC 11 probing is unavailable.
+func detectColorFGBGDark(val string) (dark bool, ok bool) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return false, false
+	}
+	parts := strings.Split(val, ";")
+	if len(parts) < 2 {
+		return false, false
+	}
+	bg, err := strconv.Atoi(strings.TrimSpace(parts[len(parts)-1]))
+	if err != nil || bg < 0 || bg > 15 {
+		return false, false
+	}
+	// Standard ANSI palette convention: 0..6 and 8 are dark; 7 and 9..15 are light.
+	return bg <= 6 || bg == 8, true
 }
 
 // EnableModernModes escape sequence constants.
@@ -103,11 +149,13 @@ const (
 	SeqDisableMouse        = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
 	SeqEnableBracketPaste  = "\x1b[?2004h"
 	SeqDisableBracketPaste = "\x1b[?2004l"
-	SeqEnableFocus         = "\x1b[?1004h"
-	SeqDisableFocus        = "\x1b[?1004l"
-	SeqPushKittyKeyboard   = "\x1b[>1u"
-	SeqPopKittyKeyboard    = "\x1b[<u"
-	SeqHideCursor          = "\x1b[?25l"
+	SeqEnableFocus              = "\x1b[?1004h"
+	SeqDisableFocus             = "\x1b[?1004l"
+	SeqPushKittyKeyboard        = "\x1b[>1u"
+	SeqPopKittyKeyboard         = "\x1b[<u"
+	SeqEnableColorSchemeNotify  = "\x1b[?2031h"
+	SeqDisableColorSchemeNotify = "\x1b[?2031l"
+	SeqHideCursor               = "\x1b[?25l"
 	SeqShowCursor          = "\x1b[?25h"
 	SeqResetSGR            = "\x1b[0m"
 )

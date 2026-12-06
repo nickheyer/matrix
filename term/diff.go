@@ -34,7 +34,15 @@ type DiffStats struct {
 	FullRedraw   bool
 }
 
-// DiffRenderer performs double-buffered, zero-allocation ANSI cell diffing with DEC 2026 sync output.
+type prevImageState struct {
+	ID       uint32
+	Protocol GraphicsMode
+	Rect     Rect
+	Hash     uint64
+}
+
+// DiffRenderer performs double-buffered, zero-allocation ANSI cell diffing with DEC 2026 sync output
+// and diffed native Kitty/Sixel graphics placements.
 type DiffRenderer struct {
 	Front      *Buffer
 	Back       *Buffer
@@ -42,8 +50,9 @@ type DiffRenderer struct {
 	SyncOutput bool
 	Cursor     CursorState
 
-	out       []byte
-	hasRender bool
+	out        []byte
+	hasRender  bool
+	prevImages []prevImageState
 }
 
 // NewDiffRenderer creates a double-buffered renderer of size w x h.
@@ -62,6 +71,29 @@ func (d *DiffRenderer) Resize(w, h int) {
 	d.Front.Resize(w, h)
 	d.Back.Resize(w, h)
 	d.hasRender = false
+}
+
+// ClearGraphics deletes any active Kitty graphics placements from the terminal (useful on inline exit).
+func (d *DiffRenderer) ClearGraphics(w io.Writer) error {
+	if len(d.prevImages) == 0 || w == nil {
+		d.prevImages = d.prevImages[:0]
+		return nil
+	}
+	hasKitty := false
+	for _, img := range d.prevImages {
+		if img.Protocol == GraphicsKitty {
+			hasKitty = true
+			break
+		}
+	}
+	d.prevImages = d.prevImages[:0]
+	if !hasKitty {
+		return nil
+	}
+	buf := AppendKittyDeleteAll(d.out[:0])
+	d.out = buf
+	_, err := w.Write(buf)
+	return err
 }
 
 // DiffAndFlush diffs Back against Front, encodes minimal ANSI sequences, writes once to w,
@@ -86,6 +118,30 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 
 	if forceFull {
 		buf = append(buf, "\x1b[0m\x1b[H"...)
+	}
+
+	hasGraphics := len(d.Back.Images) > 0 || len(d.prevImages) > 0
+	graphicsEmitted := false
+	var sixelTouched []bool
+	if hasGraphics {
+		// Delete removed/moved Kitty placements and invalidate vacated Sixel regions before cell diffing.
+		for _, old := range d.prevImages {
+			cur, found := findPlacement(d.Back.Images, old.ID, old.Protocol)
+			switch old.Protocol {
+			case GraphicsKitty:
+				if !found || forceFull || cur.Rect != old.Rect {
+					buf = AppendKittyDelete(buf, old.ID)
+					graphicsEmitted = true
+				}
+			case GraphicsSixel:
+				if !found || cur.Rect != old.Rect || cur.Hash != old.Hash {
+					d.invalidateFrontRect(old.Rect)
+				}
+			}
+		}
+		if len(d.Back.Images) > 0 {
+			sixelTouched = make([]bool, len(d.Back.Images))
+		}
 	}
 
 	termX, termY := -1, -1
@@ -162,12 +218,56 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 				termX += adv
 			}
 			d.Front.Cells[idx] = nc
+			if hasGraphics && len(sixelTouched) > 0 {
+				for si, img := range d.Back.Images {
+					if img.Protocol == GraphicsSixel && !sixelTouched[si] && img.Rect.Contains(x, y) {
+						sixelTouched[si] = true
+					}
+				}
+			}
 		}
 		d.Back.DirtyRows[y] = false
 	}
 
 	if curLink != 0 {
 		buf = append(buf, "\x1b]8;;\x1b\\"...)
+	}
+
+	// Emit new or changed native pixel graphics (Kitty / Sixel) after cell updates.
+	if hasGraphics {
+		for i, img := range d.Back.Images {
+			prev, hadPrev := findPrevImage(d.prevImages, img.ID, img.Protocol)
+			unchanged := !forceFull && hadPrev && prev.Rect == img.Rect && prev.Hash == img.Hash
+			if img.Protocol == GraphicsSixel && sixelTouched[i] {
+				unchanged = false
+			}
+			if unchanged {
+				continue
+			}
+			buf = appendCursorPos(buf, img.Rect.Y+1, img.Rect.X+1)
+			switch img.Protocol {
+			case GraphicsKitty:
+				buf = AppendKittyImage(buf, img.Pixels, KittyEncodeOptions{
+					ID:    img.ID,
+					Cols:  img.Rect.W,
+					Rows:  img.Rect.H,
+					Quiet: 2,
+				})
+				graphicsEmitted = true
+			case GraphicsSixel:
+				buf = AppendSixelImage(buf, img.Pixels)
+				graphicsEmitted = true
+			}
+		}
+		d.prevImages = d.prevImages[:0]
+		for _, img := range d.Back.Images {
+			d.prevImages = append(d.prevImages, prevImageState{
+				ID:       img.ID,
+				Protocol: img.Protocol,
+				Rect:     img.Rect,
+				Hash:     img.Hash,
+			})
+		}
 	}
 
 	// Restore hardware cursor if requested (e.g. focused TextInput).
@@ -192,7 +292,7 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 	d.hasRender = true
 
 	var err error
-	if len(buf) > 0 && w != nil && (changed > 0 || forceFull || d.Cursor.Visible) {
+	if len(buf) > 0 && w != nil && (changed > 0 || forceFull || d.Cursor.Visible || graphicsEmitted) {
 		_, err = w.Write(buf)
 	}
 
@@ -213,6 +313,40 @@ func appendCursorPos(buf []byte, row, col int) []byte {
 	buf = strconv.AppendInt(buf, int64(col), 10)
 	buf = append(buf, 'H')
 	return buf
+}
+
+func (d *DiffRenderer) invalidateFrontRect(r Rect) {
+	vis := r.Intersect(Rect{0, 0, d.Front.Width, d.Front.Height})
+	if vis.Empty() {
+		return
+	}
+	for y := vis.Y; y < vis.Y+vis.H; y++ {
+		rowBase := y * d.Front.Width
+		for x := vis.X; x < vis.X+vis.W; x++ {
+			d.Front.Cells[rowBase+x].Rune = -1
+		}
+		if y < len(d.Back.DirtyRows) {
+			d.Back.DirtyRows[y] = true
+		}
+	}
+}
+
+func findPlacement(imgs []ImagePlacement, id uint32, proto GraphicsMode) (ImagePlacement, bool) {
+	for _, img := range imgs {
+		if img.ID == id && img.Protocol == proto {
+			return img, true
+		}
+	}
+	return ImagePlacement{}, false
+}
+
+func findPrevImage(imgs []prevImageState, id uint32, proto GraphicsMode) (prevImageState, bool) {
+	for _, img := range imgs {
+		if img.ID == id && img.Protocol == proto {
+			return img, true
+		}
+	}
+	return prevImageState{}, false
 }
 
 func (d *DiffRenderer) appendSGRDiff(

@@ -22,10 +22,15 @@ type Options struct {
 	Clock           fiber.Clock // Optional deterministic clock (defaults to supervised real OS clock)
 	TargetFPS       int
 	TimeSlice       time.Duration
-	Theme           *style.Theme
-	Title           string
-	SyncOutput      bool
-	Inline          bool // Render without entering the alternate screen buffer
+	Theme                   *style.Theme
+	AutoTheme               bool          // Automatically pick DarkTheme or LightTheme from OSC 11 / Mode 2031
+	DarkTheme               *style.Theme  // Theme used by AutoTheme on dark terminals (defaults to Theme or TokyoNight)
+	LightTheme              *style.Theme  // Theme used by AutoTheme on light terminals (defaults to GitHubLight)
+	Title                   string
+	SyncOutput              bool
+	Inline                  bool          // Render without entering the alternate screen buffer
+	DisableProbe            bool          // Skip active startup capability probing (use env heuristics only)
+	ProbeTimeout            time.Duration // Maximum wait for active capability probing (default 120ms)
 	EnableDevTools          bool
 	DevToolsFactory         DevToolsFactory
 	DisableOverflowTooltips bool // Disable automatic hover popover revealing truncated text
@@ -38,7 +43,10 @@ func DefaultOptions() Options {
 		TargetFPS:      60,
 		TimeSlice:      4 * time.Millisecond,
 		Theme:          &style.TokyoNight,
+		DarkTheme:      &style.TokyoNight,
+		LightTheme:     &style.GitHubLight,
 		SyncOutput:     true,
+		ProbeTimeout:   term.DefaultProbeTimeout,
 		EnableDevTools: true,
 	}
 }
@@ -78,10 +86,13 @@ type Engine struct {
 
 	rootFn func(c *fiber.Ctx) vdom.Node
 
-	mu            sync.Mutex
-	width, height int
-	theme         *style.Theme
-	devToolsOpen  bool
+	mu                sync.Mutex
+	width, height     int
+	theme             *style.Theme
+	manualTheme       bool
+	caps              term.Capabilities
+	probeState        *term.ProbeState // Render-goroutine owned
+	devToolsOpen      bool
 	highlightRect *term.Rect
 	hoveredNode       *layout.Node
 	capturedNode      *layout.Node
@@ -119,6 +130,15 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 	if opts.Theme == nil {
 		opts.Theme = &style.TokyoNight
 	}
+	if opts.DarkTheme == nil {
+		opts.DarkTheme = opts.Theme
+	}
+	if opts.LightTheme == nil {
+		opts.LightTheme = &style.GitHubLight
+	}
+	if opts.ProbeTimeout <= 0 {
+		opts.ProbeTimeout = term.DefaultProbeTimeout
+	}
 
 	t := opts.Terminal
 	if t == nil {
@@ -133,13 +153,30 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 			altSetter.SetAltScreen(false)
 		}
 	}
-	if capProvider, ok := t.(interface{ Capabilities() term.Capabilities }); ok && !capProvider.Capabilities().SyncOutput {
-		opts.SyncOutput = false
+
+	var initialCaps term.Capabilities
+	if capProvider, ok := t.(interface{ Capabilities() term.Capabilities }); ok {
+		initialCaps = capProvider.Capabilities()
+	} else {
+		initialCaps = term.Capabilities{ColorProfile: t.ColorProfile()}
 	}
 
 	w, h, err := t.Size()
 	if err != nil || w <= 0 || h <= 0 {
 		w, h = 80, 24
+	}
+	// Re-read capabilities after Size() so Unix TIOCGWINSZ cell pixel sizes are reflected.
+	if capProvider, ok := t.(interface{ Capabilities() term.Capabilities }); ok {
+		initialCaps = capProvider.Capabilities()
+	}
+
+	initialTheme := opts.Theme
+	if opts.AutoTheme && initialCaps.HasBackground {
+		if initialCaps.BackgroundIsDark {
+			initialTheme = opts.DarkTheme
+		} else {
+			initialTheme = opts.LightTheme
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -149,7 +186,8 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		term:     t,
 		width:    w,
 		height:   h,
-		theme:    opts.Theme,
+		theme:    initialTheme,
+		caps:     initialCaps,
 		metrics:  &Metrics{},
 		rootFn:   rootFn,
 		eventCh:  make(chan term.Event, 512),
@@ -165,8 +203,8 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		e.clock = &engineRealClock{engine: e}
 	}
 
-	e.renderer = term.NewDiffRenderer(w, h, t.ColorProfile())
-	e.renderer.SyncOutput = opts.SyncOutput
+	e.renderer = term.NewDiffRenderer(w, h, initialCaps.ColorProfile)
+	e.renderer.SyncOutput = opts.SyncOutput && initialCaps.SyncOutput
 
 	e.focus = NewFocusManager(func() {
 		e.scheduleRootRefresh(fiber.SyncLane)
@@ -231,7 +269,14 @@ func (e *Engine) Run() error {
 	// 1. Start dedicated non-blocking input reader goroutine.
 	go e.inputLoop()
 
-	// 2. Start off-UI passive effect runner goroutine (UseEffect never blocks paint!).
+	// 2. Active DA1-fenced startup capability probing (single-reader pipeline:
+	//    preserves any user input typed during the ~1-5ms probe window).
+	var earlyEvents []term.Event
+	if !e.opts.Headless && !e.opts.DisableProbe {
+		earlyEvents = e.runActiveProbe()
+	}
+
+	// 3. Start off-UI passive effect runner goroutine (UseEffect never blocks paint!).
 	e.workerWG.Add(1)
 	go func() {
 		defer e.workerWG.Done()
@@ -245,8 +290,18 @@ func (e *Engine) Run() error {
 		}
 	}()
 
-	// Initial synchronous paint so the screen appears instantly.
+	// Initial synchronous paint so the screen appears instantly with probed capabilities/theme.
 	e.Step(0)
+
+	// Replay any user input received during the brief startup probe window.
+	if len(earlyEvents) > 0 {
+		e.reconciler.RunWithUrgentLane(func() {
+			for _, ev := range earlyEvents {
+				e.handleEvent(ev)
+			}
+		})
+		e.Step(0)
+	}
 
 	frameInterval := time.Second / time.Duration(e.opts.TargetFPS)
 	lastTick := time.Now()
@@ -308,6 +363,9 @@ func (e *Engine) Run() error {
 
 func (e *Engine) shutdown() {
 	e.clearOverflowTooltip()
+	if !e.opts.Headless {
+		_ = e.renderer.ClearGraphics(e.term)
+	}
 	e.cancel()
 	e.reconciler.Unmount()
 	_ = e.term.Close()
@@ -354,8 +412,9 @@ func (e *Engine) Step(dt time.Duration) {
 	}
 	layoutDur := time.Since(layoutStart)
 
-	// Paint pass into back CellBuffer.
+	// Paint pass into back CellBuffer (exposing active Caps for unified Canvas graphics).
 	paintStart := time.Now()
+	e.renderer.Back.Caps = e.Capabilities()
 	baseBG := style.Default
 	if th != nil && th.Canvas.IsSet() {
 		baseBG = th.Canvas
@@ -803,6 +862,111 @@ func (e *Engine) handleEvent(ev term.Event) {
 				return h.OnWheel
 			})
 		}
+
+	case term.DA1Event, term.DECRPMEvent, term.KittyKeyboardEvent, term.KittyGraphicsEvent,
+		term.XTVersionEvent, term.BackgroundColorEvent, term.CellSizeEvent, term.ColorSchemeEvent:
+		// Handle late probe responses (e.g. high-latency SSH) and live Mode 2031 theme notifications.
+		if e.probeState == nil {
+			e.probeState = term.NewProbeState(e.Capabilities())
+		}
+		if consumed, _ := e.probeState.ApplyEvent(ev); consumed {
+			e.applyProbedCapabilities(e.probeState.Finalize(), true)
+		}
+	}
+}
+
+func (e *Engine) runActiveProbe() []term.Event {
+	base := e.Capabilities()
+	seq := term.ProbeSequence(base)
+	if seq == "" {
+		return nil
+	}
+	e.probeState = term.NewProbeState(base)
+	if _, err := e.term.Write([]byte(seq)); err != nil {
+		return nil
+	}
+
+	timeout := e.opts.ProbeTimeout
+	if timeout <= 0 {
+		timeout = term.DefaultProbeTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var deferred []term.Event
+	for {
+		select {
+		case <-e.quitCh:
+			e.applyProbedCapabilities(e.probeState.Finalize(), false)
+			return deferred
+		case <-timer.C:
+			e.applyProbedCapabilities(e.probeState.Finalize(), false)
+			return deferred
+		case ev := <-e.eventCh:
+			consumed, done := e.probeState.ApplyEvent(ev)
+			if !consumed {
+				deferred = append(deferred, ev)
+			}
+			if done {
+				e.applyProbedCapabilities(e.probeState.Finalize(), false)
+				return deferred
+			}
+		}
+	}
+}
+
+func (e *Engine) autoThemeFor(isDark bool) *style.Theme {
+	if isDark {
+		if e.opts.DarkTheme != nil {
+			return e.opts.DarkTheme
+		}
+		return &style.TokyoNight
+	}
+	if e.opts.LightTheme != nil {
+		return e.opts.LightTheme
+	}
+	return &style.GitHubLight
+}
+
+func (e *Engine) applyProbedCapabilities(caps term.Capabilities, scheduleRefresh bool) {
+	e.mu.Lock()
+	prevCaps := e.caps
+	e.caps = caps
+	autoTheme := e.opts.AutoTheme && !e.manualTheme
+	curTheme := e.theme
+	e.mu.Unlock()
+
+	if applier, ok := e.term.(interface{ ApplyCapabilities(term.Capabilities) }); ok {
+		applier.ApplyCapabilities(caps)
+	}
+
+	e.renderer.SyncOutput = e.opts.SyncOutput && caps.SyncOutput
+	profileChanged := e.renderer.Profile != caps.ColorProfile
+	if profileChanged {
+		e.renderer.Profile = caps.ColorProfile
+	}
+
+	themeChanged := false
+	if autoTheme && caps.HasBackground {
+		desired := e.autoThemeFor(caps.BackgroundIsDark)
+		if desired != nil && desired != curTheme {
+			e.mu.Lock()
+			if !e.manualTheme {
+				e.theme = desired
+				e.forceFull = true
+				themeChanged = true
+			}
+			e.mu.Unlock()
+		}
+	}
+
+	if scheduleRefresh && (themeChanged || profileChanged || caps != prevCaps) {
+		if profileChanged {
+			e.mu.Lock()
+			e.forceFull = true
+			e.mu.Unlock()
+		}
+		e.scheduleRootRefresh(fiber.SyncLane)
 	}
 }
 
@@ -952,12 +1116,14 @@ func (e *Engine) scheduleRootRefresh(lane fiber.Lanes) {
 // --- Public Engine inspection & control API (used by DevTools, tests, and apps) ---
 
 // SetTheme dynamically switches the application theme at runtime.
+// Calling SetTheme locks out automatic OSC 11 / Mode 2031 theme overrides.
 func (e *Engine) SetTheme(th *style.Theme) {
 	if th == nil {
 		return
 	}
 	e.mu.Lock()
 	e.theme = th
+	e.manualTheme = true
 	e.forceFull = true
 	e.mu.Unlock()
 	e.scheduleRootRefresh(fiber.SyncLane)
@@ -1128,7 +1294,9 @@ func (e *Engine) Capabilities() term.Capabilities {
 	if cp, ok := e.term.(interface{ Capabilities() term.Capabilities }); ok {
 		return cp.Capabilities()
 	}
-	return term.Capabilities{ColorProfile: e.term.ColorProfile()}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.caps
 }
 
 func (e *Engine) SetTitle(title string) {

@@ -164,9 +164,10 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 				OnKeyDown: handleKey,
 				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
-					if ev.Action == term.MouseWheelUp {
+					switch ev.Action {
+					case term.MouseWheelUp:
 						setScrollIdx(max(0, scrollIdx-3))
-					} else if ev.Action == term.MouseWheelDown {
+					case term.MouseWheelDown:
 						setScrollIdx(min(maxScroll, scrollIdx+3))
 					}
 				},
@@ -444,9 +445,10 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 				},
 				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
-					if ev.Action == term.MouseWheelUp {
+					switch ev.Action {
+					case term.MouseWheelUp:
 						setScrollIdx(max(0, scrollIdx-3))
-					} else if ev.Action == term.MouseWheelDown {
+					case term.MouseWheelDown:
 						setScrollIdx(min(maxScroll, scrollIdx+3))
 					}
 				},
@@ -662,9 +664,10 @@ func scrollbarComponent(c *matrix.Ctx, p ScrollbarProps) matrix.Node {
 			},
 			OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 				ev.StopPropagation()
-				if ev.Action == term.MouseWheelUp {
+				switch ev.Action {
+				case term.MouseWheelUp:
 					emit(offset - 3)
-				} else if ev.Action == term.MouseWheelDown {
+				case term.MouseWheelDown:
 					emit(offset + 3)
 				}
 			},

@@ -67,12 +67,25 @@ func (c Cell) Equal(o Cell) bool {
 		c.Grapheme == o.Grapheme
 }
 
-// Buffer is a 2D cell grid with clipping, alpha compositing, hyperlink interning, and dirty row tracking.
+// ImagePlacement records a native pixel-graphics placement (Kitty or Sixel) to be emitted
+// by DiffRenderer after cell diffing.
+type ImagePlacement struct {
+	ID       uint32
+	Rect     Rect         // Visible cell rect (already intersected with Buffer.Clip)
+	Protocol GraphicsMode // GraphicsKitty or GraphicsSixel
+	Pixels   *PixelBuffer // Pixel data cropped (and for Sixel, scaled) to Rect
+	Hash     uint64       // Precomputed content hash for frame-to-frame diffing
+}
+
+// Buffer is a 2D cell grid with clipping, alpha compositing, hyperlink interning,
+// native image placements, and dirty row tracking.
 type Buffer struct {
 	Width     int
 	Height    int
 	Cells     []Cell
 	DirtyRows []bool
+	Caps      Capabilities
+	Images    []ImagePlacement
 	clipStack []Rect
 	clip      Rect
 
@@ -138,6 +151,8 @@ func (b *Buffer) Clear(bg style.Color) {
 	}
 	b.clipStack = b.clipStack[:0]
 	b.clip = Rect{0, 0, b.Width, b.Height}
+	clear(b.Images)
+	b.Images = b.Images[:0]
 	b.links = b.links[:0]
 	clear(b.linkMap)
 }
@@ -696,4 +711,114 @@ func isPurePrintableASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// DrawImage renders img into rect using mode, resolving GraphicsAuto (and unsupported
+// native protocols) against b.Caps with automatic HalfBlock fallback.
+func (b *Buffer) DrawImage(rect Rect, img *PixelBuffer, mode GraphicsMode) {
+	b.DrawImageWithID(0, rect, img, mode)
+}
+
+// DrawImageWithID renders img into rect with a stable placement ID for zero-retransmit
+// Kitty diffing across frames. If id == 0, a deterministic non-zero ID is derived from rect.
+func (b *Buffer) DrawImageWithID(id uint32, rect Rect, img *PixelBuffer, mode GraphicsMode) {
+	if img == nil || img.Width <= 0 || img.Height <= 0 || rect.Empty() {
+		return
+	}
+	vis := rect.Intersect(b.clip)
+	if vis.Empty() {
+		return
+	}
+
+	resolved := ResolveGraphicsMode(mode, b.Caps)
+	switch resolved {
+	case GraphicsHalfBlock:
+		b.BlitHalfBlock(rect, img)
+		return
+	case GraphicsQuadrant:
+		b.BlitQuadrant(rect, img)
+		return
+	case GraphicsSextant:
+		b.BlitSextant(rect, img)
+		return
+	case GraphicsBraille:
+		b.BlitBraille(rect, img)
+		return
+	}
+
+	// Native pixel protocol (Kitty or Sixel): crop to visible clip region if partially scrolled.
+	src := img
+	if vis != rect {
+		srcX := (vis.X - rect.X) * img.Width / rect.W
+		srcY := (vis.Y - rect.Y) * img.Height / rect.H
+		srcW := max(1, vis.W*img.Width/rect.W)
+		srcH := max(1, vis.H*img.Height/rect.H)
+		src = img.SubImage(srcX, srcY, srcW, srcH)
+	}
+	if src.Width <= 0 || src.Height <= 0 {
+		return
+	}
+
+	// DEC Sixel renders at literal 1:1 terminal pixels (no c/r cell scaling like Kitty),
+	// so scale to exact target cell pixel dimensions so it stays strictly within vis.
+	if resolved == GraphicsSixel {
+		cw, ch := SubcellDimensions(GraphicsSixel, b.Caps)
+		targetW := vis.W * cw
+		targetH := vis.H * ch
+		if src.Width != targetW || src.Height != targetH {
+			src = src.ScaleTo(targetW, targetH)
+		}
+	}
+
+	if id == 0 {
+		// Deterministic non-zero placement ID from rect coordinates.
+		h := uint32(2166136261)
+		for _, v := range [4]int{vis.X, vis.Y, vis.W, vis.H} {
+			h ^= uint32(v)
+			h *= 16777619
+		}
+		if h == 0 {
+			h = 1
+		}
+		id = h
+	}
+
+	// Clear underlying cell glyphs inside vis while preserving background fill.
+	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
+		for cx := vis.X; cx < vis.X+vis.W; cx++ {
+			existingBG := b.At(cx, cy).BG
+			b.SetCell(cx, cy, BlankCell(existingBG))
+		}
+	}
+
+	b.Images = append(b.Images, ImagePlacement{
+		ID:       id,
+		Rect:     vis,
+		Protocol: resolved,
+		Pixels:   src,
+		Hash:     src.ContentHash(),
+	})
+}
+
+// DemoteImagesInRect rasterizes any native Kitty/Sixel image overlapping r into crisp
+// HalfBlock cells and removes its native placement so floating Portals, modals, or tooltips
+// painted afterward composite cleanly on top of the image.
+func (b *Buffer) DemoteImagesInRect(r Rect) {
+	if len(b.Images) == 0 || r.Empty() {
+		return
+	}
+	kept := b.Images[:0]
+	full := Rect{0, 0, b.Width, b.Height}
+	for _, img := range b.Images {
+		if !img.Rect.Intersect(r).Empty() {
+			savedClip := b.clip
+			b.clip = full.Intersect(img.Rect)
+			b.BlitHalfBlock(img.Rect, img.Pixels)
+			b.clip = savedClip
+			continue
+		}
+		kept = append(kept, img)
+	}
+	clear(b.Images[len(kept):])
+	b.Images = kept
 }

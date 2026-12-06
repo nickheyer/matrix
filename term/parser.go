@@ -54,7 +54,7 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 				}
 				break
 			}
-			ev, consumed, needMore := p.parseEscape()
+			ev, consumed, needMore := p.parseEscape(flushEsc)
 			if needMore {
 				break
 			}
@@ -99,12 +99,26 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 	return events
 }
 
-// HasPendingEscape reports whether the parser currently holds an ambiguous lone ESC byte.
+// HasPendingEscape reports whether the parser currently holds an ambiguous lone ESC
+// or a 2-byte escape introducer (ESC [, ESC O, ESC ], ESC P, ESC _) that could resolve
+// to an Alt+key shortcut if no follow-up protocol bytes arrive before the flush deadline.
 func (p *InputParser) HasPendingEscape() bool {
-	return len(p.buf) == 1 && p.buf[0] == 0x1b && !p.inPaste
+	if p.inPaste {
+		return false
+	}
+	if len(p.buf) == 1 && p.buf[0] == 0x1b {
+		return true
+	}
+	if len(p.buf) == 2 && p.buf[0] == 0x1b {
+		switch p.buf[1] {
+		case '[', 'O', ']', 'P', '_':
+			return true
+		}
+	}
+	return false
 }
 
-func (p *InputParser) parseEscape() (Event, int, bool) {
+func (p *InputParser) parseEscape(flushEsc bool) (Event, int, bool) {
 	if len(p.buf) < 2 {
 		return nil, 0, true
 	}
@@ -112,16 +126,55 @@ func (p *InputParser) parseEscape() (Event, int, bool) {
 
 	// CSI: ESC [ ...
 	if next == '[' {
+		if len(p.buf) == 2 && flushEsc {
+			return KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, 2, false
+		}
 		return p.parseCSI()
 	}
 
 	// SS3: ESC O <final>
 	if next == 'O' {
 		if len(p.buf) < 3 {
+			if flushEsc {
+				return KeyEvent{Key: KeyRune, Rune: 'O', Mod: ModAlt}, 2, false
+			}
 			return nil, 0, true
 		}
 		ch := p.buf[2]
 		return parseSS3(ch), 3, false
+	}
+
+	// OSC: ESC ] ... (BEL | ST)
+	if next == ']' {
+		if len(p.buf) == 2 {
+			if flushEsc {
+				return KeyEvent{Key: KeyRune, Rune: ']', Mod: ModAlt}, 2, false
+			}
+			return nil, 0, true
+		}
+		return p.parseOSC()
+	}
+
+	// DCS: ESC P ... ST (e.g. XTVERSION)
+	if next == 'P' {
+		if len(p.buf) == 2 {
+			if flushEsc {
+				return KeyEvent{Key: KeyRune, Rune: 'P', Mod: ModAlt}, 2, false
+			}
+			return nil, 0, true
+		}
+		return p.parseStringSequence(false)
+	}
+
+	// APC: ESC _ ... ST (e.g. Kitty Graphics responses)
+	if next == '_' {
+		if len(p.buf) == 2 {
+			if flushEsc {
+				return KeyEvent{Key: KeyRune, Rune: '_', Mod: ModAlt}, 2, false
+			}
+			return nil, 0, true
+		}
+		return p.parseStringSequence(true)
 	}
 
 	// Double ESC -> Escape key
@@ -143,6 +196,98 @@ func (p *InputParser) parseEscape() (Event, int, bool) {
 		return KeyEvent{Key: KeySpace, Rune: ' ', Mod: ModAlt}, 1 + sz, false
 	}
 	return KeyEvent{Key: KeyRune, Rune: r, Mod: ModAlt}, 1 + sz, false
+}
+
+func (p *InputParser) parseOSC() (Event, int, bool) {
+	const maxOSCLen = 4096
+	for i := 2; i < len(p.buf); i++ {
+		c := p.buf[i]
+		if c == 0x07 { // BEL terminator
+			payload := string(p.buf[2:i])
+			return parseOSCPayload(payload), i + 1, false
+		}
+		if c == 0x1b {
+			if i+1 >= len(p.buf) {
+				return nil, 0, true
+			}
+			if p.buf[i+1] == '\\' { // ST terminator
+				payload := string(p.buf[2:i])
+				return parseOSCPayload(payload), i + 2, false
+			}
+			// Aborted/malformed OSC followed by a new escape sequence: preserve new ESC.
+			return nil, i, false
+		}
+		if i >= maxOSCLen {
+			return nil, i, false
+		}
+	}
+	return nil, 0, true
+}
+
+func (p *InputParser) parseStringSequence(isAPC bool) (Event, int, bool) {
+	const maxSeqLen = 4096
+	for i := 2; i < len(p.buf); i++ {
+		if p.buf[i] == 0x1b {
+			if i+1 >= len(p.buf) {
+				return nil, 0, true
+			}
+			if p.buf[i+1] == '\\' { // ST terminator
+				payload := string(p.buf[2:i])
+				if isAPC {
+					return parseAPCPayload(payload), i + 2, false
+				}
+				return parseDCSPayload(payload), i + 2, false
+			}
+			return nil, i, false
+		}
+		if i >= maxSeqLen {
+			return nil, i, false
+		}
+	}
+	return nil, 0, true
+}
+
+func parseOSCPayload(payload string) Event {
+	if strings.HasPrefix(payload, "11;") {
+		if c, ok := ParseOSC11Color(payload[3:]); ok {
+			return BackgroundColorEvent{Color: c}
+		}
+	}
+	return nil
+}
+
+func parseDCSPayload(payload string) Event {
+	if strings.HasPrefix(payload, ">|") {
+		name := strings.TrimSpace(payload[2:])
+		if name != "" {
+			return XTVersionEvent{Name: name}
+		}
+	}
+	return nil
+}
+
+func parseAPCPayload(payload string) Event {
+	if !strings.HasPrefix(payload, "G") {
+		return nil
+	}
+	body := payload[1:]
+	var meta, msg string
+	if idx := strings.IndexByte(body, ';'); idx >= 0 {
+		meta = body[:idx]
+		msg = body[idx+1:]
+	} else {
+		meta = body
+	}
+	ev := KittyGraphicsEvent{
+		Message: msg,
+		OK:      msg == "OK",
+	}
+	for _, kv := range strings.Split(meta, ",") {
+		if strings.HasPrefix(kv, "i=") {
+			ev.ID, _ = strconv.Atoi(kv[2:])
+		}
+	}
+	return ev
 }
 
 func (p *InputParser) parseCSI() (Event, int, bool) {
@@ -175,6 +320,35 @@ func (p *InputParser) parseCSI() (Event, int, bool) {
 				return parseSGRMouse(params[1:], final == 'm'), consumed, false
 			}
 
+			// Primary Device Attributes (DA1): ESC [ ? Ps ; ... c
+			if final == 'c' && strings.HasPrefix(params, "?") {
+				return parseDA1(params[1:]), consumed, false
+			}
+
+			// DEC Mode Report (DECRPM): ESC [ ? Pm ; Ps $ y
+			if final == 'y' && strings.HasPrefix(params, "?") && strings.HasSuffix(params, "$") {
+				return parseDECRPM(params[1 : len(params)-1]), consumed, false
+			}
+
+			// DEC Mode 2031 Color Scheme DSR response: ESC [ ? 997 ; 1|2 n
+			if final == 'n' && strings.HasPrefix(params, "?997;") {
+				return parseColorSchemeDSR(params[len("?997;"):]), consumed, false
+			}
+
+			// XTWINOPS cell pixel size response: ESC [ 6 ; height ; width t
+			if final == 't' && strings.HasPrefix(params, "6;") {
+				return parseCellSize(params[2:]), consumed, false
+			}
+
+			// Kitty keyboard query response: ESC [ ? flags u
+			if final == 'u' && strings.HasPrefix(params, "?") {
+				flags, err := strconv.Atoi(params[1:])
+				if err != nil {
+					return nil, consumed, false
+				}
+				return KittyKeyboardEvent{Flags: flags}, consumed, false
+			}
+
 			// Kitty keyboard protocol: ESC [ codepoint ; modifiers u
 			if final == 'u' {
 				return parseKittyKey(params), consumed, false
@@ -182,7 +356,7 @@ func (p *InputParser) parseCSI() (Event, int, bool) {
 
 			return parseCSIKey(params, final), consumed, false
 		}
-		if i > 64 {
+		if i > 128 {
 			// Malformed CSI; discard prefix.
 			return nil, i, false
 		}
@@ -449,4 +623,65 @@ func parseSGRMouse(params string, release bool) Event {
 		ev.Action = MousePress
 	}
 	return ev
+}
+
+func parseDA1(body string) Event {
+	if body == "" {
+		return nil
+	}
+	parts := strings.Split(body, ";")
+	devClass, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return nil
+	}
+	ev := DA1Event{DeviceClass: devClass}
+	if len(parts) > 1 {
+		ev.Params = make([]int, 0, len(parts)-1)
+		for _, part := range parts[1:] {
+			if part == "" {
+				continue
+			}
+			if v, err := strconv.Atoi(part); err == nil {
+				ev.Params = append(ev.Params, v)
+			}
+		}
+	}
+	return ev
+}
+
+func parseDECRPM(body string) Event {
+	parts := strings.Split(body, ";")
+	if len(parts) != 2 {
+		return nil
+	}
+	mode, err1 := strconv.Atoi(parts[0])
+	status, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return nil
+	}
+	return DECRPMEvent{Mode: mode, Status: status}
+}
+
+func parseColorSchemeDSR(val string) Event {
+	switch val {
+	case "1":
+		return ColorSchemeEvent{Dark: true}
+	case "2":
+		return ColorSchemeEvent{Dark: false}
+	default:
+		return nil
+	}
+}
+
+func parseCellSize(body string) Event {
+	parts := strings.Split(body, ";")
+	if len(parts) != 2 {
+		return nil
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	w, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return nil
+	}
+	return CellSizeEvent{WidthPx: w, HeightPx: h}
 }

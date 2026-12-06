@@ -31,6 +31,9 @@ func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, hi
 		})
 		for _, p := range ordered {
 			if p != nil {
+				if len(buf.Images) > 0 {
+					demoteOccludedImages(buf, p)
+				}
 				paintNode(p, buf, &res)
 			}
 		}
@@ -38,6 +41,7 @@ func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, hi
 
 	// DevTools live bounding-box overlay highlight.
 	if highlight != nil && !highlight.Empty() {
+		buf.DemoteImagesInRect(*highlight)
 		hlBG := style.RGBA(122, 162, 247, 70)
 		hlFG := style.RGB(122, 162, 247)
 		buf.FillRect(*highlight, hlBG, 0)
@@ -45,6 +49,25 @@ func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, hi
 	}
 
 	return res
+}
+
+// demoteOccludedImages falls back any native Kitty/Sixel image overlapped by visible nodes in
+// overlay to HalfBlock cells so overlays, modals, and drop shadows composite cleanly on top.
+func demoteOccludedImages(buf *term.Buffer, n *Node) {
+	if n == nil || len(buf.Images) == 0 || n.Rect.Empty() {
+		return
+	}
+	if n.Style.BG.IsSet() || n.Style.Border != style.BorderNone || n.Kind != KindBox {
+		r := n.Rect
+		if n.Style.Shadow {
+			r.W += 2
+			r.H += 1
+		}
+		buf.DemoteImagesInRect(r)
+	}
+	for _, ch := range n.Children {
+		demoteOccludedImages(buf, ch)
+	}
 }
 
 func paintNode(n *Node, buf *term.Buffer, res *PaintResult) {
@@ -277,6 +300,7 @@ func PaintOverflowTooltip(buf *term.Buffer, anchor term.Rect, text string, th *s
 	}
 
 	box := term.Rect{X: x, Y: y, W: boxW, H: boxH}
+	buf.DemoteImagesInRect(term.Rect{X: box.X, Y: box.Y, W: box.W + 2, H: box.H + 1})
 	buf.DrawShadow(box, th.Shadow)
 	buf.FillRect(box, th.SurfaceOverlay, ' ')
 	buf.DrawBorder(box, style.BorderRounded, style.BorderAll, th.BorderFocused, style.NoColor, "Full Text", style.TextLeft, th.Accent)

@@ -256,13 +256,13 @@ func textInputComponent(c *matrix.Ctx, p TextInputProps) matrix.Node {
 
 // TextAreaProps configures a multi-line editable code/text view with line numbers & scrolling.
 type TextAreaProps struct {
-	Value           string
-	LineNumbers     bool
-	ReadOnly        bool
-	FocusID         string
-	Style           style.Style
-	HighlightLine   func(lineIdx int, text string) style.Color
-	OnChange        func(string)
+	Value         string
+	LineNumbers   bool
+	ReadOnly      bool
+	FocusID       string
+	Style         style.Style
+	HighlightLine func(lineIdx int, text string) style.Color
+	OnChange      func(string)
 }
 
 // TextArea renders a multi-line scrollable text/code editor with line numbers and cursor navigation.
@@ -611,9 +611,10 @@ func textAreaComponent(c *matrix.Ctx, p TextAreaProps) matrix.Node {
 				OnPaste:   handlePaste,
 				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
-					if ev.Action == term.MouseWheelUp {
+					switch ev.Action {
+					case term.MouseWheelUp:
 						setScrollY(max(0, scrollY-3))
-					} else if ev.Action == term.MouseWheelDown {
+					case term.MouseWheelDown:
 						setScrollY(min(max(0, len(lines)-viewH), scrollY+3))
 					}
 				},

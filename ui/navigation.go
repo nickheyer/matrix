@@ -413,9 +413,10 @@ func scrollViewComponent(c *matrix.Ctx, sp scrollViewComponentProps) matrix.Node
 			Handlers: matrix.EventHandlers{
 				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
-					if ev.Action == term.MouseWheelUp {
+					switch ev.Action {
+					case term.MouseWheelUp:
 						setScrollY(max(0, scrollY-3))
-					} else if ev.Action == term.MouseWheelDown {
+					case term.MouseWheelDown:
 						setScrollY(min(maxScroll, scrollY+3))
 					}
 				},
@@ -659,9 +660,10 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 						OnClick: func(_ *matrix.SyntheticMouseEvent) { setOpen(false) },
 						OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
-							if ev.Action == term.MouseWheelUp {
+							switch ev.Action {
+							case term.MouseWheelUp:
 								moveIdx(idx - 1)
-							} else if ev.Action == term.MouseWheelDown {
+							case term.MouseWheelDown:
 								moveIdx(idx + 1)
 							}
 						},
@@ -684,9 +686,10 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 							OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
 							OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 								ev.StopPropagation()
-								if ev.Action == term.MouseWheelUp {
+								switch ev.Action {
+								case term.MouseWheelUp:
 									moveIdx(idx - 1)
-								} else if ev.Action == term.MouseWheelDown {
+								case term.MouseWheelDown:
 									moveIdx(idx + 1)
 								}
 							},

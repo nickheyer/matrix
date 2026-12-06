@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"context"
+	"image"
 	"time"
 
 	"github.com/nickheyer/matrix/anim"
@@ -50,13 +51,17 @@ type (
 	SyntheticKeyEvent   = layout.SyntheticKeyEvent
 	SyntheticMouseEvent = layout.SyntheticMouseEvent
 
-	Rect         = term.Rect
-	KeyEvent     = term.KeyEvent
-	MouseEvent   = term.MouseEvent
-	PasteEvent   = term.PasteEvent
-	ResizeEvent  = term.ResizeEvent
-	FocusEvent   = term.FocusEvent
-	Capabilities = term.Capabilities
+	Rect                 = term.Rect
+	KeyEvent             = term.KeyEvent
+	MouseEvent           = term.MouseEvent
+	PasteEvent           = term.PasteEvent
+	ResizeEvent          = term.ResizeEvent
+	FocusEvent           = term.FocusEvent
+	ColorSchemeEvent     = term.ColorSchemeEvent
+	BackgroundColorEvent = term.BackgroundColorEvent
+	Capabilities         = term.Capabilities
+	PixelBuffer          = term.PixelBuffer
+	GraphicsMode         = term.GraphicsMode
 
 	Engine          = runtime.Engine
 	Options         = runtime.Options
@@ -71,6 +76,27 @@ func NewFakeClock(start time.Time) *FakeClock {
 // RealClock returns the standard OS-backed Clock.
 func RealClock() Clock {
 	return fiber.RealClock()
+}
+
+// GraphicsMode constants for PixelCanvas, Buffer.DrawImage, and ui.Image.
+const (
+	GraphicsAuto      = term.GraphicsAuto
+	GraphicsHalfBlock = term.GraphicsHalfBlock
+	GraphicsQuadrant  = term.GraphicsQuadrant
+	GraphicsSextant   = term.GraphicsSextant
+	GraphicsBraille   = term.GraphicsBraille
+	GraphicsSixel     = term.GraphicsSixel
+	GraphicsKitty     = term.GraphicsKitty
+)
+
+// NewPixelBuffer allocates a width x height RGBA software framebuffer.
+func NewPixelBuffer(w, h int) *PixelBuffer {
+	return term.NewPixelBuffer(w, h)
+}
+
+// PixelBufferFromImage converts any Go image.Image into a Matrix PixelBuffer.
+func PixelBufferFromImage(img image.Image) *PixelBuffer {
+	return term.PixelBufferFromImage(img)
 }
 
 // Orientation constants for UseMediaQuery.
@@ -94,16 +120,34 @@ func DefaultOptions() Options {
 // Option is a functional configuration option for RunWith and NewEngineWith.
 type Option func(*Options)
 
-func WithTheme(t *Theme) Option            { return func(o *Options) { o.Theme = t } }
-func WithTitle(title string) Option        { return func(o *Options) { o.Title = title } }
-func WithFPS(fps int) Option               { return func(o *Options) { o.TargetFPS = fps } }
-func WithTimeSlice(d time.Duration) Option { return func(o *Options) { o.TimeSlice = d } }
-func WithInlineMode() Option               { return func(o *Options) { o.Inline = true } }
-func WithTerminal(t term.Terminal) Option  { return func(o *Options) { o.Terminal = t } }
-func WithClock(clk Clock) Option           { return func(o *Options) { o.Clock = clk } }
-func WithoutSyncOutput() Option       { return func(o *Options) { o.SyncOutput = false } }
-func WithoutDevTools() Option         { return func(o *Options) { o.EnableDevTools = false } }
-func WithoutOverflowTooltips() Option { return func(o *Options) { o.DisableOverflowTooltips = true } }
+func WithTheme(t *Theme) Option { return func(o *Options) { o.Theme = t } }
+
+// WithAutoTheme enables automatic dark/light theme selection using active OSC 11 background
+// probing and live DEC Mode 2031 color-scheme notifications. Passing nil for dark or light
+// defaults to style.TokyoNight and style.GitHubLight respectively.
+func WithAutoTheme(dark, light *Theme) Option {
+	return func(o *Options) {
+		o.AutoTheme = true
+		if dark != nil {
+			o.DarkTheme = dark
+		}
+		if light != nil {
+			o.LightTheme = light
+		}
+	}
+}
+
+func WithTitle(title string) Option           { return func(o *Options) { o.Title = title } }
+func WithFPS(fps int) Option                  { return func(o *Options) { o.TargetFPS = fps } }
+func WithTimeSlice(d time.Duration) Option    { return func(o *Options) { o.TimeSlice = d } }
+func WithInlineMode() Option                  { return func(o *Options) { o.Inline = true } }
+func WithTerminal(t term.Terminal) Option     { return func(o *Options) { o.Terminal = t } }
+func WithClock(clk Clock) Option              { return func(o *Options) { o.Clock = clk } }
+func WithoutSyncOutput() Option               { return func(o *Options) { o.SyncOutput = false } }
+func WithoutProbe() Option                    { return func(o *Options) { o.DisableProbe = true } }
+func WithProbeTimeout(d time.Duration) Option { return func(o *Options) { o.ProbeTimeout = d } }
+func WithoutDevTools() Option                 { return func(o *Options) { o.EnableDevTools = false } }
+func WithoutOverflowTooltips() Option         { return func(o *Options) { o.DisableOverflowTooltips = true } }
 func WithDevTools(fn DevToolsFactory) Option {
 	return func(o *Options) {
 		o.EnableDevTools = true
@@ -190,6 +234,21 @@ func TextProps(content string, props HostProps) *Element {
 // Canvas renders custom cell-level graphics (charts, Braille plots, heatmaps).
 func Canvas(draw func(buf *term.Buffer, rect term.Rect), props HostProps) *Element {
 	return vdom.Canvas(draw, props)
+}
+
+// PixelCanvas renders an RGBA PixelBuffer automatically sized to the target rect and resolved
+// GraphicsMode (Kitty -> Sixel -> HalfBlock under GraphicsAuto), then blits it to the terminal.
+func PixelCanvas(mode GraphicsMode, draw func(pb *PixelBuffer), props HostProps) *Element {
+	return vdom.Canvas(func(buf *term.Buffer, rect term.Rect) {
+		if draw == nil || rect.Empty() {
+			return
+		}
+		resolved := term.ResolveGraphicsMode(mode, buf.Caps)
+		sx, sy := term.SubcellDimensions(resolved, buf.Caps)
+		pb := term.NewPixelBuffer(rect.W*sx, rect.H*sy)
+		draw(pb)
+		buf.DrawImage(rect, pb, resolved)
+	}, props)
 }
 
 // Spacer expands to consume available FlexGrow space between siblings.

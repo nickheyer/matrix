@@ -89,9 +89,10 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 						return
 					}
 					ev.StopPropagation()
-					if ev.Action == term.MouseWheelUp {
+					switch ev.Action {
+					case term.MouseWheelUp:
 						setScrollY(max(0, scrollY-2))
-					} else if ev.Action == term.MouseWheelDown {
+					case term.MouseWheelDown:
 						setScrollY(min(maxScroll, scrollY+2))
 					}
 				},
@@ -417,9 +418,10 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 						OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
 						OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
-							if ev.Action == term.MouseWheelUp {
+							switch ev.Action {
+							case term.MouseWheelUp:
 								scrollBy(-1)
-							} else if ev.Action == term.MouseWheelDown {
+							case term.MouseWheelDown:
 								scrollBy(+1)
 							}
 						},

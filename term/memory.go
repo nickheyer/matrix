@@ -116,6 +116,11 @@ func (m *MemoryTerminal) SetCapabilities(caps Capabilities) {
 	m.mu.Unlock()
 }
 
+// ApplyCapabilities satisfies the runtime capability-sync interface.
+func (m *MemoryTerminal) ApplyCapabilities(caps Capabilities) {
+	m.SetCapabilities(caps)
+}
+
 func (m *MemoryTerminal) SetTitle(title string) error {
 	m.mu.Lock()
 	m.title = title

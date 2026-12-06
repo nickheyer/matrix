@@ -14,18 +14,20 @@ import (
 // WindowsTerminal enables Virtual Terminal Processing on Windows consoles
 // and monitors console viewport resize changes.
 type WindowsTerminal struct {
-	in        *os.File
-	out       *os.File
-	origIn    uint32
-	origOut   uint32
-	mu        sync.Mutex
-	raw       bool
-	altScreen bool
-	caps      Capabilities
-	resizeCh  chan ResizeEvent
-	stopCh    chan struct{}
-	watchOnce sync.Once
-	closed    bool
+	in                 *os.File
+	out                *os.File
+	origIn             uint32
+	origOut            uint32
+	mu                 sync.Mutex
+	raw                bool
+	altScreen          bool
+	kittyPushed        bool
+	schemeNotifyPushed bool
+	caps               Capabilities
+	resizeCh           chan ResizeEvent
+	stopCh             chan struct{}
+	watchOnce          sync.Once
+	closed             bool
 }
 
 // OpenDefault opens the Windows console handles.
@@ -48,7 +50,39 @@ func (t *WindowsTerminal) SetAltScreen(enabled bool) {
 }
 
 // Capabilities returns the detected terminal feature flags.
-func (t *WindowsTerminal) Capabilities() Capabilities { return t.caps }
+func (t *WindowsTerminal) Capabilities() Capabilities {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.caps
+}
+
+// ApplyCapabilities updates active capabilities and syncs optional VT modes when raw.
+func (t *WindowsTerminal) ApplyCapabilities(caps Capabilities) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.caps = caps
+	if !t.raw {
+		return
+	}
+	var seq string
+	if caps.KittyKeyboard && !t.kittyPushed {
+		seq += SeqPushKittyKeyboard
+		t.kittyPushed = true
+	} else if !caps.KittyKeyboard && t.kittyPushed {
+		seq += SeqPopKittyKeyboard
+		t.kittyPushed = false
+	}
+	if caps.ColorSchemeNotify && !t.schemeNotifyPushed {
+		seq += SeqEnableColorSchemeNotify
+		t.schemeNotifyPushed = true
+	} else if !caps.ColorSchemeNotify && t.schemeNotifyPushed {
+		seq += SeqDisableColorSchemeNotify
+		t.schemeNotifyPushed = false
+	}
+	if seq != "" {
+		_, _ = t.out.WriteString(seq)
+	}
+}
 
 func (t *WindowsTerminal) EnterRaw() error {
 	t.mu.Lock()
@@ -72,6 +106,14 @@ func (t *WindowsTerminal) EnterRaw() error {
 		seq += SeqEnterAltScreen
 	}
 	seq += SeqHideCursor + SeqEnableMouse + SeqEnableBracketPaste
+	if t.caps.KittyKeyboard {
+		seq += SeqPushKittyKeyboard
+		t.kittyPushed = true
+	}
+	if t.caps.ColorSchemeNotify {
+		seq += SeqEnableColorSchemeNotify
+		t.schemeNotifyPushed = true
+	}
 	_, _ = t.out.WriteString(seq)
 	t.mu.Unlock()
 
@@ -109,7 +151,16 @@ func (t *WindowsTerminal) Restore() error {
 		return nil
 	}
 	t.raw = false
-	seq := SeqDisableBracketPaste + SeqDisableMouse + SeqResetSGR + SeqShowCursor
+	var seq string
+	if t.schemeNotifyPushed {
+		seq += SeqDisableColorSchemeNotify
+		t.schemeNotifyPushed = false
+	}
+	if t.kittyPushed {
+		seq += SeqPopKittyKeyboard
+		t.kittyPushed = false
+	}
+	seq += SeqDisableBracketPaste + SeqDisableMouse + SeqResetSGR + SeqShowCursor
 	if t.altScreen {
 		seq += SeqExitAltScreen
 	}
@@ -132,7 +183,11 @@ func (t *WindowsTerminal) Size() (int, int, error) {
 func (t *WindowsTerminal) Read(p []byte) (int, error)       { return t.in.Read(p) }
 func (t *WindowsTerminal) Write(p []byte) (int, error)      { return t.out.Write(p) }
 func (t *WindowsTerminal) ResizeCh() <-chan ResizeEvent     { return t.resizeCh }
-func (t *WindowsTerminal) ColorProfile() style.ColorProfile { return t.caps.ColorProfile }
+func (t *WindowsTerminal) ColorProfile() style.ColorProfile {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.caps.ColorProfile
+}
 func (t *WindowsTerminal) SetTitle(title string) error {
 	_, err := t.out.WriteString(FormatWindowTitle(title))
 	return err
