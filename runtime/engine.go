@@ -177,23 +177,27 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 }
 
 // buildRootElement wraps the user's app in a reactive shell with ThemeContext and optional DevTools overlay.
+// Uses a package-level component function (rootShellComponent) so Fiber TypeID is guaranteed stable
+// across Go compiler inlining on all Go versions and architectures.
 func (e *Engine) buildRootElement() vdom.Node {
-	return fiber.FC0(func(c *fiber.Ctx) vdom.Node {
-		e.mu.Lock()
-		th := e.theme
-		dtOpen := e.devToolsOpen
-		dtFactory := e.opts.DevToolsFactory
-		e.mu.Unlock()
+	return fiber.FC(rootShellComponent, e)
+}
 
-		var children []vdom.Node
-		if e.rootFn != nil {
-			children = append(children, fiber.FC0(e.rootFn))
-		}
-		if dtOpen && dtFactory != nil {
-			children = append(children, vdom.Portal(vdom.PortalProps{ZIndex: 9999}, dtFactory(e)))
-		}
-		return vdom.Provider(fiber.ThemeContext, th, children...)
-	})
+func rootShellComponent(c *fiber.Ctx, e *Engine) vdom.Node {
+	e.mu.Lock()
+	th := e.theme
+	dtOpen := e.devToolsOpen
+	dtFactory := e.opts.DevToolsFactory
+	e.mu.Unlock()
+
+	var children []vdom.Node
+	if e.rootFn != nil {
+		children = append(children, fiber.FC0(e.rootFn))
+	}
+	if dtOpen && dtFactory != nil {
+		children = append(children, vdom.Portal(vdom.PortalProps{ZIndex: 9999}, dtFactory(e)))
+	}
+	return vdom.Provider(fiber.ThemeContext, th, children...)
 }
 
 // Run starts the full multi-goroutine terminal application and blocks until Quit.

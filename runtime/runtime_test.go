@@ -1,10 +1,16 @@
 package runtime
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/nickheyer/matrix/fiber"
 	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/term"
+	"github.com/nickheyer/matrix/vdom"
 )
 
 func TestFocusManagerCycleAndPortalFocusTrap(t *testing.T) {
@@ -74,5 +80,70 @@ func TestMetricsPercentilesAndBoundedSlowLog(t *testing.T) {
 	}
 	if snap.P99FrameTime < 9*time.Millisecond {
 		t.Fatalf("unexpected P99: %v", snap.P99FrameTime)
+	}
+}
+
+func TestRootRefreshPreservesComponentStateAndFiberIdentity(t *testing.T) {
+	mem := term.NewMemoryTerminal(80, 24)
+	opts := DefaultOptions()
+	opts.Terminal = mem
+	opts.Headless = true
+	opts.EnableDevTools = true
+
+	var mounts, unmounts int
+	var initialID, latestID string
+	var setCount func(int)
+
+	root := func(c *fiber.Ctx) vdom.Node {
+		id := fiber.UseId(c)
+		if initialID == "" {
+			initialID = id
+		}
+		latestID = id
+
+		count, sc := fiber.UseState(c, 0)
+		setCount = sc
+
+		fiber.UseEffect(c, func() fiber.Cleanup {
+			mounts++
+			return func() { unmounts++ }
+		}, fiber.OnMount)
+
+		return vdom.Text(fmt.Sprintf("Count=%d ID=%s", count, id), vdom.HostProps{})
+	}
+
+	eng, err := NewEngine(root, opts)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	eng.FlushSync()
+
+	if mounts != 1 || unmounts != 0 {
+		t.Fatalf("expected 1 mount / 0 unmounts initially, got %d / %d", mounts, unmounts)
+	}
+
+	setCount(42)
+	eng.FlushSync()
+
+	// Trigger multiple scheduleRootRefresh() paths: theme change, focus change, DevTools toggle.
+	theme := style.CatppuccinMocha
+	eng.SetTheme(&theme)
+	eng.FlushSync()
+
+	eng.Focus().SetFocus("synthetic-focus")
+	eng.FlushSync()
+
+	eng.ToggleDevTools()
+	eng.FlushSync()
+
+	if mounts != 1 || unmounts != 0 {
+		t.Fatalf("root refresh remounted component: mounts=%d unmounts=%d", mounts, unmounts)
+	}
+	if latestID != initialID {
+		t.Fatalf("root refresh changed Fiber ID: initial=%q latest=%q", initialID, latestID)
+	}
+	screen := eng.ScreenBuffer().PlainText()
+	if !strings.Contains(screen, "Count=42") {
+		t.Fatalf("root refresh lost component state, screen:\n%s", screen)
 	}
 }

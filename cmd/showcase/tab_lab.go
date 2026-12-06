@@ -59,6 +59,39 @@ func fiberLabSpringComponent(c *matrix.Ctx, p fiberLabSpringProps) matrix.Node {
 	)
 }
 
+type panicDemoProps struct {
+	boom          bool
+	setTriggerBug func(bool)
+}
+
+func panicDemoComponent(c *matrix.Ctx, p panicDemoProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	if p.boom {
+		panic("simulated nil-pointer failure inside child component — terminal stays 100% intact!")
+	}
+	return matrix.Col(
+		matrix.HostProps{Style: style.Style{Gap: 1}},
+		matrix.Text("This subtree is guarded by an ErrorBoundary. Panics here will NOT crash or corrupt your terminal.", style.Style{
+			FG:       th.TextSecondary,
+			TextWrap: style.WrapWord,
+		}),
+		ui.Button(ui.ButtonProps{Label: "Trigger Component Panic", Variant: ui.VariantDanger, OnClick: func() { p.setTriggerBug(true) }}),
+	)
+}
+
+func suspenseDemoComponent(c *matrix.Ctx, res *matrix.Resource[string]) matrix.Node {
+	th := matrix.UseTheme(c)
+	msg, err := matrix.UseResource(c, res)
+	if err != nil {
+		return matrix.Text("Error: "+err.Error(), style.Style{FG: th.Danger})
+	}
+	return matrix.Col(
+		matrix.HostProps{Style: style.Style{Gap: 1}},
+		ui.Badge(ui.BadgeProps{Label: "RESOLVED", Variant: ui.VariantSuccess}),
+		matrix.Text(msg, style.Style{FG: th.TextPrimary, TextWrap: style.WrapWord}),
+	)
+}
+
 func renderFiberLabTab(
 	th *style.Theme,
 	targetVal float64,
@@ -97,36 +130,14 @@ func renderFiberLabTab(
 							)
 						},
 					},
-					matrix.FC(func(c *matrix.Ctx, boom bool) matrix.Node {
-						if boom {
-							panic("simulated nil-pointer failure inside child component — terminal stays 100% intact!")
-						}
-						return matrix.Col(
-							matrix.HostProps{Style: style.Style{Gap: 1}},
-							matrix.Text("This subtree is guarded by an ErrorBoundary. Panics here will NOT crash or corrupt your terminal.", style.Style{
-								FG:       th.TextSecondary,
-								TextWrap: style.WrapWord,
-							}),
-							ui.Button(ui.ButtonProps{Label: "Trigger Component Panic", Variant: ui.VariantDanger, OnClick: func() { setTriggerBug(true) }}),
-						)
-					}, triggerBug),
+					matrix.FC(panicDemoComponent, panicDemoProps{boom: triggerBug, setTriggerBug: setTriggerBug}),
 				),
 			),
 			ui.Panel(
 				ui.PanelProps{Title: "React Suspense + UseResource", Style: style.Style{FlexGrow: 1, FlexBasis: style.Cells(0), Padding: style.PadXY(1, 1), Gap: 1}},
 				matrix.Suspense(
 					ui.Spinner(ui.SpinnerProps{Label: "Loading cluster consensus via Suspense..."}),
-					matrix.FC(func(c *matrix.Ctx, res *matrix.Resource[string]) matrix.Node {
-						msg, err := matrix.UseResource(c, res)
-						if err != nil {
-							return matrix.Text("Error: "+err.Error(), style.Style{FG: th.Danger})
-						}
-						return matrix.Col(
-							matrix.HostProps{Style: style.Style{Gap: 1}},
-							ui.Badge(ui.BadgeProps{Label: "RESOLVED", Variant: ui.VariantSuccess}),
-							matrix.Text(msg, style.Style{FG: th.TextPrimary, TextWrap: style.WrapWord}),
-						)
-					}, suspenseRes),
+					matrix.FC(suspenseDemoComponent, suspenseRes),
 				),
 			),
 		),

@@ -1,5 +1,3 @@
-// Package matrix provides a React Fiber-inspired, concurrent Virtual DOM TUI framework
-// engineered for very large, lag-proof, visually modern terminal applications in Go.
 package matrix
 
 import (
@@ -15,6 +13,9 @@ import (
 	"github.com/nickheyer/matrix/vdom"
 )
 
+// Package matrix provides a React Fiber-inspired, concurrent Virtual DOM TUI framework
+// engineered for very large, lag-proof, visually modern terminal applications in Go.
+
 // Core type aliases for ergonomic single-import usage.
 type (
 	Node               = vdom.Node
@@ -24,14 +25,14 @@ type (
 	ErrorBoundaryProps = vdom.ErrorBoundaryProps
 	ContextKey[T any]  = vdom.ContextKey[T]
 
-	Ctx                 = fiber.Ctx
-	Cleanup             = fiber.Cleanup
-	Ref[T any]          = fiber.Ref[T]
-	AsyncState[T any]   = fiber.AsyncState[T]
-	Resource[T any]     = fiber.Resource[T]
-	FocusOpts           = fiber.FocusOpts
-	FocusHandle         = fiber.FocusHandle
-	RuntimeServices     = fiber.RuntimeServices
+	Ctx               = fiber.Ctx
+	Cleanup           = fiber.Cleanup
+	Ref[T any]        = fiber.Ref[T]
+	AsyncState[T any] = fiber.AsyncState[T]
+	Resource[T any]   = fiber.Resource[T]
+	FocusOpts         = fiber.FocusOpts
+	FocusHandle       = fiber.FocusHandle
+	RuntimeServices   = fiber.RuntimeServices
 
 	Style               = style.Style
 	Color               = style.Color
@@ -67,14 +68,14 @@ func DefaultOptions() Options {
 // Option is a functional configuration option for RunWith and NewEngineWith.
 type Option func(*Options)
 
-func WithTheme(t *Theme) Option                { return func(o *Options) { o.Theme = t } }
-func WithTitle(title string) Option            { return func(o *Options) { o.Title = title } }
-func WithFPS(fps int) Option                   { return func(o *Options) { o.TargetFPS = fps } }
-func WithTimeSlice(d time.Duration) Option     { return func(o *Options) { o.TimeSlice = d } }
-func WithInlineMode() Option                   { return func(o *Options) { o.Inline = true } }
-func WithTerminal(t term.Terminal) Option      { return func(o *Options) { o.Terminal = t } }
-func WithoutSyncOutput() Option                { return func(o *Options) { o.SyncOutput = false } }
-func WithoutDevTools() Option                  { return func(o *Options) { o.EnableDevTools = false } }
+func WithTheme(t *Theme) Option            { return func(o *Options) { o.Theme = t } }
+func WithTitle(title string) Option        { return func(o *Options) { o.Title = title } }
+func WithFPS(fps int) Option               { return func(o *Options) { o.TargetFPS = fps } }
+func WithTimeSlice(d time.Duration) Option { return func(o *Options) { o.TimeSlice = d } }
+func WithInlineMode() Option               { return func(o *Options) { o.Inline = true } }
+func WithTerminal(t term.Terminal) Option  { return func(o *Options) { o.Terminal = t } }
+func WithoutSyncOutput() Option            { return func(o *Options) { o.SyncOutput = false } }
+func WithoutDevTools() Option              { return func(o *Options) { o.EnableDevTools = false } }
 func WithDevTools(fn runtime.DevToolsFactory) Option {
 	return func(o *Options) {
 		o.EnableDevTools = true
@@ -174,16 +175,19 @@ func Fragment(children ...Node) *Element {
 }
 
 // FC mounts a strongly-typed functional component.
+// Pass a named package-level function so the Fiber TypeID remains stable across renders.
 func FC[P any](fn func(c *Ctx, props P) Node, props P) *Element {
 	return fiber.FC(fn, props)
 }
 
 // FC0 mounts a zero-prop functional component.
+// Pass a named package-level function so the Fiber TypeID remains stable across renders.
 func FC0(fn func(c *Ctx) Node) *Element {
 	return fiber.FC0(fn)
 }
 
 // Memo wraps a functional component with React.memo prop-equality bailout.
+// Pass a named package-level function so the Fiber TypeID remains stable across renders.
 func Memo[P any](fn func(c *Ctx, props P) Node, props P, compare func(prev, next P) bool) *Element {
 	return fiber.Memo(fn, props, compare)
 }

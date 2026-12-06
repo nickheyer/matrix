@@ -25,61 +25,63 @@ type TabsProps struct {
 
 // Tabs renders a sleek modern tab strip with active accent underline and click support.
 func Tabs(props TabsProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p TabsProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		nodes := make([]matrix.Node, 0, len(p.Items))
-		for _, item := range p.Items {
-			it := item
-			active := it.ID == p.ActiveID
-			fg := th.TextSecondary
-			bg := style.NoColor
-			attrs := style.AttrNone
-			indicator := " "
-			indColor := th.BorderSubtle
-			if active {
-				fg = th.Accent
-				bg = th.SurfaceElevated
-				attrs = style.AttrBold
-				indicator = "━"
-				indColor = th.Accent
-			}
-			label := it.Label
-			if it.Badge != "" {
-				label += " (" + it.Badge + ")"
-			}
-			indLine := strings.Repeat(indicator, max(1, term.StringWidth(label)+2))
+	return matrix.FC(tabsComponent, props)
+}
 
-			nodes = append(nodes, matrix.Col(
-				matrix.HostProps{
-					Style: style.Style{BG: bg, NoShrink: true},
-					Handlers: matrix.EventHandlers{
-						OnClick: func(ev *matrix.SyntheticMouseEvent) {
-							ev.StopPropagation()
-							if p.OnChange != nil {
-								p.OnChange(it.ID)
-							}
-						},
+func tabsComponent(c *matrix.Ctx, p TabsProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	nodes := make([]matrix.Node, 0, len(p.Items))
+	for _, item := range p.Items {
+		it := item
+		active := it.ID == p.ActiveID
+		fg := th.TextSecondary
+		bg := style.NoColor
+		attrs := style.AttrNone
+		indicator := " "
+		indColor := th.BorderSubtle
+		if active {
+			fg = th.Accent
+			bg = th.SurfaceElevated
+			attrs = style.AttrBold
+			indicator = "━"
+			indColor = th.Accent
+		}
+		label := it.Label
+		if it.Badge != "" {
+			label += " (" + it.Badge + ")"
+		}
+		indLine := strings.Repeat(indicator, max(1, term.StringWidth(label)+2))
+
+		nodes = append(nodes, matrix.Col(
+			matrix.HostProps{
+				Style: style.Style{BG: bg, NoShrink: true},
+				Handlers: matrix.EventHandlers{
+					OnClick: func(ev *matrix.SyntheticMouseEvent) {
+						ev.StopPropagation()
+						if p.OnChange != nil {
+							p.OnChange(it.ID)
+						}
 					},
 				},
-				matrix.Box(
-					matrix.HostProps{Style: style.Style{Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
-					matrix.Text(label, style.Style{FG: fg, Attrs: attrs}),
-				),
-				matrix.Text(indLine, style.Style{FG: indColor, Height: style.Cells(1)}),
-			).WithKey("tab-"+it.ID))
-		}
-		return matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					Height:   style.Cells(2),
-					Gap:      1,
-					BG:       th.Surface,
-					NoShrink: true,
-				},
 			},
-			nodes...,
-		)
-	}, props)
+			matrix.Box(
+				matrix.HostProps{Style: style.Style{Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
+				matrix.Text(label, style.Style{FG: fg, Attrs: attrs}),
+			),
+			matrix.Text(indLine, style.Style{FG: indColor, Height: style.Cells(1)}),
+		).WithKey("tab-"+it.ID))
+	}
+	return matrix.Row(
+		matrix.HostProps{
+			Style: style.Style{
+				Height:   style.Cells(2),
+				Gap:      1,
+				BG:       th.Surface,
+				NoShrink: true,
+			},
+		},
+		nodes...,
+	)
 }
 
 // TreeItem represents one node in a hierarchical TreeView.
@@ -358,96 +360,104 @@ type ScrollViewProps struct {
 	Style   style.Style
 }
 
+type scrollViewComponentProps struct {
+	props    ScrollViewProps
+	children []matrix.Node
+}
+
 // ScrollView wraps arbitrary children in a clipped scrollable viewport with an interactive scrollbar.
 func ScrollView(props ScrollViewProps, children ...matrix.Node) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p ScrollViewProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
-		scrollY, setScrollY := matrix.UseState(c, 0)
-		onViewMeasure, viewRect := matrix.UseMeasure(c)
-		onContentMeasure, contentRect := matrix.UseMeasure(c)
+	return matrix.FC(scrollViewComponent, scrollViewComponentProps{props: props, children: children})
+}
 
-		insetH := p.Style.BorderInsets().Vertical() + p.Style.Padding.Vertical()
-		viewH := max(1, viewRect.H-insetH)
-		totalH := max(viewH, contentRect.H)
-		maxScroll := max(0, totalH-viewH)
-		if scrollY > maxScroll {
-			scrollY = maxScroll
-		}
+func scrollViewComponent(c *matrix.Ctx, sp scrollViewComponentProps) matrix.Node {
+	p := sp.props
+	th := matrix.UseTheme(c)
+	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
+	scrollY, setScrollY := matrix.UseState(c, 0)
+	onViewMeasure, viewRect := matrix.UseMeasure(c)
+	onContentMeasure, contentRect := matrix.UseMeasure(c)
 
-		st := p.Style
-		st.FlexDirection = style.Row
-		st.Overflow = style.OverflowHidden
-		if focus.Focused && st.Border != style.BorderNone {
-			st.BorderColor = th.BorderFocused
-		}
+	insetH := p.Style.BorderInsets().Vertical() + p.Style.Padding.Vertical()
+	viewH := max(1, viewRect.H-insetH)
+	totalH := max(viewH, contentRect.H)
+	maxScroll := max(0, totalH-viewH)
+	if scrollY > maxScroll {
+		scrollY = maxScroll
+	}
 
-		var scrollbar matrix.Node
-		if totalH > viewH {
-			scrollbar = Scrollbar(ScrollbarProps{
-				Offset:   scrollY,
-				Visible:  viewH,
-				Total:    totalH,
-				Focused:  focus.Focused,
-				OnScroll: setScrollY,
-			})
-		}
+	st := p.Style
+	st.FlexDirection = style.Row
+	st.Overflow = style.OverflowHidden
+	if focus.Focused && st.Border != style.BorderNone {
+		st.BorderColor = th.BorderFocused
+	}
 
-		return matrix.Box(
-			matrix.HostProps{
-				FocusID:   focus.ID,
-				Focusable: true,
-				Style:     st,
-				OnLayout:  onViewMeasure,
-				Handlers: matrix.EventHandlers{
-					OnWheel: func(ev *matrix.SyntheticMouseEvent) {
+	var scrollbar matrix.Node
+	if totalH > viewH {
+		scrollbar = Scrollbar(ScrollbarProps{
+			Offset:   scrollY,
+			Visible:  viewH,
+			Total:    totalH,
+			Focused:  focus.Focused,
+			OnScroll: setScrollY,
+		})
+	}
+
+	return matrix.Box(
+		matrix.HostProps{
+			FocusID:   focus.ID,
+			Focusable: true,
+			Style:     st,
+			OnLayout:  onViewMeasure,
+			Handlers: matrix.EventHandlers{
+				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
+					ev.StopPropagation()
+					if ev.Action == term.MouseWheelUp {
+						setScrollY(max(0, scrollY-3))
+					} else if ev.Action == term.MouseWheelDown {
+						setScrollY(min(maxScroll, scrollY+3))
+					}
+				},
+				OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
+					switch ev.Key {
+					case term.KeyUp:
 						ev.StopPropagation()
-						if ev.Action == term.MouseWheelUp {
-							setScrollY(max(0, scrollY-3))
-						} else if ev.Action == term.MouseWheelDown {
-							setScrollY(min(maxScroll, scrollY+3))
-						}
-					},
-					OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
-						switch ev.Key {
-						case term.KeyUp:
-							ev.StopPropagation()
-							setScrollY(max(0, scrollY-1))
-						case term.KeyDown:
-							ev.StopPropagation()
-							setScrollY(min(maxScroll, scrollY+1))
-						case term.KeyPageUp:
-							ev.StopPropagation()
-							setScrollY(max(0, scrollY-viewH))
-						case term.KeyPageDown:
-							ev.StopPropagation()
-							setScrollY(min(maxScroll, scrollY+viewH))
-						case term.KeyHome:
-							ev.StopPropagation()
-							setScrollY(0)
-						case term.KeyEnd:
-							ev.StopPropagation()
-							setScrollY(maxScroll)
-						}
-					},
+						setScrollY(max(0, scrollY-1))
+					case term.KeyDown:
+						ev.StopPropagation()
+						setScrollY(min(maxScroll, scrollY+1))
+					case term.KeyPageUp:
+						ev.StopPropagation()
+						setScrollY(max(0, scrollY-viewH))
+					case term.KeyPageDown:
+						ev.StopPropagation()
+						setScrollY(min(maxScroll, scrollY+viewH))
+					case term.KeyHome:
+						ev.StopPropagation()
+						setScrollY(0)
+					case term.KeyEnd:
+						ev.StopPropagation()
+						setScrollY(maxScroll)
+					}
 				},
 			},
-			matrix.Box(
+		},
+		matrix.Box(
+			matrix.HostProps{
+				ScrollY: scrollY,
+				Style:   style.Style{FlexGrow: 1, Overflow: style.OverflowScroll},
+			},
+			matrix.Col(
 				matrix.HostProps{
-					ScrollY: scrollY,
-					Style:   style.Style{FlexGrow: 1, Overflow: style.OverflowScroll},
+					OnLayout: onContentMeasure,
+					Style:    style.Style{NoShrink: true},
 				},
-				matrix.Col(
-					matrix.HostProps{
-						OnLayout: onContentMeasure,
-						Style:    style.Style{NoShrink: true},
-					},
-					children...,
-				),
+				sp.children...,
 			),
-			scrollbar,
-		)
-	}, props)
+		),
+		scrollbar,
+	)
 }
 
 // SelectOption defines one choice in a Select dropdown.
@@ -466,140 +476,142 @@ type SelectProps struct {
 
 // Select renders a clean dropdown button that opens a floating Portal menu.
 func Select(props SelectProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p SelectProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
-		open, setOpen := matrix.UseState(c, false)
-		idx, setIdx := matrix.UseState(c, 0)
+	return matrix.FC(selectComponent, props)
+}
 
-		currentLabel := p.Value
-		for _, opt := range p.Options {
-			if opt.Value == p.Value {
-				currentLabel = opt.Label
-				break
-			}
+func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
+	open, setOpen := matrix.UseState(c, false)
+	idx, setIdx := matrix.UseState(c, 0)
+
+	currentLabel := p.Value
+	for _, opt := range p.Options {
+		if opt.Value == p.Value {
+			currentLabel = opt.Label
+			break
 		}
+	}
 
-		var popup matrix.Node
-		if open {
-			items := make([]matrix.Node, 0, len(p.Options))
-			for i, opt := range p.Options {
-				o := opt
-				selected := i == idx || o.Value == p.Value
-				bg := style.NoColor
-				fg := th.TextPrimary
-				if i == idx {
-					bg = th.SelectionBG
-					fg = th.SelectionFG
-				} else if selected {
-					fg = th.Accent
-				}
-				items = append(items, matrix.Box(
-					matrix.HostProps{
-						Style: style.Style{BG: bg, Height: style.Cells(1), Padding: style.PadXY(1, 0)},
-						Handlers: matrix.EventHandlers{
-							OnClick: func(ev *matrix.SyntheticMouseEvent) {
-								ev.StopPropagation()
-								if p.OnChange != nil {
-									p.OnChange(o.Value)
-								}
-								setOpen(false)
-							},
-						},
-					},
-					matrix.Text(o.Label, style.Style{FG: fg}),
-				).WithKey(fmt.Sprintf("sel-%d", i)))
+	var popup matrix.Node
+	if open {
+		items := make([]matrix.Node, 0, len(p.Options))
+		for i, opt := range p.Options {
+			o := opt
+			selected := i == idx || o.Value == p.Value
+			bg := style.NoColor
+			fg := th.TextPrimary
+			if i == idx {
+				bg = th.SelectionBG
+				fg = th.SelectionFG
+			} else if selected {
+				fg = th.Accent
 			}
-			popup = matrix.Portal(
-				matrix.PortalProps{ZIndex: 400, FocusTrap: true},
-				matrix.Box(
-					matrix.HostProps{
-						Style: style.Style{
-							Width:          style.Pct(100),
-							Height:         style.Pct(100),
-							BG:             th.Backdrop,
-							JustifyContent: style.JustifyCenter,
-							AlignItems:     style.AlignCenter,
-						},
-						Handlers: matrix.EventHandlers{
-							OnClick: func(_ *matrix.SyntheticMouseEvent) { setOpen(false) },
-						},
-					},
-					matrix.Box(
-						matrix.HostProps{
-							Style: style.Style{
-								Width:       style.Cells(36),
-								BG:          th.SurfaceOverlay,
-								Border:      th.BorderPreset,
-								BorderColor: th.BorderFocused,
-								BorderTitle: "Select Option",
-								Shadow:      true,
-								ShadowColor: th.Shadow,
-								Padding:     style.PadXY(1, 1),
-							},
-						},
-						items...,
-					),
-				),
-			)
-		}
-
-		return matrix.Fragment(
-			matrix.Row(
+			items = append(items, matrix.Box(
 				matrix.HostProps{
-					FocusID:   focus.ID,
-					Focusable: true,
-					Style: style.Style{
-						BG:          th.SurfaceElevated,
-						Border:      th.BorderPreset,
-						BorderColor: func() style.Color {
-							if focus.Focused {
-								return th.BorderFocused
-							}
-							return th.Border
-						}(),
-						Padding:        style.PadXY(1, 0),
-						Height:         style.Cells(3),
-						JustifyContent: style.JustifySpaceBetween,
-						NoShrink:       true,
-					},
+					Style: style.Style{BG: bg, Height: style.Cells(1), Padding: style.PadXY(1, 0)},
 					Handlers: matrix.EventHandlers{
 						OnClick: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
-							setOpen(!open)
-						},
-						OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
-							if !open {
-								if ev.Key == term.KeyEnter || ev.Key == term.KeySpace {
-									ev.StopPropagation()
-									setOpen(true)
-								}
-								return
+							if p.OnChange != nil {
+								p.OnChange(o.Value)
 							}
-							switch ev.Key {
-							case term.KeyEscape:
-								ev.StopPropagation()
-								setOpen(false)
-							case term.KeyUp:
-								ev.StopPropagation()
-								setIdx(max(0, idx-1))
-							case term.KeyDown:
-								ev.StopPropagation()
-								setIdx(min(len(p.Options)-1, idx+1))
-							case term.KeyEnter:
-								ev.StopPropagation()
-								if idx >= 0 && idx < len(p.Options) && p.OnChange != nil {
-									p.OnChange(p.Options[idx].Value)
-								}
-								setOpen(false)
-							}
+							setOpen(false)
 						},
 					},
 				},
-				matrix.Text(currentLabel, style.Style{FG: th.TextPrimary}),
-				matrix.Text("▾", style.Style{FG: th.Accent}),
+				matrix.Text(o.Label, style.Style{FG: fg}),
+			).WithKey(fmt.Sprintf("sel-%d", i)))
+		}
+		popup = matrix.Portal(
+			matrix.PortalProps{ZIndex: 400, FocusTrap: true},
+			matrix.Box(
+				matrix.HostProps{
+					Style: style.Style{
+						Width:          style.Pct(100),
+						Height:         style.Pct(100),
+						BG:             th.Backdrop,
+						JustifyContent: style.JustifyCenter,
+						AlignItems:     style.AlignCenter,
+					},
+					Handlers: matrix.EventHandlers{
+						OnClick: func(_ *matrix.SyntheticMouseEvent) { setOpen(false) },
+					},
+				},
+				matrix.Box(
+					matrix.HostProps{
+						Style: style.Style{
+							Width:       style.Cells(36),
+							BG:          th.SurfaceOverlay,
+							Border:      th.BorderPreset,
+							BorderColor: th.BorderFocused,
+							BorderTitle: "Select Option",
+							Shadow:      true,
+							ShadowColor: th.Shadow,
+							Padding:     style.PadXY(1, 1),
+						},
+					},
+					items...,
+				),
 			),
-			popup,
 		)
-	}, props)
+	}
+
+	return matrix.Fragment(
+		matrix.Row(
+			matrix.HostProps{
+				FocusID:   focus.ID,
+				Focusable: true,
+				Style: style.Style{
+					BG:     th.SurfaceElevated,
+					Border: th.BorderPreset,
+					BorderColor: func() style.Color {
+						if focus.Focused {
+							return th.BorderFocused
+						}
+						return th.Border
+					}(),
+					Padding:        style.PadXY(1, 0),
+					Height:         style.Cells(3),
+					JustifyContent: style.JustifySpaceBetween,
+					NoShrink:       true,
+				},
+				Handlers: matrix.EventHandlers{
+					OnClick: func(ev *matrix.SyntheticMouseEvent) {
+						ev.StopPropagation()
+						setOpen(!open)
+					},
+					OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
+						if !open {
+							if ev.Key == term.KeyEnter || ev.Key == term.KeySpace {
+								ev.StopPropagation()
+								setOpen(true)
+							}
+							return
+						}
+						switch ev.Key {
+						case term.KeyEscape:
+							ev.StopPropagation()
+							setOpen(false)
+						case term.KeyUp:
+							ev.StopPropagation()
+							setIdx(max(0, idx-1))
+						case term.KeyDown:
+							ev.StopPropagation()
+							setIdx(min(len(p.Options)-1, idx+1))
+						case term.KeyEnter:
+							ev.StopPropagation()
+							if idx >= 0 && idx < len(p.Options) && p.OnChange != nil {
+								p.OnChange(p.Options[idx].Value)
+							}
+							setOpen(false)
+						}
+					},
+				},
+			},
+			matrix.Text(currentLabel, style.Style{FG: th.TextPrimary}),
+			matrix.Text("▾", style.Style{FG: th.Accent}),
+		),
+		popup,
+	)
 }

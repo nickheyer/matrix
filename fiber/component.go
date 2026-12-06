@@ -8,6 +8,8 @@ import (
 )
 
 // FC creates a strongly-typed functional component Element (React function component).
+// Pass a named package-level function (rather than a fresh inline closure inside an
+// inlinable helper) so the component's Fiber TypeID remains stable across renders.
 func FC[P any](fn func(c *Ctx, props P) vdom.Node, props P) *vdom.Element {
 	pc := vdom.FuncPointer(fn)
 	return &vdom.Element{
@@ -22,6 +24,8 @@ func FC[P any](fn func(c *Ctx, props P) vdom.Node, props P) *vdom.Element {
 }
 
 // FC0 creates a zero-prop functional component Element.
+// Pass a named package-level function (rather than a fresh inline closure inside an
+// inlinable helper) so the component's Fiber TypeID remains stable across renders.
 func FC0(fn func(c *Ctx) vdom.Node) *vdom.Element {
 	pc := vdom.FuncPointer(fn)
 	return &vdom.Element{
@@ -36,6 +40,7 @@ func FC0(fn func(c *Ctx) vdom.Node) *vdom.Element {
 
 // Memo wraps a functional component with React.memo prop-equality bailout.
 // If compare is nil, shallow/deep equality is used automatically.
+// Pass a named package-level function so the component's Fiber TypeID remains stable across renders.
 func Memo[P any](fn func(c *Ctx, props P) vdom.Node, props P, compare func(prev, next P) bool) *vdom.Element {
 	pc := vdom.FuncPointer(fn)
 	var cmp func(prev, next any) bool

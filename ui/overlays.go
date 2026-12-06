@@ -20,90 +20,98 @@ type ModalProps struct {
 	Footer  matrix.Node
 }
 
+type modalComponentProps struct {
+	props    ModalProps
+	children []matrix.Node
+}
+
 // Modal renders a centered elevated dialog on top of an alpha-dimmed backdrop.
 func Modal(props ModalProps, children ...matrix.Node) matrix.Node {
 	if !props.Open {
 		return nil
 	}
-	return matrix.FC(func(c *matrix.Ctx, p ModalProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
-			if ev.Key == term.KeyEscape {
-				ev.StopPropagation()
-				if p.OnClose != nil {
-					p.OnClose()
-				}
+	return matrix.FC(modalComponent, modalComponentProps{props: props, children: children})
+}
+
+func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
+	p := mp.props
+	th := matrix.UseTheme(c)
+	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
+		if ev.Key == term.KeyEscape {
+			ev.StopPropagation()
+			if p.OnClose != nil {
+				p.OnClose()
 			}
-		})
-
-		w := p.Width
-		if w.IsAuto() {
-			w = style.Cells(56)
 		}
+	})
 
-		var body []matrix.Node
+	w := p.Width
+	if w.IsAuto() {
+		w = style.Cells(56)
+	}
+
+	var body []matrix.Node
+	body = append(body, matrix.Row(
+		matrix.HostProps{
+			Style: style.Style{
+				Height:         style.Cells(1),
+				JustifyContent: style.JustifySpaceBetween,
+				NoShrink:       true,
+			},
+		},
+		matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
+		matrix.Text("[ESC]", style.Style{FG: th.TextMuted}),
+	))
+	body = append(body, Divider(""))
+	body = append(body, matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(0, 1)}}, mp.children...))
+	if p.Footer != nil {
+		body = append(body, Divider(""))
 		body = append(body, matrix.Row(
+			matrix.HostProps{Style: style.Style{JustifyContent: style.JustifyEnd, Gap: 1, NoShrink: true}},
+			p.Footer,
+		))
+	}
+
+	return matrix.Portal(
+		matrix.PortalProps{ZIndex: 500, FocusTrap: true},
+		matrix.Box(
 			matrix.HostProps{
 				Style: style.Style{
-					Height:         style.Cells(1),
-					JustifyContent: style.JustifySpaceBetween,
-					NoShrink:       true,
+					Width:          style.Pct(100),
+					Height:         style.Pct(100),
+					BG:             th.Backdrop,
+					JustifyContent: style.JustifyCenter,
+					AlignItems:     style.AlignCenter,
+				},
+				Handlers: matrix.EventHandlers{
+					OnClick: func(_ *matrix.SyntheticMouseEvent) {
+						if p.OnClose != nil {
+							p.OnClose()
+						}
+					},
 				},
 			},
-			matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
-			matrix.Text("[ESC]", style.Style{FG: th.TextMuted}),
-		))
-		body = append(body, Divider(""))
-		body = append(body, matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(0, 1)}}, children...))
-		if p.Footer != nil {
-			body = append(body, Divider(""))
-			body = append(body, matrix.Row(
-				matrix.HostProps{Style: style.Style{JustifyContent: style.JustifyEnd, Gap: 1, NoShrink: true}},
-				p.Footer,
-			))
-		}
-
-		return matrix.Portal(
-			matrix.PortalProps{ZIndex: 500, FocusTrap: true},
 			matrix.Box(
 				matrix.HostProps{
 					Style: style.Style{
-						Width:          style.Pct(100),
-						Height:         style.Pct(100),
-						BG:             th.Backdrop,
-						JustifyContent: style.JustifyCenter,
-						AlignItems:     style.AlignCenter,
+						Width:       w,
+						Height:      p.Height,
+						BG:          th.SurfaceOverlay,
+						Border:      th.BorderPreset,
+						BorderColor: th.BorderFocused,
+						Shadow:      true,
+						ShadowColor: th.Shadow,
+						Padding:     style.PadXY(2, 1),
+						Gap:         1,
 					},
 					Handlers: matrix.EventHandlers{
-						OnClick: func(_ *matrix.SyntheticMouseEvent) {
-							if p.OnClose != nil {
-								p.OnClose()
-							}
-						},
+						OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
 					},
 				},
-				matrix.Box(
-					matrix.HostProps{
-						Style: style.Style{
-							Width:       w,
-							Height:      p.Height,
-							BG:          th.SurfaceOverlay,
-							Border:      th.BorderPreset,
-							BorderColor: th.BorderFocused,
-							Shadow:      true,
-							ShadowColor: th.Shadow,
-							Padding:     style.PadXY(2, 1),
-							Gap:         1,
-						},
-						Handlers: matrix.EventHandlers{
-							OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
-						},
-					},
-					body...,
-				),
+				body...,
 			),
-		)
-	}, props)
+		),
+	)
 }
 
 // Command describes one searchable action in a CommandPalette.
@@ -439,73 +447,75 @@ func ToastStack(toasts []Toast) matrix.Node {
 	if len(toasts) == 0 {
 		return nil
 	}
-	return matrix.FC(func(c *matrix.Ctx, items []Toast) matrix.Node {
-		th := matrix.UseTheme(c)
-		cards := make([]matrix.Node, 0, len(items))
-		for i, t := range items {
-			toast := t
-			accent := th.Info
-			icon := "ℹ"
-			switch toast.Variant {
-			case VariantSuccess:
-				accent, icon = th.Success, "✓"
-			case VariantWarning:
-				accent, icon = th.Warning, "▲"
-			case VariantDanger:
-				accent, icon = th.Danger, "✕"
-			}
-			cards = append(cards, matrix.Box(
-				matrix.HostProps{
-					Style: style.Style{
-						Width:       style.Cells(38),
-						BG:          th.SurfaceOverlay,
-						Border:      th.BorderPreset,
-						BorderColor: accent,
-						Shadow:      true,
-						ShadowColor: th.Shadow,
-						Padding:     style.PadXY(1, 0),
-						NoShrink:    true,
-					},
-					Handlers: matrix.EventHandlers{
-						OnClick: func(ev *matrix.SyntheticMouseEvent) {
-							ev.StopPropagation()
-							if toast.OnDismiss != nil {
-								toast.OnDismiss()
-							}
-						},
-					},
-				},
-				matrix.Row(
-					matrix.HostProps{Style: style.Style{Gap: 1, JustifyContent: style.JustifySpaceBetween}},
-					matrix.Row(
-						matrix.HostProps{Style: style.Style{Gap: 1, FlexGrow: 1}},
-						matrix.Text(icon, style.Style{FG: accent, Attrs: style.AttrBold, NoShrink: true}),
-						matrix.Text(toast.Title, style.Style{FG: th.TextPrimary, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
-					),
-					matrix.Text("×", style.Style{FG: th.TextMuted, NoShrink: true}),
-				),
-				func() matrix.Node {
-					if toast.Message == "" {
-						return nil
-					}
-					return matrix.Text("  "+toast.Message, style.Style{FG: th.TextSecondary, TextWrap: style.WrapTruncate})
-				}(),
-			).WithKey(fmt.Sprintf("toast-%s-%d", toast.ID, i)))
+	return matrix.FC(toastStackComponent, toasts)
+}
+
+func toastStackComponent(c *matrix.Ctx, items []Toast) matrix.Node {
+	th := matrix.UseTheme(c)
+	cards := make([]matrix.Node, 0, len(items))
+	for i, t := range items {
+		toast := t
+		accent := th.Info
+		icon := "ℹ"
+		switch toast.Variant {
+		case VariantSuccess:
+			accent, icon = th.Success, "✓"
+		case VariantWarning:
+			accent, icon = th.Warning, "▲"
+		case VariantDanger:
+			accent, icon = th.Danger, "✕"
 		}
-		return matrix.Portal(
-			matrix.PortalProps{ZIndex: 900},
-			matrix.Box(
-				matrix.HostProps{
-					Style: style.Style{
-						Position:      style.PositionAbsolute,
-						Top:           style.IntPtr(1),
-						Right:         style.IntPtr(2),
-						Gap:           1,
-						PointerEvents: style.PointerNone,
+		cards = append(cards, matrix.Box(
+			matrix.HostProps{
+				Style: style.Style{
+					Width:       style.Cells(38),
+					BG:          th.SurfaceOverlay,
+					Border:      th.BorderPreset,
+					BorderColor: accent,
+					Shadow:      true,
+					ShadowColor: th.Shadow,
+					Padding:     style.PadXY(1, 0),
+					NoShrink:    true,
+				},
+				Handlers: matrix.EventHandlers{
+					OnClick: func(ev *matrix.SyntheticMouseEvent) {
+						ev.StopPropagation()
+						if toast.OnDismiss != nil {
+							toast.OnDismiss()
+						}
 					},
 				},
-				cards...,
+			},
+			matrix.Row(
+				matrix.HostProps{Style: style.Style{Gap: 1, JustifyContent: style.JustifySpaceBetween}},
+				matrix.Row(
+					matrix.HostProps{Style: style.Style{Gap: 1, FlexGrow: 1}},
+					matrix.Text(icon, style.Style{FG: accent, Attrs: style.AttrBold, NoShrink: true}),
+					matrix.Text(toast.Title, style.Style{FG: th.TextPrimary, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
+				),
+				matrix.Text("×", style.Style{FG: th.TextMuted, NoShrink: true}),
 			),
-		)
-	}, toasts)
+			func() matrix.Node {
+				if toast.Message == "" {
+					return nil
+				}
+				return matrix.Text("  "+toast.Message, style.Style{FG: th.TextSecondary, TextWrap: style.WrapTruncate})
+			}(),
+		).WithKey(fmt.Sprintf("toast-%s-%d", toast.ID, i)))
+	}
+	return matrix.Portal(
+		matrix.PortalProps{ZIndex: 900},
+		matrix.Box(
+			matrix.HostProps{
+				Style: style.Style{
+					Position:      style.PositionAbsolute,
+					Top:           style.IntPtr(1),
+					Right:         style.IntPtr(2),
+					Gap:           1,
+					PointerEvents: style.PointerNone,
+				},
+			},
+			cards...,
+		),
+	)
 }

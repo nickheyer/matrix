@@ -156,34 +156,36 @@ type BadgeProps struct {
 
 // Badge renders a crisp semantic status pill.
 func Badge(props BadgeProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p BadgeProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		bg := th.SurfaceElevated
-		fg := th.TextSecondary
-		switch p.Variant {
-		case VariantPrimary:
-			bg, fg = th.AccentSubtle, th.Accent
-		case VariantSuccess:
-			bg, fg = th.SuccessSubtle, th.Success
-		case VariantWarning:
-			bg, fg = th.WarningSubtle, th.Warning
-		case VariantDanger:
-			bg, fg = th.DangerSubtle, th.Danger
-		case VariantInfo:
-			bg, fg = th.InfoSubtle, th.Info
-		}
-		return matrix.Box(
-			matrix.HostProps{
-				Style: style.Style{
-					BG:       bg,
-					Padding:  style.PadXY(1, 0),
-					Height:   style.Cells(1),
-					NoShrink: true,
-				},
+	return matrix.FC(badgeComponent, props)
+}
+
+func badgeComponent(c *matrix.Ctx, p BadgeProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	bg := th.SurfaceElevated
+	fg := th.TextSecondary
+	switch p.Variant {
+	case VariantPrimary:
+		bg, fg = th.AccentSubtle, th.Accent
+	case VariantSuccess:
+		bg, fg = th.SuccessSubtle, th.Success
+	case VariantWarning:
+		bg, fg = th.WarningSubtle, th.Warning
+	case VariantDanger:
+		bg, fg = th.DangerSubtle, th.Danger
+	case VariantInfo:
+		bg, fg = th.InfoSubtle, th.Info
+	}
+	return matrix.Box(
+		matrix.HostProps{
+			Style: style.Style{
+				BG:       bg,
+				Padding:  style.PadXY(1, 0),
+				Height:   style.Cells(1),
+				NoShrink: true,
 			},
-			matrix.Text(p.Label, style.Style{FG: fg, Attrs: style.AttrBold}),
-		)
-	}, props)
+		},
+		matrix.Text(p.Label, style.Style{FG: fg, Attrs: style.AttrBold}),
+	)
 }
 
 // CheckboxProps configures an interactive checkbox.
@@ -196,46 +198,48 @@ type CheckboxProps struct {
 
 // Checkbox renders a focusable, clickable checkbox control.
 func Checkbox(props CheckboxProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p CheckboxProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
-		toggle := func() {
-			if p.OnChange != nil {
-				p.OnChange(!p.Checked)
-			}
+	return matrix.FC(checkboxComponent, props)
+}
+
+func checkboxComponent(c *matrix.Ctx, p CheckboxProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
+	toggle := func() {
+		if p.OnChange != nil {
+			p.OnChange(!p.Checked)
 		}
-		glyph := "☐"
-		glyphColor := th.TextMuted
-		if p.Checked {
-			glyph = "☑"
-			glyphColor = th.Accent
-		}
-		labelColor := th.TextPrimary
-		if focus.Focused {
-			labelColor = th.Accent
-		}
-		return matrix.Row(
-			matrix.HostProps{
-				FocusID:   focus.ID,
-				Focusable: true,
-				Style:     style.Style{Gap: 1, Height: style.Cells(1), NoShrink: true},
-				Handlers: matrix.EventHandlers{
-					OnClick: func(ev *matrix.SyntheticMouseEvent) {
+	}
+	glyph := "☐"
+	glyphColor := th.TextMuted
+	if p.Checked {
+		glyph = "☑"
+		glyphColor = th.Accent
+	}
+	labelColor := th.TextPrimary
+	if focus.Focused {
+		labelColor = th.Accent
+	}
+	return matrix.Row(
+		matrix.HostProps{
+			FocusID:   focus.ID,
+			Focusable: true,
+			Style:     style.Style{Gap: 1, Height: style.Cells(1), NoShrink: true},
+			Handlers: matrix.EventHandlers{
+				OnClick: func(ev *matrix.SyntheticMouseEvent) {
+					ev.StopPropagation()
+					toggle()
+				},
+				OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
+					if ev.Key == term.KeySpace || ev.Key == term.KeyEnter {
 						ev.StopPropagation()
 						toggle()
-					},
-					OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
-						if ev.Key == term.KeySpace || ev.Key == term.KeyEnter {
-							ev.StopPropagation()
-							toggle()
-						}
-					},
+					}
 				},
 			},
-			matrix.Text(glyph, style.Style{FG: glyphColor, Attrs: style.AttrBold}),
-			matrix.Text(p.Label, style.Style{FG: labelColor}),
-		)
-	}, props)
+		},
+		matrix.Text(glyph, style.Style{FG: glyphColor, Attrs: style.AttrBold}),
+		matrix.Text(p.Label, style.Style{FG: labelColor}),
+	)
 }
 
 // ToggleProps configures a modern pill switch.
@@ -248,52 +252,54 @@ type ToggleProps struct {
 
 // Toggle renders a modern switch control.
 func Toggle(props ToggleProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p ToggleProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
-		flip := func() {
-			if p.OnChange != nil {
-				p.OnChange(!p.Value)
-			}
+	return matrix.FC(toggleComponent, props)
+}
+
+func toggleComponent(c *matrix.Ctx, p ToggleProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
+	flip := func() {
+		if p.OnChange != nil {
+			p.OnChange(!p.Value)
 		}
-		track := "○─"
-		trackFG := th.TextMuted
-		trackBG := th.SurfaceElevated
-		if p.Value {
-			track = "─●"
-			trackFG = th.TextInverse
-			trackBG = th.Accent
-		}
-		return matrix.Row(
-			matrix.HostProps{
-				FocusID:   focus.ID,
-				Focusable: true,
-				Style:     style.Style{Gap: 1, Height: style.Cells(1), NoShrink: true},
-				Handlers: matrix.EventHandlers{
-					OnClick: func(ev *matrix.SyntheticMouseEvent) {
+	}
+	track := "○─"
+	trackFG := th.TextMuted
+	trackBG := th.SurfaceElevated
+	if p.Value {
+		track = "─●"
+		trackFG = th.TextInverse
+		trackBG = th.Accent
+	}
+	return matrix.Row(
+		matrix.HostProps{
+			FocusID:   focus.ID,
+			Focusable: true,
+			Style:     style.Style{Gap: 1, Height: style.Cells(1), NoShrink: true},
+			Handlers: matrix.EventHandlers{
+				OnClick: func(ev *matrix.SyntheticMouseEvent) {
+					ev.StopPropagation()
+					flip()
+				},
+				OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
+					if ev.Key == term.KeySpace || ev.Key == term.KeyEnter {
 						ev.StopPropagation()
 						flip()
-					},
-					OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
-						if ev.Key == term.KeySpace || ev.Key == term.KeyEnter {
-							ev.StopPropagation()
-							flip()
-						}
-					},
+					}
 				},
 			},
-			matrix.Box(
-				matrix.HostProps{Style: style.Style{BG: trackBG, Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
-				matrix.Text(track, style.Style{FG: trackFG, Attrs: style.AttrBold}),
-			),
-			matrix.Text(p.Label, style.Style{FG: func() style.Color {
-				if focus.Focused {
-					return th.Accent
-				}
-				return th.TextPrimary
-			}()}),
-		)
-	}, props)
+		},
+		matrix.Box(
+			matrix.HostProps{Style: style.Style{BG: trackBG, Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
+			matrix.Text(track, style.Style{FG: trackFG, Attrs: style.AttrBold}),
+		),
+		matrix.Text(p.Label, style.Style{FG: func() style.Color {
+			if focus.Focused {
+				return th.Accent
+			}
+			return th.TextPrimary
+		}()}),
+	)
 }
 
 // PanelProps configures an elevated, bordered surface panel.
@@ -305,84 +311,94 @@ type PanelProps struct {
 	HeaderRight matrix.Node
 }
 
+type panelComponentProps struct {
+	props    PanelProps
+	children []matrix.Node
+}
+
 // Panel renders a crisp themed card/panel with optional title and right-aligned header slot.
 func Panel(props PanelProps, children ...matrix.Node) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p PanelProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		st := p.Style
-		if !st.BG.IsSet() {
-			st.BG = th.Surface
-		}
-		if st.Border == style.BorderNone {
-			st.Border = th.BorderPreset
-		}
-		if !st.BorderColor.IsSet() {
-			if p.Focused {
-				st.BorderColor = th.BorderFocused
-			} else {
-				st.BorderColor = th.Border
-			}
-		}
-		if p.Title != "" && p.HeaderRight == nil && p.Subtitle == "" {
-			st.BorderTitle = p.Title
-			if p.Focused {
-				st.FG = th.Accent
-			} else {
-				st.FG = th.TextPrimary
-			}
-		}
+	return matrix.FC(panelComponent, panelComponentProps{props: props, children: children})
+}
 
-		var body []matrix.Node
-		if p.Title != "" && (p.HeaderRight != nil || p.Subtitle != "") {
-			body = append(body, matrix.Row(
-				matrix.HostProps{
-					Style: style.Style{
-						Height:         style.Cells(1),
-						Padding:        style.PadXY(1, 0),
-						BG:             th.SurfaceElevated,
-						JustifyContent: style.JustifySpaceBetween,
-						NoShrink:       true,
-					},
-				},
-				matrix.Row(
-					matrix.HostProps{Style: style.Style{Gap: 1}},
-					matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
-					func() matrix.Node {
-						if p.Subtitle == "" {
-							return nil
-						}
-						return matrix.Text(p.Subtitle, style.Style{FG: th.TextMuted})
-					}(),
-				),
-				p.HeaderRight,
-			))
+func panelComponent(c *matrix.Ctx, cp panelComponentProps) matrix.Node {
+	p := cp.props
+	th := matrix.UseTheme(c)
+	st := p.Style
+	if !st.BG.IsSet() {
+		st.BG = th.Surface
+	}
+	if st.Border == style.BorderNone {
+		st.Border = th.BorderPreset
+	}
+	if !st.BorderColor.IsSet() {
+		if p.Focused {
+			st.BorderColor = th.BorderFocused
+		} else {
+			st.BorderColor = th.Border
 		}
-		body = append(body, children...)
-		return matrix.Box(matrix.HostProps{Style: st}, body...)
-	}, props)
+	}
+	if p.Title != "" && p.HeaderRight == nil && p.Subtitle == "" {
+		st.BorderTitle = p.Title
+		if p.Focused {
+			st.FG = th.Accent
+		} else {
+			st.FG = th.TextPrimary
+		}
+	}
+
+	var body []matrix.Node
+	if p.Title != "" && (p.HeaderRight != nil || p.Subtitle != "") {
+		body = append(body, matrix.Row(
+			matrix.HostProps{
+				Style: style.Style{
+					Height:         style.Cells(1),
+					Padding:        style.PadXY(1, 0),
+					BG:             th.SurfaceElevated,
+					JustifyContent: style.JustifySpaceBetween,
+					NoShrink:       true,
+				},
+			},
+			matrix.Row(
+				matrix.HostProps{Style: style.Style{Gap: 1}},
+				matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
+				func() matrix.Node {
+					if p.Subtitle == "" {
+						return nil
+					}
+					return matrix.Text(p.Subtitle, style.Style{FG: th.TextMuted})
+				}(),
+			),
+			p.HeaderRight,
+		))
+	}
+	body = append(body, cp.children...)
+	return matrix.Box(matrix.HostProps{Style: st}, body...)
 }
 
 // Divider renders a crisp subtle horizontal rule with optional centered label.
 func Divider(label string) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, lbl string) matrix.Node {
-		th := matrix.UseTheme(c)
-		return matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
-			if r.Empty() {
-				return
+	return matrix.FC(dividerComponent, label)
+}
+
+func dividerComponent(c *matrix.Ctx, lbl string) matrix.Node {
+	th := matrix.UseTheme(c)
+	return matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
+		if r.Empty() {
+			return
+		}
+		for x := r.X; x < r.X+r.W; x++ {
+			buf.SetCell(x, r.Y, term.Cell{Rune: '─', Width: 1, FG: th.BorderSubtle})
+		}
+		if lbl != "" {
+			txt := " " + lbl + " "
+			tw := term.StringWidth(txt)
+			if tw < r.W {
+				sx := r.X + (r.W-tw)/2
+				buf.DrawText(sx, r.Y, r.W, txt, th.TextMuted, style.NoColor, style.NoColor, style.AttrDim, "")
 			}
-			for x := r.X; x < r.X+r.W; x++ {
-				buf.SetCell(x, r.Y, term.Cell{Rune: '─', Width: 1, FG: th.BorderSubtle})
-			}
-			if lbl != "" {
-				txt := " " + lbl + " "
-				tw := term.StringWidth(txt)
-				if tw < r.W {
-					sx := r.X + (r.W-tw)/2
-					buf.DrawText(sx, r.Y, r.W, txt, th.TextMuted, style.NoColor, style.NoColor, style.AttrDim, "")
-				}
-			}
-		}, matrix.HostProps{Style: style.Style{Height: style.Cells(1), NoShrink: true}})
-	}, label)
+		}
+	}, matrix.HostProps{Style: style.Style{Height: style.Cells(1), NoShrink: true}})
 }
 
 // KeyHint describes a single shortcut entry for StatusBar / KeyHintsBar.
@@ -400,35 +416,37 @@ type StatusBarProps struct {
 
 // StatusBar renders a modern IDE-style bottom status bar with keycap hints.
 func StatusBar(props StatusBarProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p StatusBarProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		hintNodes := make([]matrix.Node, 0, len(p.Hints))
-		for i, h := range p.Hints {
-			hintNodes = append(hintNodes, matrix.Row(
-				matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}},
-				matrix.Box(
-					matrix.HostProps{Style: style.Style{BG: th.SurfaceHover, Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
-					matrix.Text(h.Key, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
-				),
-				matrix.Text(h.Label, style.Style{FG: th.TextSecondary}),
-			).WithKey(fmt.Sprintf("hint-%d", i)))
-		}
-		return matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					Height:         style.Cells(1),
-					BG:             th.SurfaceElevated,
-					Padding:        style.PadXY(1, 0),
-					Gap:            2,
-					JustifyContent: style.JustifySpaceBetween,
-					NoShrink:       true,
-				},
+	return matrix.FC(statusBarComponent, props)
+}
+
+func statusBarComponent(c *matrix.Ctx, p StatusBarProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	hintNodes := make([]matrix.Node, 0, len(p.Hints))
+	for i, h := range p.Hints {
+		hintNodes = append(hintNodes, matrix.Row(
+			matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}},
+			matrix.Box(
+				matrix.HostProps{Style: style.Style{BG: th.SurfaceHover, Padding: style.PadXY(1, 0), Height: style.Cells(1)}},
+				matrix.Text(h.Key, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
+			),
+			matrix.Text(h.Label, style.Style{FG: th.TextSecondary}),
+		).WithKey(fmt.Sprintf("hint-%d", i)))
+	}
+	return matrix.Row(
+		matrix.HostProps{
+			Style: style.Style{
+				Height:         style.Cells(1),
+				BG:             th.SurfaceElevated,
+				Padding:        style.PadXY(1, 0),
+				Gap:            2,
+				JustifyContent: style.JustifySpaceBetween,
+				NoShrink:       true,
 			},
-			matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1}}, p.Left...),
-			matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2}}, hintNodes...),
-			matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1}}, p.Right...),
-		)
-	}, props)
+		},
+		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1}}, p.Left...),
+		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2}}, hintNodes...),
+		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1}}, p.Right...),
+	)
 }
 
 // ProgressBarProps configures a high-precision sub-cell progress bar.
@@ -446,74 +464,76 @@ var subBlocks = []rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '�
 
 // ProgressBar renders a smooth 1/8th-cell precision gradient progress bar.
 func ProgressBar(props ProgressBarProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p ProgressBarProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		val := p.Value
-		if val < 0 {
-			val = 0
+	return matrix.FC(progressBarComponent, props)
+}
+
+func progressBarComponent(c *matrix.Ctx, p ProgressBarProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	val := p.Value
+	if val < 0 {
+		val = 0
+	}
+	if val > 1 {
+		val = 1
+	}
+	from := p.GradientFrom
+	to := p.GradientTo
+	if !from.IsSet() {
+		if p.Color.IsSet() {
+			from = p.Color
+			to = p.Color
+		} else {
+			from = th.GradientStart
+			to = th.GradientEnd
 		}
-		if val > 1 {
-			val = 1
+	}
+	if !to.IsSet() {
+		to = from
+	}
+
+	bar := matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
+		if r.Empty() {
+			return
 		}
-		from := p.GradientFrom
-		to := p.GradientTo
-		if !from.IsSet() {
-			if p.Color.IsSet() {
-				from = p.Color
-				to = p.Color
+		filledExact := val * float64(r.W)
+		fullCells := int(filledExact)
+		frac := int((filledExact - float64(fullCells)) * 8.0)
+
+		for i := 0; i < r.W; i++ {
+			t := 0.0
+			if r.W > 1 {
+				t = float64(i) / float64(r.W-1)
+			}
+			fg := from.Lerp(to, t)
+			if i < fullCells {
+				buf.SetCell(r.X+i, r.Y, term.Cell{Rune: '█', Width: 1, FG: fg, BG: th.SurfaceHover})
+			} else if i == fullCells && frac > 0 {
+				buf.SetCell(r.X+i, r.Y, term.Cell{Rune: subBlocks[frac], Width: 1, FG: fg, BG: th.SurfaceHover})
 			} else {
-				from = th.GradientStart
-				to = th.GradientEnd
+				buf.SetCell(r.X+i, r.Y, term.Cell{Rune: '░', Width: 1, FG: th.BorderSubtle, BG: th.SurfaceHover})
 			}
 		}
-		if !to.IsSet() {
-			to = from
-		}
+	}, matrix.HostProps{Style: style.Style{FlexGrow: 1, Height: style.Cells(1)}})
 
-		bar := matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
-			if r.Empty() {
-				return
-			}
-			filledExact := val * float64(r.W)
-			fullCells := int(filledExact)
-			frac := int((filledExact - float64(fullCells)) * 8.0)
+	var pctNode matrix.Node
+	if p.ShowPercent {
+		pctNode = matrix.Text(fmt.Sprintf("%3.0f%%", val*100), style.Style{FG: th.TextSecondary, NoShrink: true})
+	}
+	var lblNode matrix.Node
+	if p.Label != "" {
+		lblNode = matrix.Text(p.Label, style.Style{FG: th.TextPrimary, NoShrink: true})
+	}
 
-			for i := 0; i < r.W; i++ {
-				t := 0.0
-				if r.W > 1 {
-					t = float64(i) / float64(r.W-1)
-				}
-				fg := from.Lerp(to, t)
-				if i < fullCells {
-					buf.SetCell(r.X+i, r.Y, term.Cell{Rune: '█', Width: 1, FG: fg, BG: th.SurfaceHover})
-				} else if i == fullCells && frac > 0 {
-					buf.SetCell(r.X+i, r.Y, term.Cell{Rune: subBlocks[frac], Width: 1, FG: fg, BG: th.SurfaceHover})
-				} else {
-					buf.SetCell(r.X+i, r.Y, term.Cell{Rune: '░', Width: 1, FG: th.BorderSubtle, BG: th.SurfaceHover})
-				}
-			}
-		}, matrix.HostProps{Style: style.Style{FlexGrow: 1, Height: style.Cells(1)}})
-
-		var pctNode matrix.Node
-		if p.ShowPercent {
-			pctNode = matrix.Text(fmt.Sprintf("%3.0f%%", val*100), style.Style{FG: th.TextSecondary, NoShrink: true})
-		}
-		var lblNode matrix.Node
-		if p.Label != "" {
-			lblNode = matrix.Text(p.Label, style.Style{FG: th.TextPrimary, NoShrink: true})
-		}
-
-		w := p.Width
-		if w.IsAuto() {
-			w = style.Pct(100)
-		}
-		return matrix.Row(
-			matrix.HostProps{Style: style.Style{Width: w, Height: style.Cells(1), Gap: 1, NoShrink: true}},
-			lblNode,
-			bar,
-			pctNode,
-		)
-	}, props)
+	w := p.Width
+	if w.IsAuto() {
+		w = style.Pct(100)
+	}
+	return matrix.Row(
+		matrix.HostProps{Style: style.Style{Width: w, Height: style.Cells(1), Gap: 1, NoShrink: true}},
+		lblNode,
+		bar,
+		pctNode,
+	)
 }
 
 var brailleSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -526,20 +546,22 @@ type SpinnerProps struct {
 
 // Spinner renders a smooth non-blocking Braille spinner powered by UseInterval.
 func Spinner(props SpinnerProps) matrix.Node {
-	return matrix.FC(func(c *matrix.Ctx, p SpinnerProps) matrix.Node {
-		th := matrix.UseTheme(c)
-		frame, setFrame := matrix.UseStateFunc(c, 0)
-		matrix.UseInterval(c, 80*time.Millisecond, func() {
-			setFrame(func(prev int) int { return (prev + 1) % len(brailleSpinnerFrames) })
-		})
-		fg := p.Color
-		if !fg.IsSet() {
-			fg = th.Accent
-		}
-		txt := brailleSpinnerFrames[frame]
-		if p.Label != "" {
-			txt += " " + p.Label
-		}
-		return matrix.Text(strings.TrimSpace(txt), style.Style{FG: fg, Attrs: style.AttrBold})
-	}, props)
+	return matrix.FC(spinnerComponent, props)
+}
+
+func spinnerComponent(c *matrix.Ctx, p SpinnerProps) matrix.Node {
+	th := matrix.UseTheme(c)
+	frame, setFrame := matrix.UseStateFunc(c, 0)
+	matrix.UseInterval(c, 80*time.Millisecond, func() {
+		setFrame(func(prev int) int { return (prev + 1) % len(brailleSpinnerFrames) })
+	})
+	fg := p.Color
+	if !fg.IsSet() {
+		fg = th.Accent
+	}
+	txt := brailleSpinnerFrames[frame]
+	if p.Label != "" {
+		txt += " " + p.Label
+	}
+	return matrix.Text(strings.TrimSpace(txt), style.Style{FG: fg, Attrs: style.AttrBold})
 }
