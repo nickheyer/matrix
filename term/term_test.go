@@ -71,6 +71,36 @@ func TestDiffRendererIncrementalEfficiency(t *testing.T) {
 	}
 }
 
+func TestDiffRendererSpaceFGElisionAndHalfBlockFlip(t *testing.T) {
+	dr := NewDiffRenderer(8, 2, style.ProfileTrueColor)
+	dr.Back.Clear(style.RGB(10, 20, 30))
+	// Row 0: 'A' establishes FG=(1,2,3), BG=(4,5,6); adjacent plain space with different FG=(99,99,99)
+	// must NOT emit 38;2;99;99;99, while underlined space MUST emit its FG.
+	dr.Back.SetCell(0, 0, Cell{Rune: 'A', Width: 1, FG: style.RGB(1, 2, 3), BG: style.RGB(4, 5, 6)})
+	dr.Back.SetCell(1, 0, Cell{Rune: ' ', Width: 1, FG: style.RGB(99, 99, 99), BG: style.RGB(4, 5, 6)})
+	dr.Back.SetCell(2, 0, Cell{Rune: ' ', Width: 1, FG: style.RGB(77, 88, 99), BG: style.RGB(4, 5, 6), Attrs: style.AttrUnderline})
+
+	// Row 1: adjacent inverted half-blocks should flip U+2580 -> U+2584 with zero extra SGR color escapes.
+	dr.Back.SetCell(0, 1, Cell{Rune: '▀', Width: 1, FG: style.RGB(200, 10, 20), BG: style.RGB(30, 40, 210)})
+	dr.Back.SetCell(1, 1, Cell{Rune: '▀', Width: 1, FG: style.RGB(30, 40, 210), BG: style.RGB(200, 10, 20)})
+
+	var out bytes.Buffer
+	_, err := dr.DiffAndFlush(&out, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	if strings.Contains(s, "38;2;99;99;99") {
+		t.Fatalf("plain space should elide invisible FG escape, got %q", s)
+	}
+	if !strings.Contains(s, "38;2;77;88;99") {
+		t.Fatalf("underlined space must preserve FG escape, got %q", s)
+	}
+	if !strings.Contains(s, "▀▄") {
+		t.Fatalf("expected adjacent inverted half-blocks to flip into '▀▄' reusing active colors, got %q", s)
+	}
+}
+
 func TestInputParserProtocols(t *testing.T) {
 	var p InputParser
 

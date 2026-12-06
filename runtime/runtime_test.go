@@ -522,3 +522,78 @@ func TestEngineSpatialNavigationAltArrows(t *testing.T) {
 		t.Fatalf("expected Alt+Left to move focus spatially back to 'a', got %q", eng.Focus().Active())
 	}
 }
+
+type slowWriteTerm struct {
+	*term.MemoryTerminal
+	delay  time.Duration
+	writes atomic.Int32
+}
+
+func (s *slowWriteTerm) Write(p []byte) (int, error) {
+	time.Sleep(s.delay)
+	s.writes.Add(1)
+	return s.MemoryTerminal.Write(p)
+}
+
+func TestEnginePipelinedAsyncFlusherNonBlockingAndDrainsCleanly(t *testing.T) {
+	mem := term.NewMemoryTerminal(80, 24)
+	slow := &slowWriteTerm{MemoryTerminal: mem, delay: 30 * time.Millisecond}
+
+	opts := DefaultOptions()
+	opts.Terminal = slow
+	opts.Headless = false
+	opts.DisableProbe = true
+	opts.EnableDevTools = false
+
+	paintedCh := make(chan struct{}, 1)
+	root := func(c *fiber.Ctx) vdom.Node {
+		select {
+		case paintedCh <- struct{}{}:
+		default:
+		}
+		return vdom.Text("pipelined-ok", vdom.HostProps{})
+	}
+
+	eng, err := NewEngine(root, opts)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- eng.Run()
+	}()
+
+	select {
+	case <-paintedCh:
+	case <-time.After(time.Second):
+		eng.Quit()
+		t.Fatalf("engine did not paint initial frame")
+	}
+
+	// Wait briefly for initial frame sample to record, then verify UI frame time did NOT block for 30ms Write!
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if eng.MetricsSnapshot().FrameCount > 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	snap := eng.MetricsSnapshot()
+	if snap.FrameCount == 0 {
+		eng.Quit()
+		t.Fatalf("expected >=1 recorded frame")
+	}
+	if snap.LastFrame.Total >= 20*time.Millisecond {
+		eng.Quit()
+		t.Fatalf("expected pipelined async flusher to avoid blocking UI frame for 30ms Write, got %v", snap.LastFrame.Total)
+	}
+
+	// Shutdown MUST drain the in-flight write cleanly before returning!
+	eng.Quit()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("Engine.Run returned error: %v", err)
+	}
+	if slow.writes.Load() < 1 {
+		t.Fatalf("expected pipelined flusher to drain at least 1 write before shutdown")
+	}
+}

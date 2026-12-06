@@ -27,14 +27,15 @@ func generateFleet(n int) []ServiceRow {
 	statuses := []string{"HEALTHY", "HEALTHY", "HEALTHY", "HEALTHY", "DEGRADED", "SCALING", "CRITICAL"}
 	rng := rand.New(rand.NewSource(42))
 	rows := make([]ServiceRow, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		st := statuses[rng.Intn(len(statuses))]
 		cpu := 4.0 + rng.Float64()*65.0
 		lat := 1.2 + rng.Float64()*24.0
-		if st == "CRITICAL" {
+		switch st {
+		case "CRITICAL":
 			cpu = 82.0 + rng.Float64()*17.5
 			lat = 95.0 + rng.Float64()*250.0
-		} else if st == "DEGRADED" {
+		case "DEGRADED":
 			cpu = 55.0 + rng.Float64()*28.0
 			lat = 35.0 + rng.Float64()*60.0
 		}

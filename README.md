@@ -76,6 +76,7 @@ go run ./examples/form                 # debounced validation, select, checkboxe
 go run ./examples/logtail              # live channel stream, virtual list, "/" search, clipboard
 go run ./examples/kanban               # drag-and-drop cards, chords, responsive layout
 go run ./examples/3d-braille-renderer  # 60Hz 3D Braille torus/cube with spring zoom & mouse orbit
+go run ./examples/explorer             # file tree, Piece-Table code editor, Kitty/Sixel image viewer
 ```
 
 ## Docs

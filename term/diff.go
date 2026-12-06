@@ -100,6 +100,21 @@ func (d *DiffRenderer) ClearGraphics(w io.Writer) error {
 // and updates Front to match Back.
 func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, error) {
 	start := time.Now()
+	out, stats := d.DiffEncode(forceFull)
+	var err error
+	if len(out) > 0 && w != nil {
+		_, err = w.Write(out)
+		stats.DiffDuration = time.Since(start)
+	}
+	return stats, err
+}
+
+// DiffEncode diffs Back against Front, encodes minimal ANSI sequences into the renderer's reusable
+// internal slice, and updates Front to match Back without performing I/O. The returned slice is
+// valid until the next DiffEncode/DiffAndFlush/ClearGraphics call; nil is returned when nothing
+// needs to be written to the terminal.
+func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
+	start := time.Now()
 	if !d.hasRender {
 		forceFull = true
 	}
@@ -186,11 +201,28 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 			}
 
 			// Emit minimal SGR deltas.
-			if !sgrKnown || nc.Attrs != curAttrs || nc.FG != curFG || nc.BG != curBG || nc.UnderlineColor != curUL {
-				buf = d.appendSGRDiff(buf, sgrKnown, curAttrs, curFG, curBG, curUL, nc.Attrs, nc.FG, nc.BG, nc.UnderlineColor)
+			emitRune := nc.Rune
+			emitFG := nc.FG
+			emitBG := nc.BG
+			if sgrKnown && nc.Grapheme == "" {
+				// 1. Plain space FG elision: terminal never draws foreground on spaces without
+				// underline, strikethrough, or reverse, so keep curFG warm and skip 38;2;R;G;B.
+				if (emitRune == ' ' || emitRune == 0) &&
+					nc.Attrs&(style.AttrUnderline|style.AttrCurlyUnderline|style.AttrDottedUnderline|style.AttrDashedUnderline|style.AttrStrikethrough|style.AttrReverse) == 0 {
+					emitFG = curFG
+				} else if emitRune == '▀' && nc.Attrs == curAttrs && nc.UnderlineColor == curUL &&
+					emitFG != curFG && emitBG != curBG && (emitFG == curBG || emitBG == curFG) {
+					// 2. HalfBlock FG/BG flip: U+2580 (top=FG, bot=BG) is bit-identical to U+2584
+					// (top=BG, bot=FG), reusing active SGR color and saving 17-34 bytes per match.
+					emitRune = '▄'
+					emitFG, emitBG = emitBG, emitFG
+				}
+			}
+			if !sgrKnown || nc.Attrs != curAttrs || emitFG != curFG || emitBG != curBG || nc.UnderlineColor != curUL {
+				buf = d.appendSGRDiff(buf, sgrKnown, curAttrs, curFG, curBG, curUL, nc.Attrs, emitFG, emitBG, nc.UnderlineColor)
 				curAttrs = nc.Attrs
-				curFG = nc.FG
-				curBG = nc.BG
+				curFG = emitFG
+				curBG = emitBG
 				curUL = nc.UnderlineColor
 				sgrKnown = true
 			}
@@ -198,12 +230,12 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 			// Write glyph bytes directly without allocations.
 			if nc.Grapheme != "" {
 				buf = append(buf, nc.Grapheme...)
-			} else if nc.Rune == 0 {
+			} else if emitRune == 0 {
 				buf = append(buf, ' ')
-			} else if nc.Rune < utf8.RuneSelf {
-				buf = append(buf, byte(nc.Rune))
+			} else if emitRune < utf8.RuneSelf {
+				buf = append(buf, byte(emitRune))
 			} else {
-				buf = utf8.AppendRune(buf, nc.Rune)
+				buf = utf8.AppendRune(buf, emitRune)
 			}
 
 			adv := int(nc.Width)
@@ -291,9 +323,9 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 	d.out = buf
 	d.hasRender = true
 
-	var err error
-	if len(buf) > 0 && w != nil && (changed > 0 || forceFull || d.Cursor.Visible || graphicsEmitted) {
-		_, err = w.Write(buf)
+	var out []byte
+	if len(buf) > 0 && (changed > 0 || forceFull || d.Cursor.Visible || graphicsEmitted) {
+		out = buf
 	}
 
 	stats := DiffStats{
@@ -303,7 +335,7 @@ func (d *DiffRenderer) DiffAndFlush(w io.Writer, forceFull bool) (DiffStats, err
 		DiffDuration: time.Since(start),
 		FullRedraw:   forceFull,
 	}
-	return stats, err
+	return out, stats
 }
 
 func appendCursorPos(buf []byte, row, col int) []byte {

@@ -266,7 +266,16 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 
 	ratio, setRatio := matrix.UseState(c, initR)
 	dragging, setDragging := matrix.UseState(c, false)
-	onMeasure, rect := matrix.UseMeasure(c)
+	draggingRef := matrix.UseRef(c, false)
+	type splitDragPos struct {
+		extent int
+		cell   int
+	}
+	lastPosRef := matrix.UseRef(c, splitDragPos{extent: -1, cell: -1})
+	rectRef := matrix.UseRef(c, term.Rect{})
+	onMeasure := func(r term.Rect) {
+		rectRef.Current = r
+	}
 
 	isRow := p.Direction == style.Row || p.Direction == style.RowReverse
 	if !isRow && p.Direction != style.Column && p.Direction != style.ColumnReverse {
@@ -274,28 +283,37 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 	}
 
 	updateFromPos := func(mx, my int) {
+		rect := rectRef.Current
+		var extent, rel int
 		if isRow && rect.W > 2 {
-			r := float64(mx-rect.X) / float64(rect.W)
-			r = max(minR, min(maxR, r))
-			setRatio(r)
+			extent = rect.W
+			rel = mx - rect.X
 		} else if !isRow && rect.H > 2 {
-			r := float64(my-rect.Y) / float64(rect.H)
-			r = max(minR, min(maxR, r))
-			setRatio(r)
+			extent = rect.H
+			rel = my - rect.Y
+		} else {
+			return
 		}
+		r := max(minR, min(maxR, float64(rel)/float64(extent)))
+		cell := int(r*float64(extent) + 0.5)
+		if lastPosRef.Current.extent == extent && lastPosRef.Current.cell == cell {
+			return
+		}
+		lastPosRef.Current = splitDragPos{extent: extent, cell: cell}
+		setRatio(r)
 	}
 
 	firstPct := ratio * 100.0
 	var firstStyle, secondStyle, divStyle style.Style
 	divChar := '│'
 	if isRow {
-		firstStyle = style.Style{Width: style.Pct(firstPct), Overflow: style.OverflowHidden}
-		secondStyle = style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}
+		firstStyle = style.Style{Width: style.Pct(firstPct), NoShrink: true, Overflow: style.OverflowHidden}
+		secondStyle = style.Style{FlexGrow: 1, FlexBasis: style.Cells(0), Overflow: style.OverflowHidden}
 		divStyle = style.Style{Width: style.Cells(1), NoShrink: true}
 	} else {
 		divChar = '─'
-		firstStyle = style.Style{Height: style.Pct(firstPct), Overflow: style.OverflowHidden}
-		secondStyle = style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}
+		firstStyle = style.Style{Height: style.Pct(firstPct), NoShrink: true, Overflow: style.OverflowHidden}
+		secondStyle = style.Style{FlexGrow: 1, FlexBasis: style.Cells(0), Overflow: style.OverflowHidden}
 		divStyle = style.Style{Height: style.Cells(1), NoShrink: true}
 	}
 
@@ -311,13 +329,28 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 			}
 		}
 	}, matrix.HostProps{
-		Style: divStyle,
+		Style:  divStyle,
+		TestID: "split-divider",
 		Handlers: matrix.EventHandlers{
 			OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
 				ev.StopPropagation()
+				draggingRef.Current = true
+				rect := rectRef.Current
+				extent := rect.H
+				if isRow {
+					extent = rect.W
+				}
+				lastPosRef.Current = splitDragPos{extent: extent, cell: int(ratio*float64(extent) + 0.5)}
 				setDragging(true)
 			},
+			OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
+				if draggingRef.Current && ev.Action == term.MouseDrag {
+					ev.StopPropagation()
+					updateFromPos(ev.X, ev.Y)
+				}
+			},
 			OnMouseUp: func(_ *matrix.SyntheticMouseEvent) {
+				draggingRef.Current = false
 				setDragging(false)
 			},
 		},
@@ -337,12 +370,13 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 			OnLayout: onMeasure,
 			Handlers: matrix.EventHandlers{
 				OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
-					if dragging && ev.Action == term.MouseDrag {
+					if draggingRef.Current && ev.Action == term.MouseDrag {
 						updateFromPos(ev.X, ev.Y)
 					}
 				},
 				OnMouseUp: func(_ *matrix.SyntheticMouseEvent) {
-					if dragging {
+					if draggingRef.Current {
+						draggingRef.Current = false
 						setDragging(false)
 					}
 				},

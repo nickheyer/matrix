@@ -110,14 +110,20 @@ type Engine struct {
 	animSubs  []animSub
 	sizeSubs  []sizeSub
 
-	eventCh  chan term.Event
-	wakeCh   chan struct{}
-	effectCh chan struct{}
-	quitOnce sync.Once
-	quitCh   chan struct{}
-	workerWG sync.WaitGroup
-	baseCtx  context.Context
-	cancel   context.CancelFunc
+	eventCh       chan term.Event
+	wakeCh        chan struct{}
+	effectCh      chan struct{}
+	flushCh       chan []byte
+	freeBufCh     chan []byte
+	flushDoneCh   chan struct{}
+	flushInFlight atomic.Int32
+	flushWG       sync.WaitGroup
+	termWriteMu   sync.Mutex
+	quitOnce      sync.Once
+	quitCh        chan struct{}
+	workerWG      sync.WaitGroup
+	baseCtx       context.Context
+	cancel        context.CancelFunc
 }
 
 // NewEngine creates an Engine ready to Run (real TTY) or step deterministically (headless testing).
@@ -277,7 +283,13 @@ func (e *Engine) Run() error {
 		earlyEvents = e.runActiveProbe()
 	}
 
-	// 3. Start off-UI passive effect runner goroutine (UseEffect never blocks paint!).
+	// 3. Start dedicated 1-slot pipelined terminal flusher (live TTY only) so slow PTY/xterm.js
+	//    writes never stall the UI/input loop, while flushInFlight provides exact PTY backpressure.
+	if !e.opts.Headless {
+		e.startFlusher()
+	}
+
+	// 4. Start off-UI passive effect runner goroutine (UseEffect never blocks paint!).
 	e.workerWG.Add(1)
 	go func() {
 		defer e.workerWG.Done()
@@ -325,6 +337,19 @@ func (e *Engine) Run() error {
 	}
 	defer stopTicker()
 
+	var lastFrameDone time.Time
+	var lastFlushDur time.Duration
+
+	drainStaleTick := func() {
+		if ticker != nil {
+			ticker.Reset(frameInterval)
+			select {
+			case <-tickCh:
+			default:
+			}
+		}
+	}
+
 	for {
 		active := e.hasPendingActivity()
 		if active {
@@ -339,33 +364,106 @@ func (e *Engine) Run() error {
 			e.shutdown()
 			return nil
 
+		case <-e.flushDoneCh:
+			// PTY finished draining the in-flight frame; immediately paint any coalesced pending work!
+			e.drainAllQueuedEvents()
+			if e.hasPendingActivity() {
+				now := time.Now()
+				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
+					lastFrameDone = time.Now()
+					lastFlushDur = flushDur
+					drainStaleTick()
+				}
+				lastTick = now
+			}
+
 		case ev := <-e.eventCh:
-			e.processEventBurst(ev)
-			// Render immediately on input for ultra-low input-to-photon latency!
+			urgent := e.processEventBurst(ev)
+			// Discrete input (keys, clicks, releases, wheels, resizes) renders immediately for
+			// 0ms input-to-photon latency. Pure continuous motion (MouseMove/MouseDrag) waits
+			// while a PTY write is in flight or inside frameInterval, coalescing cleanly.
 			now := time.Now()
-			e.Step(now.Sub(lastTick))
-			lastTick = now
+			minPace := max(frameInterval, lastFlushDur)
+			if urgent || (e.flushInFlight.Load() == 0 && (lastFrameDone.IsZero() || now.Sub(lastFrameDone) >= minPace)) {
+				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
+					lastFrameDone = time.Now()
+					lastFlushDur = flushDur
+					drainStaleTick()
+				}
+				lastTick = now
+			}
 
 		case <-e.wakeCh:
-			if !active {
+			if !active && e.flushInFlight.Load() == 0 {
 				now := time.Now()
-				e.Step(0)
+				if flushed, flushDur := e.stepFrame(0); flushed {
+					lastFrameDone = time.Now()
+					lastFlushDur = flushDur
+					drainStaleTick()
+				}
 				lastTick = now
 			}
 
 		case now := <-tickCh:
+			if e.flushInFlight.Load() > 0 {
+				continue
+			}
 			dt := now.Sub(lastTick)
 			lastTick = now
 			e.drainAllQueuedEvents()
-			e.Step(dt)
+			if flushed, flushDur := e.stepFrame(dt); flushed {
+				lastFrameDone = time.Now()
+				lastFlushDur = flushDur
+				if flushDur >= frameInterval {
+					drainStaleTick()
+				}
+			}
 		}
 	}
 }
 
+func (e *Engine) startFlusher() {
+	e.flushCh = make(chan []byte, 1)
+	e.freeBufCh = make(chan []byte, 2)
+	e.flushDoneCh = make(chan struct{}, 1)
+	e.freeBufCh <- make([]byte, 0, 64*1024)
+	e.freeBufCh <- make([]byte, 0, 64*1024)
+
+	e.flushWG.Add(1)
+	go func() {
+		defer e.flushWG.Done()
+		for b := range e.flushCh {
+			e.termWriteMu.Lock()
+			_, _ = e.term.Write(b)
+			e.termWriteMu.Unlock()
+
+			if cap(b) <= 2<<20 {
+				select {
+				case e.freeBufCh <- b[:0]:
+				default:
+				}
+			}
+			if e.flushInFlight.Add(-1) == 0 {
+				select {
+				case e.flushDoneCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+}
+
 func (e *Engine) shutdown() {
 	e.clearOverflowTooltip()
+	if e.flushCh != nil {
+		close(e.flushCh)
+		e.flushWG.Wait()
+		e.flushCh = nil
+	}
 	if !e.opts.Headless {
+		e.termWriteMu.Lock()
 		_ = e.renderer.ClearGraphics(e.term)
+		e.termWriteMu.Unlock()
 	}
 	e.cancel()
 	e.reconciler.Unmount()
@@ -376,6 +474,10 @@ func (e *Engine) shutdown() {
 // Step advances one deterministic frame cycle: animations -> fiber reconcile -> layout -> paint -> diff flush.
 // Used both by the live VSync loop and synchronously by headless tests!
 func (e *Engine) Step(dt time.Duration) {
+	_, _ = e.stepFrame(dt)
+}
+
+func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration) {
 	frameStart := time.Now()
 
 	// Step active animations (UseSpring, etc.).
@@ -396,7 +498,7 @@ func (e *Engine) Step(dt time.Duration) {
 	e.mu.Unlock()
 
 	if !committed && !forceFull {
-		return
+		return false, 0
 	}
 
 	// Layout pass (with O(1) dirty-subtree cache!).
@@ -437,8 +539,25 @@ func (e *Engine) Step(dt time.Duration) {
 	e.renderer.Cursor = paintRes.Cursor
 	paintDur := time.Since(paintStart)
 
-	// Double-buffered zero-alloc ANSI diff & single-write flush.
-	diffStats, _ := e.renderer.DiffAndFlush(e.term, forceFull)
+	// Double-buffered zero-alloc ANSI diff & single-write (or pipelined async) flush.
+	var diffStats term.DiffStats
+	if e.flushCh != nil {
+		var raw []byte
+		raw, diffStats = e.renderer.DiffEncode(forceFull)
+		if len(raw) > 0 {
+			var outBuf []byte
+			select {
+			case outBuf = <-e.freeBufCh:
+			default:
+				outBuf = make([]byte, 0, max(64*1024, len(raw)))
+			}
+			outBuf = append(outBuf[:0], raw...)
+			e.flushInFlight.Add(1)
+			e.flushCh <- outBuf
+		}
+	} else {
+		diffStats, _ = e.renderer.DiffAndFlush(e.term, forceFull)
+	}
 
 	totalDur := time.Since(frameStart)
 	e.metrics.Record(FrameSample{
@@ -468,6 +587,7 @@ func (e *Engine) Step(dt time.Duration) {
 		default:
 		}
 	}
+	return true, diffStats.DiffDuration
 }
 
 // InjectEvent synchronously delivers an event on UrgentLane (used by headless test harness).
@@ -644,8 +764,9 @@ func (e *Engine) drainAllQueuedEvents() {
 }
 
 // processEventBurst drains all immediately available events and coalesces floods
-// (consecutive MouseMoves and ResizeEvents collapse into the latest value!).
-func (e *Engine) processEventBurst(first term.Event) {
+// (consecutive MouseMoves, MouseDrags, and ResizeEvents collapse into the latest value!).
+// Returns true if any event in the burst is discrete/urgent (non-motion) and should paint immediately.
+func (e *Engine) processEventBurst(first term.Event) bool {
 	batch := []term.Event{first}
 	for {
 		select {
@@ -656,14 +777,25 @@ func (e *Engine) processEventBurst(first term.Event) {
 		}
 	}
 done:
-	// Coalesce consecutive MouseMove and Resize events.
+	// Coalesce consecutive MouseMove, MouseDrag (matching button/mod), and Resize events.
+	urgent := false
 	coalesced := make([]term.Event, 0, len(batch))
 	for _, ev := range batch {
+		if mm, ok := ev.(term.MouseEvent); !ok || (mm.Action != term.MouseMove && mm.Action != term.MouseDrag) {
+			urgent = true
+		}
 		if n := len(coalesced); n > 0 {
-			if mm, ok := ev.(term.MouseEvent); ok && mm.Action == term.MouseMove {
-				if prev, ok2 := coalesced[n-1].(term.MouseEvent); ok2 && prev.Action == term.MouseMove {
-					coalesced[n-1] = mm
-					continue
+			if mm, ok := ev.(term.MouseEvent); ok {
+				if prev, ok2 := coalesced[n-1].(term.MouseEvent); ok2 {
+					if mm.Action == term.MouseMove && prev.Action == term.MouseMove {
+						coalesced[n-1] = mm
+						continue
+					}
+					if mm.Action == term.MouseDrag && prev.Action == term.MouseDrag &&
+						mm.Button == prev.Button && mm.Mod == prev.Mod {
+						coalesced[n-1] = mm
+						continue
+					}
 				}
 			}
 			if rs, ok := ev.(term.ResizeEvent); ok {
@@ -681,6 +813,7 @@ done:
 			e.handleEvent(ev)
 		}
 	})
+	return urgent
 }
 
 func (e *Engine) handleEvent(ev term.Event) {
@@ -1322,7 +1455,9 @@ func (e *Engine) Capabilities() term.Capabilities {
 }
 
 func (e *Engine) SetTitle(title string) {
+	e.termWriteMu.Lock()
 	_ = e.term.SetTitle(title)
+	e.termWriteMu.Unlock()
 }
 
 func (e *Engine) CopyClipboard(text string) {
@@ -1330,7 +1465,9 @@ func (e *Engine) CopyClipboard(text string) {
 	e.lastClipboard = text
 	e.hasClipboard = true
 	e.mu.Unlock()
+	e.termWriteMu.Lock()
 	_ = e.term.CopyClipboard(text)
+	e.termWriteMu.Unlock()
 }
 
 func (e *Engine) ReadClipboard() (string, bool) {

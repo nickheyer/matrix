@@ -142,9 +142,11 @@ func (b *Buffer) Resize(w, h int) {
 
 // Clear resets the entire buffer to blank cells with the given background color.
 func (b *Buffer) Clear(bg style.Color) {
-	blank := BlankCell(bg)
-	for i := range b.Cells {
-		b.Cells[i] = blank
+	if len(b.Cells) > 0 {
+		b.Cells[0] = BlankCell(bg)
+		for filled := 1; filled < len(b.Cells); filled *= 2 {
+			copy(b.Cells[filled:], b.Cells[:filled])
+		}
 	}
 	for i := range b.DirtyRows {
 		b.DirtyRows[i] = true
@@ -291,6 +293,32 @@ func (b *Buffer) SetCell(x, y int, c Cell) {
 func (b *Buffer) FillRect(r Rect, bg style.Color, ch rune) {
 	ir := r.Intersect(b.clip)
 	if ir.Empty() {
+		return
+	}
+	// Fast path for opaque fills (used by every Box, Panel, Editor row, and Image backdrop):
+	// fill the first row via doubling copy and copy it to subsequent rows using SIMD memmove.
+	if bg.IsSet() && bg.IsOpaque() {
+		if ch == 0 {
+			ch = ' '
+		}
+		cell := Cell{
+			Rune:  ch,
+			Width: 1,
+			FG:    style.Default,
+			BG:    bg,
+		}
+		firstStart := ir.Y*b.Width + ir.X
+		firstRow := b.Cells[firstStart : firstStart+ir.W]
+		firstRow[0] = cell
+		for filled := 1; filled < len(firstRow); filled *= 2 {
+			copy(firstRow[filled:], firstRow[:filled])
+		}
+		b.DirtyRows[ir.Y] = true
+		for y := ir.Y + 1; y < ir.Y+ir.H; y++ {
+			b.DirtyRows[y] = true
+			start := y*b.Width + ir.X
+			copy(b.Cells[start:start+ir.W], firstRow)
+		}
 		return
 	}
 	preserveGlyph := ch == 0 && bg.IsSet() && !bg.IsOpaque()

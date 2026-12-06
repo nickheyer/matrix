@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
@@ -157,5 +158,58 @@ func TestUIImageSixelAutoSelection(t *testing.T) {
 
 	if out := h.Terminal().Output(); !strings.Contains(out, "\x1bP0;1;0q\"1;1;80;64") {
 		t.Fatalf("expected auto-selected 80x64 Sixel output, got len=%d", len(out))
+	}
+}
+
+func TestUIImageInteractiveHalfBlockDraftAndRefine(t *testing.T) {
+	// Gradient 200x200 image so top != bottom pixels (distinct '▀' half-block cells at full-res).
+	pb := term.NewPixelBuffer(200, 200)
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 200; x++ {
+			pb.SetPixel(x, y, style.RGB(uint8((x*255)/200), uint8((y*255)/200), uint8(((x+y)*127)/200)))
+		}
+	}
+
+	app := func(c *matrix.Ctx) matrix.Node {
+		return ui.Image(ui.ImageProps{
+			Pixels: pb,
+			Mode:   term.GraphicsHalfBlock,
+			Fit:    ui.FitFill,
+			Style:  style.Style{Width: style.Pct(100), Height: style.Pct(100)},
+		})
+	}
+
+	h, err := testutil.New(app, 60, 20)
+	if err != nil {
+		t.Fatalf("testutil.New failed: %v", err)
+	}
+
+	// 1. Initial mount must render crisp full-resolution '▀' half-block cells.
+	if !strings.Contains(h.ScreenText(), "▀") {
+		t.Fatalf("expected initial mount to render full-res '▀' half-blocks")
+	}
+
+	// 2. Single isolated resize (first move) stays full-res!
+	h.Resize(58, 20)
+	if !strings.Contains(h.ScreenText(), "▀") {
+		t.Fatalf("expected single isolated resize to stay full-res '▀'")
+	}
+	fullBytes := h.Engine().MetricsSnapshot().LastFrame.BytesWritten
+
+	// 3. Rapid consecutive resize (16ms later) enters compact 4x1 draft mode (~4-7x smaller ANSI).
+	h.AdvanceClock(16 * time.Millisecond)
+	h.Resize(56, 20)
+	if strings.Contains(h.ScreenText(), "▀") {
+		t.Fatalf("expected rapid consecutive resize to enter compact block-run draft mode")
+	}
+	draftBytes := h.Engine().MetricsSnapshot().LastFrame.BytesWritten
+	if draftBytes >= fullBytes/2 {
+		t.Fatalf("expected draft ANSI payload (%d B) to be less than half of full-res (%d B)", draftBytes, fullBytes)
+	}
+
+	// 4. After drag settles (>110ms), image automatically refines back to crisp full-res '▀'!
+	h.AdvanceClock(150 * time.Millisecond)
+	if !strings.Contains(h.ScreenText(), "▀") {
+		t.Fatalf("expected image to refine back to full-res '▀' after resize settles")
 	}
 }

@@ -393,3 +393,81 @@ func TestDiffRendererKittyAndSixelDiffLifecycle(t *testing.T) {
 		t.Fatalf("expected vacated 4x2 Sixel rect to repaint >=8 cells, got %d", st.CellsChanged)
 	}
 }
+
+func TestPixelBufferFromYCbCrAndScaleIntoReuse(t *testing.T) {
+	ycc := image.NewYCbCr(image.Rect(0, 0, 16, 16), image.YCbCrSubsampleRatio420)
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			yi := ycc.YOffset(x, y)
+			ci := ycc.COffset(x, y)
+			ycc.Y[yi] = uint8(40 + x*10)
+			ycc.Cb[ci] = uint8(96 + y*4)
+			ycc.Cr[ci] = uint8(160 - x*3)
+		}
+	}
+	pb := PixelBufferFromImage(ycc)
+	if pb.Width != 16 || pb.Height != 16 {
+		t.Fatalf("unexpected YCbCr dimensions: %dx%d", pb.Width, pb.Height)
+	}
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			er, eg, eb, _ := ycc.At(x, y).RGBA()
+			got := pb.Pixel(x, y)
+			if got.R != uint8(er>>8) || got.G != uint8(eg>>8) || got.B != uint8(eb>>8) || got.A != 255 {
+				t.Fatalf("YCbCr pixel (%d,%d) = %+v, want RGB(%d,%d,%d)", x, y, got, uint8(er>>8), uint8(eg>>8), uint8(eb>>8))
+			}
+		}
+	}
+
+	// Verify ScaleInto reuses backing Pix slice without reallocating when resizing smaller/equal.
+	dst := NewPixelBuffer(80, 40)
+	origPtr := &dst.Pix[0]
+	pb.ScaleInto(dst, 60, 30)
+	if dst.Width != 60 || dst.Height != 30 {
+		t.Fatalf("unexpected scaled dimensions: %dx%d", dst.Width, dst.Height)
+	}
+	if &dst.Pix[0] != origPtr {
+		t.Fatalf("expected ScaleInto to reuse dst.Pix backing slice")
+	}
+}
+
+func makeBench800x800() *PixelBuffer {
+	pb := NewPixelBuffer(800, 800)
+	for y := 0; y < 800; y++ {
+		row := y * 800 * 4
+		for x := 0; x < 800; x++ {
+			i := row + x*4
+			pb.Pix[i] = uint8(x)
+			pb.Pix[i+1] = uint8(y)
+			pb.Pix[i+2] = uint8((x + y) >> 1)
+			pb.Pix[i+3] = 255
+		}
+	}
+	return pb
+}
+
+func BenchmarkScaleAndBlitHalfBlock800x800Resize(b *testing.B) {
+	src := makeBench800x800()
+	scaled := NewPixelBuffer(100, 100)
+	buf := NewBuffer(160, 60)
+	dst := Rect{X: 10, Y: 2, W: 100, H: 50}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		src.ScaleInto(scaled, dst.W, dst.H*2)
+		buf.BlitHalfBlock(dst, scaled)
+	}
+}
+
+func BenchmarkScaleAndBlitHalfBlock800x800CachedSteady(b *testing.B) {
+	src := makeBench800x800()
+	scaled := NewPixelBuffer(100, 100)
+	dst := Rect{X: 10, Y: 2, W: 100, H: 50}
+	src.ScaleInto(scaled, dst.W, dst.H*2)
+	buf := NewBuffer(160, 60)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.BlitHalfBlock(dst, scaled)
+	}
+}

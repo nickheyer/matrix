@@ -33,14 +33,23 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 	scrollIdx, setScrollIdx := matrix.UseState(c, 0)
 	prevSelectedRef := matrix.UseRef(c, p.Selected)
-	onMeasure, rect := matrix.UseMeasure(c)
+	// VirtualList only depends on viewport height; ignore horizontal-only resizes (e.g. SplitPane drags)
+	// so dragging a sidebar divider never triggers a redundant full-tree re-render!
+	measuredH, setMeasuredH := matrix.UseState(c, 0)
+	measuredHRef := matrix.UseRef(c, 0)
+	onMeasure := func(r term.Rect) {
+		if r.H != measuredHRef.Current {
+			measuredHRef.Current = r.H
+			setMeasuredH(r.H)
+		}
+	}
 
 	rowH := p.RowHeight
 	if rowH <= 0 {
 		rowH = 1
 	}
 	insetH := p.Style.BorderInsets().Vertical() + p.Style.Padding.Vertical()
-	viewH := max(1, rect.H-insetH)
+	viewH := max(1, measuredH-insetH)
 	visibleCount := max(1, viewH/rowH)
 
 	maxScroll := max(0, p.ItemCount-visibleCount)
@@ -216,10 +225,17 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 	scrollIdx, setScrollIdx := matrix.UseState(c, 0)
 	prevSelRef := matrix.UseRef(c, p.Selected)
-	onMeasure, rect := matrix.UseMeasure(c)
+	measuredH, setMeasuredH := matrix.UseState(c, 0)
+	measuredHRef := matrix.UseRef(c, 0)
+	onMeasure := func(r term.Rect) {
+		if r.H != measuredHRef.Current {
+			measuredHRef.Current = r.H
+			setMeasuredH(r.H)
+		}
+	}
 
 	insetH := p.Style.BorderInsets().Vertical() + p.Style.Padding.Vertical() + 2 // header + divider
-	visibleRows := max(1, rect.H-insetH)
+	visibleRows := max(1, measuredH-insetH)
 	maxScroll := max(0, p.RowCount-visibleRows)
 	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
 		if p.Selected == prevSelRef.Current {
@@ -489,7 +505,10 @@ func scrollbarComponent(c *matrix.Ctx, p ScrollbarProps) matrix.Node {
 	dragging, setDragging := matrix.UseState(c, false)
 	grabOffset, setGrabOffset := matrix.UseState(c, 0)
 	hoverY, setHoverY := matrix.UseState(c, -1)
-	onMeasure, rect := matrix.UseMeasure(c)
+	rectRef := matrix.UseRef(c, term.Rect{})
+	onMeasure := func(r term.Rect) {
+		rectRef.Current = r
+	}
 
 	if p.Total <= p.Visible {
 		return nil
@@ -544,6 +563,7 @@ func scrollbarComponent(c *matrix.Ctx, p ScrollbarProps) matrix.Node {
 	}
 
 	return matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
+		rectRef.Current = r
 		if r.Empty() || p.Total <= p.Visible {
 			return
 		}
@@ -605,7 +625,7 @@ func scrollbarComponent(c *matrix.Ctx, p ScrollbarProps) matrix.Node {
 					return
 				}
 				ev.StopPropagation()
-				h := rect.H
+				h := rectRef.Current.H
 				if h <= 0 {
 					return
 				}
@@ -638,7 +658,7 @@ func scrollbarComponent(c *matrix.Ctx, p ScrollbarProps) matrix.Node {
 			OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
 				if dragging {
 					ev.StopPropagation()
-					h := rect.H
+					h := rectRef.Current.H
 					if h <= 0 {
 						return
 					}

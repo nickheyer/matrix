@@ -181,11 +181,29 @@ func PixelBufferFromImage(img image.Image) *PixelBuffer {
 			}
 		}
 		return pb
+	case *image.YCbCr:
+		// Zero-allocation fast path for decoded JPEGs (avoids per-pixel interface boxing).
+		for y := range h {
+			sy := b.Min.Y + y
+			dOff := y * w * 4
+			for x := range w {
+				sx := b.Min.X + x
+				yi := src.YOffset(sx, sy)
+				ci := src.COffset(sx, sy)
+				r, g, bl := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+				di := dOff + x*4
+				pb.Pix[di+0] = r
+				pb.Pix[di+1] = g
+				pb.Pix[di+2] = bl
+				pb.Pix[di+3] = 255
+			}
+		}
+		return pb
 	}
 
-	for y := 0; y < h; y++ {
+	for y := range h {
 		dOff := y * w * 4
-		for x := 0; x < w; x++ {
+		for x := range w {
 			nc := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
 			di := dOff + x*4
 			pb.Pix[di+0] = nc.R
@@ -586,7 +604,7 @@ func (pb *PixelBuffer) SubImage(x, y, w, h int) *PixelBuffer {
 	}
 	outW, outH := x1-x0, y1-y0
 	out := NewPixelBuffer(outW, outH)
-	for row := 0; row < outH; row++ {
+	for row := range outH {
 		sOff := ((y0+row)*pb.Width + x0) * 4
 		dOff := row * outW * 4
 		copy(out.Pix[dOff:dOff+outW*4], pb.Pix[sOff:sOff+outW*4])
@@ -597,37 +615,57 @@ func (pb *PixelBuffer) SubImage(x, y, w, h int) *PixelBuffer {
 // ScaleTo resizes pb to dstW x dstH using area-averaging box filtering when shrinking
 // (eliminates aliasing on photos/icons) and bilinear interpolation when enlarging.
 func (pb *PixelBuffer) ScaleTo(dstW, dstH int) *PixelBuffer {
-	if dstW <= 0 || dstH <= 0 || pb.Width <= 0 || pb.Height <= 0 {
-		return NewPixelBuffer(max(0, dstW), max(0, dstH))
+	out := NewPixelBuffer(max(0, dstW), max(0, dstH))
+	pb.ScaleInto(out, dstW, dstH)
+	return out
+}
+
+// ScaleInto resizes pb into dst at dstW x dstH, reusing dst's backing slice across frames
+// so live panel resizing performs zero steady-state pixel buffer allocations.
+func (pb *PixelBuffer) ScaleInto(dst *PixelBuffer, dstW, dstH int) {
+	if dst == nil {
+		return
 	}
+	if dstW <= 0 || dstH <= 0 || pb == nil || pb.Width <= 0 || pb.Height <= 0 {
+		dst.Resize(max(0, dstW), max(0, dstH))
+		return
+	}
+	need := dstW * dstH * 4
+	if cap(dst.Pix) >= need {
+		dst.Pix = dst.Pix[:need]
+	} else {
+		dst.Pix = make([]byte, need)
+	}
+	dst.Width = dstW
+	dst.Height = dstH
+
 	if dstW == pb.Width && dstH == pb.Height {
-		cp := NewPixelBuffer(dstW, dstH)
-		copy(cp.Pix, pb.Pix)
-		return cp
+		copy(dst.Pix, pb.Pix[:need])
+		return
 	}
-	out := NewPixelBuffer(dstW, dstH)
 	scaleX := float64(pb.Width) / float64(dstW)
 	scaleY := float64(pb.Height) / float64(dstH)
 
-	for dy := 0; dy < dstH; dy++ {
-		for dx := 0; dx < dstW; dx++ {
+	for dy := range dstH {
+		rowOff := dy * dstW * 4
+		for dx := range dstW {
 			r, g, b, a := pb.sampleAreaOrBilinear(dx, dy, scaleX, scaleY)
-			off := (dy*dstW + dx) * 4
-			out.Pix[off+0] = r
-			out.Pix[off+1] = g
-			out.Pix[off+2] = b
-			out.Pix[off+3] = a
+			off := rowOff + dx*4
+			dst.Pix[off+0] = r
+			dst.Pix[off+1] = g
+			dst.Pix[off+2] = b
+			dst.Pix[off+3] = a
 		}
 	}
-	return out
 }
 
 // sampleAreaOrBilinear samples a destination pixel at (dx, dy) without allocating an intermediate buffer.
 func (pb *PixelBuffer) sampleAreaOrBilinear(dx, dy int, scaleX, scaleY float64) (uint8, uint8, uint8, uint8) {
 	if scaleX >= 1.0 && scaleY >= 1.0 {
-		// Area-averaging box filter over [sx0, sx1) x [sy0, sy1) with alpha-weighted RGB.
-		sx0 := int(math.Floor(float64(dx) * scaleX))
-		sy0 := int(math.Floor(float64(dy) * scaleY))
+		// Stratified area-averaging box filter over [sx0, sx1) x [sy0, sy1) with alpha-weighted RGB.
+		// Stride caps taps to <= 4x4 per destination pixel so downscaling 4K photos stays O(dstPixels).
+		sx0 := int(float64(dx) * scaleX)
+		sy0 := int(float64(dy) * scaleY)
 		sx1 := int(math.Ceil(float64(dx+1) * scaleX))
 		sy1 := int(math.Ceil(float64(dy+1) * scaleY))
 		if sx1 <= sx0 {
@@ -641,10 +679,13 @@ func (pb *PixelBuffer) sampleAreaOrBilinear(dx, dy int, scaleX, scaleY float64) 
 		sx1 = clampInt(sx1, sx0+1, pb.Width)
 		sy1 = clampInt(sy1, sy0+1, pb.Height)
 
+		stepX := max(1, (sx1-sx0)/4)
+		stepY := max(1, (sy1-sy0)/4)
+
 		var sumR, sumG, sumB, sumA, count uint64
-		for sy := sy0; sy < sy1; sy++ {
+		for sy := sy0; sy < sy1; sy += stepY {
 			rowBase := sy * pb.Width * 4
-			for sx := sx0; sx < sx1; sx++ {
+			for sx := sx0; sx < sx1; sx += stepX {
 				off := rowBase + sx*4
 				a := uint64(pb.Pix[off+3])
 				sumR += uint64(pb.Pix[off+0]) * a
@@ -741,6 +782,52 @@ func blendRGBOverCellBG(r, g, b, a uint8, cellBG style.Color) style.Color {
 	return style.RGBA(r, g, b, a).BlendOver(cellBG)
 }
 
+// BlitBlockRuns renders pb into rect as solid-background space cells grouped into horizontal
+// blockW-cell runs (1 sample per blockW x 1 cells). Used for ultra-low-bandwidth interactive
+// HalfBlock previews during rapid resize drags (~7x smaller ANSI output, 0 FG escapes).
+func (b *Buffer) BlitBlockRuns(rect Rect, pb *PixelBuffer, blockW int) {
+	if pb == nil || pb.Width <= 0 || pb.Height <= 0 || rect.Empty() {
+		return
+	}
+	if blockW < 1 {
+		blockW = 1
+	}
+	vis := rect.Intersect(b.clip)
+	if vis.Empty() {
+		return
+	}
+	pix := pb.Pix
+	pw := pb.Width
+	ph := pb.Height
+	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
+		sy := min(ph-1, cy-rect.Y)
+		srcRow := sy * pw * 4
+		dstRow := cy * b.Width
+		dirty := false
+		for cx := vis.X; cx < vis.X+vis.W; cx++ {
+			sx := min(pw-1, (cx-rect.X)/blockW)
+			off := srcRow + sx*4
+			r, g, bl, a := pix[off], pix[off+1], pix[off+2], pix[off+3]
+			if a == 0 {
+				continue
+			}
+			idx := dstRow + cx
+			if a == 255 && b.Cells[idx].Width == 1 {
+				c := style.RGB(r, g, bl)
+				b.Cells[idx] = Cell{Rune: ' ', Width: 1, FG: c, BG: c}
+				dirty = true
+			} else {
+				existingBG := b.At(cx, cy).BG
+				c := blendRGBOverCellBG(r, g, bl, a, existingBG)
+				b.SetCell(cx, cy, Cell{Rune: ' ', Width: 1, FG: c, BG: c})
+			}
+		}
+		if dirty {
+			b.DirtyRows[cy] = true
+		}
+	}
+}
+
 // BlitHalfBlock renders pb into rect at 1x2 RGBA subpixel resolution using U+2580 / U+2584.
 func (b *Buffer) BlitHalfBlock(rect Rect, pb *PixelBuffer) {
 	if pb == nil || pb.Width <= 0 || pb.Height <= 0 || rect.Empty() {
@@ -753,6 +840,58 @@ func (b *Buffer) BlitHalfBlock(rect Rect, pb *PixelBuffer) {
 	dstPixW := rect.W
 	dstPixH := rect.H * 2
 	exact := pb.Width == dstPixW && pb.Height == dstPixH
+
+	if exact {
+		pix := pb.Pix
+		pw := pb.Width
+		for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
+			ly := cy - rect.Y
+			topRow := (ly * 2) * pw * 4
+			botRow := (ly*2 + 1) * pw * 4
+			rowBase := cy * b.Width
+			dirty := false
+			for cx := vis.X; cx < vis.X+vis.W; cx++ {
+				lx := cx - rect.X
+				to := topRow + lx*4
+				bo := botRow + lx*4
+				tr, tg, tb, ta := pix[to], pix[to+1], pix[to+2], pix[to+3]
+				br, bg, bb, ba := pix[bo], pix[bo+1], pix[bo+2], pix[bo+3]
+				if ta == 255 && ba == 255 {
+					idx := rowBase + cx
+					if b.Cells[idx].Width == 1 {
+						topC := style.RGB(tr, tg, tb)
+						if tr == br && tg == bg && tb == bb {
+							b.Cells[idx] = Cell{Rune: ' ', Width: 1, FG: topC, BG: topC}
+						} else {
+							b.Cells[idx] = Cell{Rune: '▀', Width: 1, FG: topC, BG: style.RGB(br, bg, bb)}
+						}
+						dirty = true
+						continue
+					}
+				}
+				if ta == 0 && ba == 0 {
+					continue
+				}
+				existingBG := b.At(cx, cy).BG
+				topC := blendRGBOverCellBG(tr, tg, tb, ta, existingBG)
+				botC := blendRGBOverCellBG(br, bg, bb, ba, existingBG)
+				switch {
+				case ta == 0 && ba > 0:
+					b.SetCell(cx, cy, Cell{Rune: '▄', Width: 1, FG: botC, BG: existingBG})
+				case ba == 0 && ta > 0:
+					b.SetCell(cx, cy, Cell{Rune: '▀', Width: 1, FG: topC, BG: existingBG})
+				case topC == botC:
+					b.SetCell(cx, cy, Cell{Rune: ' ', Width: 1, FG: topC, BG: topC})
+				default:
+					b.SetCell(cx, cy, Cell{Rune: '▀', Width: 1, FG: topC, BG: botC})
+				}
+			}
+			if dirty {
+				b.DirtyRows[cy] = true
+			}
+		}
+		return
+	}
 
 	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
 		ly := cy - rect.Y

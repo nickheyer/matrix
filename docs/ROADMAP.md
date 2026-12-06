@@ -121,18 +121,18 @@ This document defines the complete end-state architecture of `github.com/nickhey
 - 6 themes, 20+ widgets (including 1M-row `VirtualTable`, interactive draggable `Scrollbar`, `TextInput`/`TextArea` with undo/redo & scroll, `CommandPalette`, `Modal`, `ToastStack`, `SplitPane`, `TreeView`, `BrailleChart`, `Markdown`).
 - Draggable `F12` DevTools, headless `testutil` harness, 100k-row Mission Control showcase, cross-platform CI.
 
-### `v0.2` — Adoption & Ergonomics *(Current Milestone — Complete)*
+### `v0.2` — Adoption & Ergonomics *(Complete)*
 - Package boundary review & root API freeze: unexported internal reconciler state (`hook`, `effect`, `updateQueue`, `fiberRoot`, internal Fiber constructors), added `UseApp`, `Clock`/`FakeClock`, and canonical Shift/uppercase `KeyEvent` matching while keeping extension packages cleanly importable.
-- Declarative `keymap` package: multi-key chords (`g g`, `ctrl+x ctrl+s`, `space f f`), modal modes (`ModeNormal`/`ModeInsert`/`ModeVisual`), focus scopes, `When` predicates, startup conflict validation (`NewStrict`), and automatic `StatusBar`, `CommandPalette`, and `HelpModal` adapters.
+- Declarative `keymap` package: multi-key chords (`g g`, `ctrl+x ctrl+s`, `space f f`), modal modes (`ModeNormal`/`ModeInsert`/`ModeVisual`), focus scopes, `When` predicates, startup conflict validation (`NewStrict`), host-interception awareness (VS Code/tmux/screen), and automatic `StatusBar`, `CommandPalette`, and `HelpModal` adapters.
 - Tested `examples/` gallery (`counter`, `form`, `logtail`, `kanban`, `3d-braille-renderer`) + [Migrating from Bubble Tea](MIGRATING_FROM_BUBBLE_TEA.md) guide + VHS demo tapes in `docs/demos/`.
 - Additional Hooks: `UseDebounce`, `UseThrottle`, `UseClipboard`, `UseMediaQuery`, `UseSyncExternalStore` (+ `UseSyncExternalStoreWithEqual`), `UseApp`, and deterministic Clock-backed `UseInterval`.
-- `testutil` golden snapshot testing (`AssertSnapshot` / `AssertPlainSnapshot` with `-update` flag), semantic queries (`FindByText`, `ClickText`, `FindAllByTestID`, `WaitFor`), and deterministic `FakeClock` (`AdvanceClock`).
+- `testutil` golden snapshot testing (`AssertSnapshot` / `AssertPlainSnapshot` with `MATRIX_UPDATE_SNAPSHOTS=1` / `-update`), semantic queries (`FindByText`, `ClickText`, `FindAllByTestID`, `WaitFor`), and deterministic `FakeClock` (`AdvanceClock`).
 
-### `v0.3` — Rich Graphics, Grid & Editor Engine
-- Active terminal capability probing (`DECRQM`, `OSC 11` auto dark/light theme).
-- Unified `Canvas` graphics: Half-Block RGBA framebuffer + Kitty Graphics Protocol + Sixel fallback.
-- CSS Grid layout + `PositionSticky` + spatial directional focus navigation.
-- Piece-Table text engine for `TextArea` / `CodeEditor` (selection, find/replace, soft-wrap, multi-cursor, curly diagnostic underlines).
+### `v0.3` — Rich Graphics, Grid & Editor Engine *(Current Milestone — Complete)*
+- Active terminal capability probing (`term/probe.go`, `term/parser.go`, `runtime/engine.go`): single-reader DA1-fenced startup queries (`DECRQM 2026/2031`, `OSC 11`, `CSI ? u`, `XTVERSION`, `CSI 16 t`, `KittyGraphics`, `DA1`), live DEC Mode 2031 dark/light notifications, `WithAutoTheme`, and 2-byte Alt-key escape disambiguation.
+- Unified `Canvas` graphics (`term/graphics.go`, `term/kitty.go`, `term/sixel.go`, `ui/graphics.go`): `PixelBuffer` with 2D raster primitives & box/bilinear scaling, 4 sub-cell software blitters (`HalfBlock`, `Quadrant`, `Sextant`, `Braille`), Kitty Graphics Protocol & median-cut RLE DEC Sixel encoders with frame-diffed placement caching and automatic Portal/tooltip occlusion demotion, plus `matrix.PixelCanvas` and `ui.Image`.
+- CSS Grid layout, `PositionSticky` & spatial focus (`style/grid.go`, `layout/grid.go`, `layout/sticky.go`, `runtime/focus.go`): 2D track sizing (`fr`, `minmax()`, `Repeat`, `ColSpan`/`RowSpan`, sparse/dense `GridAutoFlow`), scroll-pinned sticky headers/columns with containing-block push-out & stacking elevation, and geometric W3C spatial focus navigation (`MoveFocus` + optional `WithSpatialNavigation()`).
+- Piece-Table text engine (`ui/editor`): O(log P) Red-Black Tree Piece-Table (~79 ns/op inserts on 10MB+ files), multi-cursor (`Ctrl+D`, `Ctrl+Alt+Up/Down`), selections, grouped delta undo/redo, lazy soft-wrap, inline literal/regex Find & Replace, gutter marks (signs + git diff), pluggable `Highlighter` (+ Go/JSON), native curly diagnostic underlines (`SGR 4:3` + `58:2`), `editor.CodeEditor`, and Piece-Table-backed `ui.TextArea`.
 
 ### `v0.5` — Enterprise Scale & DevTools Pro
 - Variable-height `VirtualList` & `VirtualTable` (draggable column resize/reorder, pinned columns, inline editing).
