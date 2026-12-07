@@ -74,7 +74,7 @@ func (r rowSnapshot) regionName() string {
 // and off-UI high-frequency mutations without blocking frame rendering.
 type dataset struct {
 	meta       []rowMeta
-	metrics    []atomic.Uint64
+	metrics    []uint64
 	mutations  atomic.Uint64
 	rngState   uint64
 	randomSeed uint64
@@ -118,7 +118,7 @@ func nextXor64(s uint64) uint64 {
 func newDataset(n int) *dataset {
 	ds := &dataset{
 		meta:       make([]rowMeta, n),
-		metrics:    make([]atomic.Uint64, n),
+		metrics:    make([]uint64, n),
 		rngState:   0x9E3779B97F4A7C15,
 		randomSeed: 0x3C6EF372FE94F82B,
 	}
@@ -155,7 +155,7 @@ func newDataset(n int) *dataset {
 			req = 200 + int(r>>28)%9000
 		}
 		mem := 128 + int((r>>40)%3968)
-		ds.metrics[i].Store(packMetrics(st, cpu, mem, lat, req, 0))
+		ds.metrics[i] = packMetrics(st, cpu, mem, lat, req, 0)
 	}
 	return ds
 }
@@ -166,7 +166,7 @@ func (ds *dataset) len() int {
 
 func (ds *dataset) rowAt(idx int) rowSnapshot {
 	m := ds.meta[idx]
-	st, cpu, mem, lat, req, ep := unpackMetrics(ds.metrics[idx].Load())
+	st, cpu, mem, lat, req, ep := unpackMetrics(atomic.LoadUint64(&ds.metrics[idx]))
 	return rowSnapshot{
 		id:         idx + 1,
 		serviceIdx: m.serviceIdx,
@@ -181,7 +181,7 @@ func (ds *dataset) rowAt(idx int) rowSnapshot {
 }
 
 func (ds *dataset) mutateRow(idx int, epoch uint8) {
-	v := ds.metrics[idx].Load()
+	v := atomic.LoadUint64(&ds.metrics[idx])
 	st, cpu, mem, lat, req, _ := unpackMetrics(v)
 	r := nextXor64(ds.rngState ^ uint64(idx+1))
 	ds.rngState = r
@@ -204,7 +204,7 @@ func (ds *dataset) mutateRow(idx int, epoch uint8) {
 		st = 0
 	}
 
-	ds.metrics[idx].Store(packMetrics(st, cpu, mem, lat, req, epoch))
+	atomic.StoreUint64(&ds.metrics[idx], packMetrics(st, cpu, mem, lat, req, epoch))
 }
 
 func gcd(a, b int) int {
@@ -316,16 +316,48 @@ func compileTokens(query string) []tokenMatcher {
 		m.fastOnly = m.svcMask != 0 || m.regMask != 0 || m.statMask != 0
 		matchers[ti] = m
 	}
+	// Evaluate immutable metadata-only matchers first so non-matching rows skip
+	// atomic metric loads and fallback string formatting.
+	for i := 1; i < len(matchers); i++ {
+		cur := matchers[i]
+		curRank := matcherRank(cur)
+		j := i - 1
+		for j >= 0 && matcherRank(matchers[j]) > curRank {
+			matchers[j+1] = matchers[j]
+			j--
+		}
+		matchers[j+1] = cur
+	}
 	return matchers
 }
 
-func (ds *dataset) matchRow(idx int, st uint8, matchers []tokenMatcher) bool {
+func matcherRank(m tokenMatcher) int {
+	if m.fastOnly && m.statMask == 0 {
+		return 0
+	}
+	if m.fastOnly {
+		return 1
+	}
+	return 2
+}
+
+func (ds *dataset) matchRow(idx int, matchers []tokenMatcher) bool {
 	meta := ds.meta[idx]
+	statusLoaded := false
+	var st uint8
 	for _, m := range matchers {
 		if (m.svcMask&(1<<meta.serviceIdx)) != 0 ||
-			(m.regMask&(1<<meta.regionIdx)) != 0 ||
-			(m.statMask&(1<<st)) != 0 {
+			(m.regMask&(1<<meta.regionIdx)) != 0 {
 			continue
+		}
+		if m.statMask != 0 {
+			if !statusLoaded {
+				st = uint8(atomic.LoadUint64(&ds.metrics[idx]) & 0x3)
+				statusLoaded = true
+			}
+			if (m.statMask & (1 << st)) != 0 {
+				continue
+			}
 		}
 		if m.fastOnly {
 			return false
@@ -354,6 +386,9 @@ func (ds *dataset) queryAndSort(ctx context.Context, query, sortKey string, sort
 	if len(matchers) == 0 && sortKey == "id" && !sortDesc {
 		return nil, 0, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 
 	var idxs []int
 	if len(matchers) == 0 {
@@ -362,15 +397,14 @@ func (ds *dataset) queryAndSort(ctx context.Context, query, sortKey string, sort
 			idxs[i] = i
 		}
 	} else {
-		idxs = make([]int, 0, 65536)
+		idxs = make([]int, 0, 1024)
 		for i := range n {
-			if (i & 0x3FFF) == 0 {
+			if (i & 0xFFF) == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, 0, err
 				}
 			}
-			st := uint8(ds.metrics[i].Load() & 0x3)
-			if ds.matchRow(i, st, matchers) {
+			if ds.matchRow(i, matchers) {
 				idxs = append(idxs, i)
 			}
 		}
@@ -403,23 +437,23 @@ func (ds *dataset) sortIndices(idxs []int, sortKey string, desc bool) {
 		})
 	case "status":
 		countingSortByBucket(idxs, len(statusNames), desc, func(row int) int {
-			return int(ds.metrics[row].Load() & 0x3)
+			return int(atomic.LoadUint64(&ds.metrics[row]) & 0x3)
 		})
 	case "cpu":
 		countingSortByBucket(idxs, 1001, desc, func(row int) int {
-			return int((ds.metrics[row].Load() >> 2) & 0x3FF)
+			return int((atomic.LoadUint64(&ds.metrics[row]) >> 2) & 0x3FF)
 		})
 	case "mem":
 		countingSortByBucket(idxs, 8192, desc, func(row int) int {
-			return int((ds.metrics[row].Load() >> 12) & 0x1FFF)
+			return int((atomic.LoadUint64(&ds.metrics[row]) >> 12) & 0x1FFF)
 		})
 	case "lat":
 		countingSortByBucket(idxs, 5001, desc, func(row int) int {
-			return int((ds.metrics[row].Load() >> 25) & 0x1FFF)
+			return int((atomic.LoadUint64(&ds.metrics[row]) >> 25) & 0x1FFF)
 		})
 	case "req":
 		radixSort18(idxs, desc, func(row int) int {
-			return int((ds.metrics[row].Load() >> 38) & 0x3FFFF)
+			return int((atomic.LoadUint64(&ds.metrics[row]) >> 38) & 0x3FFFF)
 		})
 	}
 }

@@ -31,6 +31,8 @@ const (
 	KindPortal
 	KindErrorBoundary
 	KindSuspense
+	KindOffscreen
+	KindStrictMode
 )
 
 // HostProps carries all properties for intrinsic host elements (box, text, canvas).
@@ -124,6 +126,19 @@ type SuspenseProps struct {
 	Fallback Node
 }
 
+// ActivityMode controls whether an Activity / Offscreen boundary is visible or hidden.
+type ActivityMode uint8
+
+const (
+	ActivityVisible ActivityMode = iota
+	ActivityHidden
+)
+
+// ActivityProps configures an Activity / Offscreen Fiber boundary.
+type ActivityProps struct {
+	Mode ActivityMode
+}
+
 // Host element constructors.
 
 func Box(props HostProps, children ...Node) *Element {
@@ -208,6 +223,34 @@ func Suspense(fallback Node, children ...Node) *Element {
 		TypeID:   "suspense",
 		Name:     "Suspense",
 		Props:    SuspenseProps{Fallback: fallback},
+		Children: flattenChildren(children),
+	}
+}
+
+// Activity renders children visibly or hides them offscreen while preserving
+// component Fiber instances, Hook state, and scroll offsets, suspending effects while hidden.
+func Activity(mode ActivityMode, children ...Node) *Element {
+	return &Element{
+		Kind:     KindOffscreen,
+		TypeID:   "activity",
+		Name:     "Activity",
+		Props:    ActivityProps{Mode: mode},
+		Children: flattenChildren(children),
+	}
+}
+
+// Offscreen is an alias for Activity.
+func Offscreen(mode ActivityMode, children ...Node) *Element {
+	return Activity(mode, children...)
+}
+
+// StrictMode enables development correctness checks (double-invoking pure render functions
+// and running mount -> cleanup -> remount effect verification) for its subtree.
+func StrictMode(children ...Node) *Element {
+	return &Element{
+		Kind:     KindStrictMode,
+		TypeID:   "strict-mode",
+		Name:     "StrictMode",
 		Children: flattenChildren(children),
 	}
 }

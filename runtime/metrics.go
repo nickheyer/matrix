@@ -29,6 +29,31 @@ type FrameSample struct {
 	Interrupted   bool
 }
 
+// FlameNode is a lightweight, JSON-serializable snapshot of a Fiber node's timing for Commit Flamegraphs.
+type FlameNode struct {
+	ID          uint64       `json:"id"`
+	Name        string       `json:"name"`
+	SelfTime    int64        `json:"self_ns"`
+	TreeTime    int64        `json:"tree_ns"`
+	RenderCount uint64       `json:"renders"`
+	DidRender   bool         `json:"did_render,omitempty"`
+	Hidden      bool         `json:"hidden,omitempty"`
+	Children    []*FlameNode `json:"children,omitempty"`
+}
+
+// CommitRecord captures timing and Fiber flamegraph data for one committed render pass.
+type CommitRecord struct {
+	Seq          uint64     `json:"seq"`
+	Timestamp    time.Time  `json:"timestamp"`
+	Total        int64      `json:"total_ns"`
+	Reconcile    int64      `json:"reconcile_ns"`
+	Commit       int64      `json:"commit_ns"`
+	Lanes        uint32     `json:"lanes"`
+	UnitsWorked  int        `json:"units"`
+	FibersBailed int        `json:"bailed"`
+	Root         *FlameNode `json:"root,omitempty"`
+}
+
 // MetricsSnapshot is an immutable snapshot of live engine telemetry for DevTools.
 type MetricsSnapshot struct {
 	FrameCount     uint64
@@ -37,6 +62,7 @@ type MetricsSnapshot struct {
 	P99FrameTime   time.Duration
 	LastFrame      FrameSample
 	History        []FrameSample
+	Commits        []CommitRecord
 	SlowRenders    []fiber.SlowRenderRecord
 	Goroutines     int
 	HeapAllocBytes uint64
@@ -52,7 +78,101 @@ type Metrics struct {
 	frameCount     uint64
 	interruptCount uint64
 	slowLog        []fiber.SlowRenderRecord
+	commitRing     [32]CommitRecord
+	commitHead     int
+	commitCount    int
+	commitSeq      uint64
 	heapSample     [1]rtmetrics.Sample
+}
+
+// RecordCommit appends a per-commit Fiber flamegraph record into the bounded commit ring.
+func (m *Metrics) RecordCommit(rec CommitRecord) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.commitSeq++
+	rec.Seq = m.commitSeq
+	m.commitRing[m.commitHead] = rec
+	m.commitHead = (m.commitHead + 1) % len(m.commitRing)
+	if m.commitCount < len(m.commitRing) {
+		m.commitCount++
+	}
+}
+
+// BuildFlameTree converts a FiberSnapshot into a compact component-level FlameNode tree,
+// stripping DevTools' own Portal subtree and collapsing raw host Box/Text/Fragment wrappers
+// so the Commit Flamegraph surfaces real components & boundaries cleanly.
+// Returns (root, appRendered) where appRendered is true iff at least one non-DevTools fiber rendered.
+func BuildFlameTree(s *fiber.FiberSnapshot) (*FlameNode, bool) {
+	if s == nil {
+		return nil, false
+	}
+	var collect func(n *fiber.FiberSnapshot) ([]*FlameNode, bool)
+	collect = func(n *fiber.FiberSnapshot) ([]*FlameNode, bool) {
+		if n == nil {
+			return nil, false
+		}
+		// Exclude the in-process DevTools Portal subtree completely so DevTools never profiles itself!
+		if n.Tag == fiber.Portal && len(n.Children) > 0 && n.Children[0] != nil &&
+			(n.Children[0].Name == "devtools.devToolsComponent" || n.Children[0].Name == "devToolsComponent") {
+			return nil, false
+		}
+
+		// Collect component children (flattening transparent HostBox/HostText/HostCanvas/Fragment wrappers).
+		var kids []*FlameNode
+		anyChildRendered := false
+		for _, ch := range n.Children {
+			ck, cr := collect(ch)
+			if cr {
+				anyChildRendered = true
+			}
+			kids = append(kids, ck...)
+		}
+
+		keep := n.Tag == fiber.HostRoot ||
+			n.Tag == fiber.FunctionComponent ||
+			n.Tag == fiber.MemoComponent ||
+			n.Tag == fiber.OffscreenComponent ||
+			n.Tag == fiber.Suspense ||
+			n.Tag == fiber.ErrorBoundary ||
+			n.Tag == fiber.Portal
+
+		if !keep {
+			return kids, anyChildRendered
+		}
+
+		selfNS := int64(0)
+		if n.DidRender && !n.Hidden {
+			selfNS = int64(n.ActualDuration)
+		}
+		treeNS := selfNS
+		for _, k := range kids {
+			treeNS += k.TreeTime
+		}
+		didRender := n.DidRender || anyChildRendered
+		if n.Tag == fiber.OffscreenComponent && n.Hidden {
+			// Hidden Activity boundaries do not render visible UI during visible commits.
+			selfNS = 0
+			treeNS = 0
+			didRender = false
+		}
+		fn := &FlameNode{
+			ID:          n.ID,
+			Name:        n.Name,
+			SelfTime:    selfNS,
+			TreeTime:    treeNS,
+			RenderCount: n.RenderCount,
+			DidRender:   didRender,
+			Hidden:      n.Hidden,
+			Children:    kids,
+		}
+		return []*FlameNode{fn}, didRender
+	}
+
+	nodes, anyRendered := collect(s)
+	if len(nodes) == 0 {
+		return nil, false
+	}
+	return nodes[0], anyRendered
 }
 
 // Record stores a completed frame sample and any slow component warnings.
@@ -118,6 +238,14 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	if len(m.slowLog) > 0 {
 		snap.SlowRenders = make([]fiber.SlowRenderRecord, len(m.slowLog))
 		copy(snap.SlowRenders, m.slowLog)
+	}
+	if m.commitCount > 0 {
+		commits := make([]CommitRecord, m.commitCount)
+		cStart := (m.commitHead - m.commitCount + len(m.commitRing)) % len(m.commitRing)
+		for i := 0; i < m.commitCount; i++ {
+			commits[i] = m.commitRing[(cStart+i)%len(m.commitRing)]
+		}
+		snap.Commits = commits
 	}
 	return snap
 }

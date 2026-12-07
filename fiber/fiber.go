@@ -25,6 +25,16 @@ const (
 	Portal
 	ErrorBoundary
 	Suspense
+	OffscreenComponent
+	StrictMode
+)
+
+// FiberMode is a bitmask of behavioral flags inherited down a Fiber subtree.
+type FiberMode uint8
+
+const (
+	ModeNone   FiberMode = 0
+	ModeStrict FiberMode = 1 << 0
 )
 
 // Fiber is a single unit of work in the double-buffered Virtual DOM tree (ReactFiber.js).
@@ -60,10 +70,12 @@ type Fiber struct {
 	Effects   []*effect
 	Deletions []*Fiber
 
-	// ErrorBoundary / Suspense state
+	// ErrorBoundary / Suspense / Activity state
 	CapturedError error
 	CapturedStack string
 	Suspended     bool
+	Hidden        bool
+	Mode          FiberMode
 
 	// Scheduling Lanes
 	Lanes               Lanes
@@ -78,6 +90,7 @@ type Fiber struct {
 	ActualDuration   time.Duration
 	TreeBaseDuration time.Duration
 	RenderCount      uint64
+	LastCommitSeq    uint64
 }
 
 // newFiber creates a fresh Fiber node.
@@ -114,6 +127,10 @@ func createFiberFromElement(el *vdom.Element, lanes Lanes) *Fiber {
 		tag = ErrorBoundary
 	case vdom.KindSuspense:
 		tag = Suspense
+	case vdom.KindOffscreen:
+		tag = OffscreenComponent
+	case vdom.KindStrictMode:
+		tag = StrictMode
 	}
 	f := newFiber(tag, el.Props, el.Key)
 	f.TypeID = el.TypeID
@@ -165,11 +182,21 @@ func createWorkInProgress(current *Fiber, pendingProps any) *Fiber {
 	wip.CapturedError = current.CapturedError
 	wip.CapturedStack = current.CapturedStack
 	wip.Suspended = current.Suspended
+	wip.Hidden = current.Hidden
+	wip.Mode = current.Mode
 	wip.Index = current.Index
 	wip.RenderCount = current.RenderCount
 	wip.ActualDuration = current.ActualDuration
 	wip.TreeBaseDuration = current.TreeBaseDuration
+	wip.LastCommitSeq = current.LastCommitSeq
 	return wip
+}
+
+// HookSnapshot captures a read-only representation of a single Hook slot for DevTools inspection.
+type HookSnapshot struct {
+	Index int
+	Kind  string
+	Value string
 }
 
 // FiberSnapshot is a lightweight, thread-safe snapshot of a Fiber tree node for DevTools inspection.
@@ -178,7 +205,11 @@ type FiberSnapshot struct {
 	Name             string
 	Key              string
 	Tag              WorkTag
+	Hidden           bool
+	Strict           bool
+	DidRender        bool
 	HookCount        int
+	Hooks            []HookSnapshot
 	RenderCount      uint64
 	ActualDuration   time.Duration
 	TreeBaseDuration time.Duration
@@ -188,30 +219,49 @@ type FiberSnapshot struct {
 
 // SnapshotTree builds a read-only inspection tree from a committed Fiber root.
 func SnapshotTree(root *Fiber) *FiberSnapshot {
+	return snapshotTreeWithSeq(root, 0)
+}
+
+func snapshotTreeWithSeq(root *Fiber, commitSeq uint64) *FiberSnapshot {
 	if root == nil {
 		return nil
 	}
+	var hookSnaps []HookSnapshot
 	hooks := 0
 	for h := root.MemoizedState; h != nil; h = h.next {
+		hookSnaps = append(hookSnaps, HookSnapshot{
+			Index: hooks,
+			Kind:  h.kind.String(),
+			Value: formatHookValue(h),
+		})
 		hooks++
 	}
 	var hostNode *layout.Node
 	if hn, ok := root.StateNode.(*layout.Node); ok {
 		hostNode = hn
 	}
+	didRender := commitSeq > 0 && root.LastCommitSeq == commitSeq
+	actualDur := root.ActualDuration
+	if commitSeq > 0 && !didRender {
+		actualDur = 0
+	}
 	snap := &FiberSnapshot{
 		ID:               root.ID,
 		Name:             root.Name,
 		Key:              root.Key,
 		Tag:              root.Tag,
+		Hidden:           root.Hidden,
+		Strict:           root.Mode&ModeStrict != 0,
+		DidRender:        didRender,
 		HookCount:        hooks,
+		Hooks:            hookSnaps,
 		RenderCount:      root.RenderCount,
-		ActualDuration:   root.ActualDuration,
+		ActualDuration:   actualDur,
 		TreeBaseDuration: root.TreeBaseDuration,
 		Rect:             hostNode,
 	}
 	for ch := root.Child; ch != nil; ch = ch.Sibling {
-		snap.Children = append(snap.Children, SnapshotTree(ch))
+		snap.Children = append(snap.Children, snapshotTreeWithSeq(ch, commitSeq))
 	}
 	return snap
 }

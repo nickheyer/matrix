@@ -24,6 +24,8 @@ type (
 	HostProps          = vdom.HostProps
 	PortalProps        = vdom.PortalProps
 	ErrorBoundaryProps = vdom.ErrorBoundaryProps
+	ActivityMode       = vdom.ActivityMode
+	ActivityProps      = vdom.ActivityProps
 	ContextKey[T any]  = vdom.ContextKey[T]
 
 	Ctx               = fiber.Ctx
@@ -101,6 +103,12 @@ func PixelBufferFromImage(img image.Image) *PixelBuffer {
 	return term.PixelBufferFromImage(img)
 }
 
+// ActivityMode constants for Activity / Offscreen Fiber boundaries.
+const (
+	ActivityVisible = vdom.ActivityVisible
+	ActivityHidden  = vdom.ActivityHidden
+)
+
 // FocusDirection constants for spatial directional focus navigation (MoveFocus).
 const (
 	FocusUp    = fiber.FocusUp
@@ -157,12 +165,21 @@ func WithoutSyncOutput() Option               { return func(o *Options) { o.Sync
 func WithoutProbe() Option                    { return func(o *Options) { o.DisableProbe = true } }
 func WithProbeTimeout(d time.Duration) Option { return func(o *Options) { o.ProbeTimeout = d } }
 func WithSpatialNavigation() Option           { return func(o *Options) { o.SpatialNavigation = true } }
+func WithStrictMode() Option                  { return func(o *Options) { o.StrictMode = true } }
 func WithoutDevTools() Option                 { return func(o *Options) { o.EnableDevTools = false } }
 func WithoutOverflowTooltips() Option         { return func(o *Options) { o.DisableOverflowTooltips = true } }
 func WithDevTools(fn DevToolsFactory) Option {
 	return func(o *Options) {
 		o.EnableDevTools = true
 		o.DevToolsFactory = fn
+	}
+}
+
+// WithDevToolsSocket configures a Unix domain socket path for remote out-of-process DevTools attach.
+func WithDevToolsSocket(sockPath string) Option {
+	return func(o *Options) {
+		o.EnableDevTools = true
+		o.DevToolsSock = sockPath
 	}
 }
 
@@ -319,6 +336,23 @@ func ErrorBoundary(props ErrorBoundaryProps, children ...Node) *Element {
 // Suspense shows fallback while any descendant UseResource is pending.
 func Suspense(fallback Node, children ...Node) *Element {
 	return vdom.Suspense(fallback, children...)
+}
+
+// Activity renders children visibly or hides them offscreen while preserving
+// component Fiber state, Hook values, and scroll offsets cleanly.
+func Activity(mode ActivityMode, children ...Node) *Element {
+	return vdom.Activity(mode, children...)
+}
+
+// Offscreen is an alias for Activity.
+func Offscreen(mode ActivityMode, children ...Node) *Element {
+	return vdom.Offscreen(mode, children...)
+}
+
+// StrictMode enables React StrictMode dev checks (double-invoking pure render functions
+// and running mount -> cleanup -> remount effect verification) for its subtree.
+func StrictMode(children ...Node) *Element {
+	return vdom.StrictMode(children...)
 }
 
 // --- React & TUI Hooks ---

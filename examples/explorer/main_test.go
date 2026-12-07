@@ -231,3 +231,81 @@ func TestExplorerSwitchFromScrolledTallFileToShortFileStartsAtTop(t *testing.T) 
 		t.Fatalf("expected b_short.txt to open scrolled at top (SHORT_ROW_01 visible):\n%s", scr)
 	}
 }
+
+func TestExplorerActivityTabsPreserveScrollAndContextMenuPopoverCombobox(t *testing.T) {
+	root := t.TempDir()
+	var tall strings.Builder
+	for i := 1; i <= 160; i++ {
+		fmt.Fprintf(&tall, "TALL_ROW_%03d := %d\n", i, i)
+	}
+	tallPath := filepath.Join(root, "a_tall.go")
+	shortPath := filepath.Join(root, "b_short.txt")
+	if err := os.WriteFile(tallPath, []byte(tall.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shortPath, []byte("SHORT_ONE\nSHORT_TWO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run under StrictMode to verify double-render & effect remount cleanliness end-to-end!
+	h, err := testutil.NewWithOptions(App(root, tallPath), 100, 24, matrix.WithStrictMode())
+	if err != nil {
+		t.Fatalf("testutil.NewWithOptions failed: %v", err)
+	}
+	defer h.Close()
+
+	// Scroll a_tall.go far down so TALL_ROW_001 is offscreen and TALL_ROW_045 is visible.
+	ed := h.FindByTestID("code-editor")
+	if ed == nil {
+		t.Fatal("expected code-editor node")
+	}
+	for i := 0; i < 40; i++ {
+		h.WheelDown(ed.Rect.X+5, ed.Rect.Y+4)
+	}
+	if strings.Contains(h.ScreenText(), "TALL_ROW_001") {
+		t.Fatalf("expected a_tall.go scrolled past row 1")
+	}
+
+	// Open b_short.txt in a second Activity tab; a_tall.go stays mounted offscreen!
+	h.ClickText("b_short.txt")
+	if !h.Contains("SHORT_ONE") || h.FindByTestID("explorer-tabs") == nil {
+		t.Fatalf("expected second tab b_short.txt open with tab bar:\n%s", h.ScreenText())
+	}
+
+	// Click back to a_tall.go tab -> Activity must restore exact scrolled position (NOT reset to row 1!).
+	if !h.ClickTestID("tab-a_tall.go") {
+		t.Fatalf("failed to click tab-a_tall.go")
+	}
+	if strings.Contains(h.ScreenText(), "TALL_ROW_001") || !strings.Contains(h.ScreenText(), "TALL_ROW_") {
+		t.Fatalf("expected Activity tab to preserve scrolled viewport in a_tall.go:\n%s", h.ScreenText())
+	}
+
+	// Right-click b_short.txt in tree -> ContextMenu -> select File Info… -> anchored Popover opens!
+	shortNode := h.FindByText("b_short.txt")
+	if shortNode == nil {
+		t.Fatal("expected b_short.txt in file tree")
+	}
+	h.Engine().InjectEvent(term.MouseEvent{X: shortNode.Rect.X + 1, Y: shortNode.Rect.Y, Button: term.MouseRight, Action: term.MousePress})
+	h.Flush()
+	if !h.Contains("File Info…") || !h.Contains("Copy Relative Path") {
+		t.Fatalf("expected right-click ContextMenu on file entry:\n%s", h.ScreenText())
+	}
+	// Down once from "Open in Tab" to "File Info…" and press Enter.
+	h.Press(term.KeyDown)
+	h.Press(term.KeyEnter)
+	if !h.Contains("preserved via Activity") {
+		t.Fatalf("expected File Info Popover after ContextMenu selection:\n%s", h.ScreenText())
+	}
+	h.Press(term.KeyEscape)
+
+	// Open Quick Open Combobox with Ctrl+P and fuzzy-jump back to a_tall.go!
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'p', Mod: term.ModCtrl})
+	if !h.Contains("Quick Open File") {
+		t.Fatalf("expected Quick Open Combobox modal:\n%s", h.ScreenText())
+	}
+	h.Type("tall")
+	h.Press(term.KeyEnter)
+	if strings.Contains(h.ScreenText(), "Quick Open File") || !strings.Contains(h.ScreenText(), "TALL_ROW_") {
+		t.Fatalf("expected Combobox jump to reveal a_tall.go:\n%s", h.ScreenText())
+	}
+}

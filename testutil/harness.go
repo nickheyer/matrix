@@ -242,7 +242,7 @@ func (h *Harness) Close() {
 }
 
 func findTestIDInSnap(s *fiber.FiberSnapshot, id string) *layout.Node {
-	if s == nil {
+	if s == nil || s.Hidden {
 		return nil
 	}
 	if s.Rect != nil && s.Rect.TestID == id {
@@ -257,7 +257,7 @@ func findTestIDInSnap(s *fiber.FiberSnapshot, id string) *layout.Node {
 }
 
 func findAllTestIDInSnap(s *fiber.FiberSnapshot, id string, out *[]*layout.Node) {
-	if s == nil {
+	if s == nil || s.Hidden {
 		return
 	}
 	if s.Rect != nil && s.Rect.TestID == id {
@@ -269,7 +269,7 @@ func findAllTestIDInSnap(s *fiber.FiberSnapshot, id string, out *[]*layout.Node)
 }
 
 func findTextInSnap(s *fiber.FiberSnapshot, substr string) *layout.Node {
-	if s == nil {
+	if s == nil || s.Hidden {
 		return nil
 	}
 	if s.Rect != nil && s.Rect.Kind == layout.KindText && strings.Contains(s.Rect.Text, substr) {

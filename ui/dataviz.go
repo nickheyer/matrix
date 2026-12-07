@@ -69,6 +69,9 @@ func sparklineComponent(c *matrix.Ctx, p SparklineProps) matrix.Node {
 			}
 			fg := from.Lerp(to, t)
 			levels := norm * float64(r.H*8)
+			if v > 0 && levels < 1 {
+				levels = 1
+			}
 			for row := 0; row < r.H; row++ {
 				y := r.Y + r.H - 1 - row
 				cellLevel := levels - float64(row*8)

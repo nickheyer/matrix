@@ -51,6 +51,8 @@ type loadedFile struct {
 	relPath   string
 	kind      fileKind
 	size      int64
+	mode      os.FileMode
+	modTime   time.Time
 	doc       *editor.Document
 	savedVer  uint64
 	pixels    *term.PixelBuffer
@@ -59,6 +61,12 @@ type loadedFile struct {
 	imgH      int
 	rawSample []byte
 	errMsg    string
+}
+
+type ctxMenuState struct {
+	open  bool
+	x, y  int
+	entry treeEntry
 }
 
 type explorerProps struct {
@@ -90,6 +98,8 @@ func parseGraphicsFlag(v string) (matrix.GraphicsMode, error) {
 
 func main() {
 	graphicsFlag := flag.String("graphics", "auto", "image graphics protocol: auto, kitty, sixel, halfblock, quadrant, sextant, braille")
+	strictFlag := flag.Bool("strict", false, "enable React StrictMode double-render & effect remount checks")
+	sockFlag := flag.String("devtools-sock", "", "expose remote DevTools Pro Unix domain socket at this path")
 	flag.Parse()
 
 	mode, err := parseGraphicsFlag(*graphicsFlag)
@@ -104,14 +114,25 @@ func main() {
 	}
 	rootDir, initialFile := resolveStartTarget(target)
 
+	opts := []matrix.Option{
+		matrix.WithTitle("Matrix Explorer — " + filepath.Base(rootDir)),
+		matrix.WithAutoTheme(nil, nil),
+		matrix.WithSpatialNavigation(),
+	}
+	if *strictFlag {
+		opts = append(opts, matrix.WithStrictMode())
+	}
+	if *sockFlag != "" {
+		opts = append(opts, devtools.WithUnixSocket(*sockFlag))
+	} else {
+		opts = append(opts, devtools.Option())
+	}
+
 	err = matrix.RunWith(
 		func(c *matrix.Ctx) matrix.Node {
 			return appWithGraphics(rootDir, initialFile, mode)(c)
 		},
-		matrix.WithTitle("Matrix Explorer — "+filepath.Base(rootDir)),
-		matrix.WithAutoTheme(nil, nil),
-		matrix.WithSpatialNavigation(),
-		devtools.Option(),
+		opts...,
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "explorer error: %v\n", err)
@@ -149,20 +170,41 @@ func appWithGraphics(rootDir, initialFile string, mode matrix.GraphicsMode) func
 func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	app := matrix.UseApp(c)
+	clip := matrix.UseClipboard(c)
 	caps := app.Capabilities()
 
 	expanded, setExpanded := matrix.UseState(c, map[string]bool{props.rootDir: true})
 	treeVer, setTreeVer := matrix.UseState(c, 0)
 	selectedPath, setSelectedPath := matrix.UseState(c, props.initialFile)
-	active, setActive := matrix.UseState(c, loadedFile{kind: kindNone})
-	cursorLine, setCursorLine := matrix.UseState(c, 0)
-	cursorCol, setCursorCol := matrix.UseState(c, 0)
-	docDirty, setDocDirty := matrix.UseState(c, false)
+	// Keep multiple open files mounted inside matrix.Activity boundaries so switching tabs
+	// preserves each CodeEditor's live Fiber state, scroll position, cursor, and unsaved edits!
+	openTabs, setOpenTabs := matrix.UseState(c, []loadedFile{})
+	activePath, setActivePath := matrix.UseState(c, "")
+	cursorByPath, setCursorByPath := matrix.UseState(c, map[string][2]int{})
+	_, setDirtyVer := matrix.UseStateFunc(c, 0)
 	softWrap, setSoftWrap := matrix.UseState(c, false)
 	useKitty, setUseKitty := matrix.UseState(c, true)
 	imgFit, setImgFit := matrix.UseState(c, ui.FitContain)
 	splitRatio, setSplitRatio := matrix.UseState(c, 0.27)
 	statusMsg, setStatusMsg := matrix.UseState(c, "")
+	ctxMenu, setCtxMenu := matrix.UseState(c, ctxMenuState{})
+	infoOpen, setInfoOpen := matrix.UseState(c, false)
+	infoAnchor, setInfoAnchor := matrix.UseState(c, term.Rect{X: 30, Y: 2, W: 1, H: 1})
+	quickOpen, setQuickOpen := matrix.UseState(c, false)
+
+	var active loadedFile
+	for _, f := range openTabs {
+		if f.path == activePath {
+			active = f
+			break
+		}
+	}
+	isFileDirty := func(f loadedFile) bool {
+		return f.kind == kindText && f.doc != nil && f.doc.Version() != f.savedVer
+	}
+	docDirty := isFileDirty(active)
+	curPos := cursorByPath[active.path]
+	cursorLine, cursorCol := curPos[0], curPos[1]
 
 	statusTimerRef := matrix.UseRef[matrix.Cleanup](c, nil)
 	flashStatus := func(msg string) {
@@ -186,13 +228,60 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 	}, matrix.OnMount)
 
 	openFile := func(fullPath string) {
-		f := loadFile(props.rootDir, fullPath)
-		setActive(f)
 		setSelectedPath(fullPath)
-		setCursorLine(0)
-		setCursorCol(0)
-		setDocDirty(false)
 		setStatusMsg("")
+		for _, existing := range openTabs {
+			if existing.path == fullPath {
+				// Already open in a hidden Activity tab: reveal it immediately with preserved state!
+				setActivePath(fullPath)
+				return
+			}
+		}
+		f := loadFile(props.rootDir, fullPath)
+		next := make([]loadedFile, len(openTabs), len(openTabs)+1)
+		copy(next, openTabs)
+		if len(next) >= 8 {
+			// Evict oldest clean non-active tab to keep memory bounded.
+			evict := -1
+			for i, tab := range next {
+				if tab.path != activePath && !isFileDirty(tab) {
+					evict = i
+					break
+				}
+			}
+			if evict >= 0 {
+				next = append(next[:evict], next[evict+1:]...)
+			}
+		}
+		next = append(next, f)
+		setOpenTabs(next)
+		setActivePath(f.path)
+	}
+
+	closeTab := func(path string) {
+		idx := -1
+		for i, tab := range openTabs {
+			if tab.path == path {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return
+		}
+		next := make([]loadedFile, 0, len(openTabs)-1)
+		next = append(next, openTabs[:idx]...)
+		next = append(next, openTabs[idx+1:]...)
+		setOpenTabs(next)
+		if activePath == path {
+			if len(next) == 0 {
+				setActivePath("")
+			} else {
+				nextIdx := min(idx, len(next)-1)
+				setActivePath(next[nextIdx].path)
+				setSelectedPath(next[nextIdx].path)
+			}
+		}
 	}
 
 	// Build flat visible tree rows lazily from expanded directories (memoized so drags, edits, and
@@ -252,11 +341,17 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 			flashStatus("Save failed: " + err.Error())
 			return
 		}
-		updated := active
-		updated.savedVer = active.doc.Version()
-		updated.size = int64(active.doc.Len())
-		setActive(updated)
-		setDocDirty(false)
+		next := make([]loadedFile, len(openTabs))
+		copy(next, openTabs)
+		for i := range next {
+			if next[i].path == active.path {
+				next[i].savedVer = active.doc.Version()
+				next[i].size = int64(active.doc.Len())
+				break
+			}
+		}
+		setOpenTabs(next)
+		setDirtyVer(func(v int) int { return v + 1 })
 		flashStatus("Saved")
 	}
 
@@ -276,6 +371,29 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 			ID: "pane-right", Keys: []string{"alt+right", "alt+l"}, Category: "Navigate",
 			Title: "Focus Editor", ShortLabel: "Editor", Priority: 79,
 			Run: func() { app.MoveFocus(matrix.FocusRight) },
+		},
+		keymap.Binding{
+			ID: "quick-open", Keys: []string{"ctrl+p"}, Category: "File",
+			Title: "Quick Open File", ShortLabel: "Quick Open", HideFromHints: true, Priority: 75,
+			Run: func() { setQuickOpen(!quickOpen) },
+		},
+		keymap.Binding{
+			ID: "file-info", Keys: []string{"ctrl+i"}, Category: "File",
+			Title: "File Info Popover", ShortLabel: "Info", HideFromHints: true, Priority: 70,
+			Run: func() {
+				if active.path != "" {
+					setInfoOpen(!infoOpen)
+				}
+			},
+		},
+		keymap.Binding{
+			ID: "close-tab", Keys: []string{"ctrl+w"}, Category: "File",
+			Title: "Close Active Tab", ShortLabel: "Close Tab", HideFromHints: true, Priority: 65,
+			Run: func() {
+				if len(openTabs) > 1 && active.path != "" {
+					closeTab(active.path)
+				}
+			},
 		},
 		keymap.Binding{
 			ID: "quit", Keys: []string{"ctrl+q"}, Category: "App",
@@ -422,6 +540,13 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 				matrix.HostProps{
 					Style: style.Style{BG: bg, Height: style.Cells(1), Padding: style.PadXY(1, 0), NoShrink: true},
 					Handlers: matrix.EventHandlers{
+						OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+							if ev.Button == term.MouseRight {
+								ev.StopPropagation()
+								setSelectedPath(e.path)
+								setCtxMenu(ctxMenuState{open: true, x: ev.X, y: ev.Y, entry: e})
+							}
+						},
 						OnClick: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
 							if e.isDir {
@@ -440,208 +565,221 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 		},
 	})
 
-	// --- Right Pane: Context-Aware Editor / Image Viewer / Binary Inspector ---
-	var rightPane matrix.Node
-	switch active.kind {
-	case kindImage:
-		// If terminal supports Kitty Graphics in auto mode, expose toggle: ON = Kitty, OFF = force Sixel (falls back cleanly if no Sixel).
-		reqMode := props.graphicsMode
-		if reqMode == matrix.GraphicsAuto && caps.KittyGraphics {
-			if useKitty {
-				reqMode = matrix.GraphicsKitty
-			} else {
-				reqMode = matrix.GraphicsSixel
+	// --- Right Pane: Activity-Preserved Multi-Tab Editor / Image Viewer / Binary Inspector ---
+	renderFileTab := func(tab loadedFile) matrix.Node {
+		tabCopy := tab
+		switch tabCopy.kind {
+		case kindImage:
+			reqMode := props.graphicsMode
+			if reqMode == matrix.GraphicsAuto && caps.KittyGraphics {
+				if useKitty {
+					reqMode = matrix.GraphicsKitty
+				} else {
+					reqMode = matrix.GraphicsSixel
+				}
 			}
-		}
-		resolved := term.ResolveGraphicsMode(reqMode, caps)
-		protoBadge := strings.ToUpper(resolved.String())
-		if props.graphicsMode == matrix.GraphicsAuto && caps.KittyGraphics && !useKitty && !caps.Sixel {
-			protoBadge = "HALFBLOCK (NO SIXEL)"
-		}
-
-		fitBtn := func(label string, target ui.ImageFit) matrix.Node {
-			variant := ui.VariantGhost
-			if imgFit == target {
-				variant = ui.VariantPrimary
+			resolved := term.ResolveGraphicsMode(reqMode, caps)
+			protoBadge := strings.ToUpper(resolved.String())
+			if props.graphicsMode == matrix.GraphicsAuto && caps.KittyGraphics && !useKitty && !caps.Sixel {
+				protoBadge = "HALFBLOCK (NO SIXEL)"
 			}
-			return ui.Button(ui.ButtonProps{
-				Label:   label,
-				Variant: variant,
-				OnClick: func() { setImgFit(target) },
-			})
-		}
 
-		var kittyToggle matrix.Node
-		if props.graphicsMode == matrix.GraphicsAuto && caps.KittyGraphics {
-			kittyToggle = ui.Toggle(ui.ToggleProps{
-				Label:    "Kitty",
-				Value:    useKitty,
-				TestID:   "kitty-toggle",
-				OnChange: setUseKitty,
-			})
-		}
+			fitBtn := func(label string, target ui.ImageFit) matrix.Node {
+				variant := ui.VariantGhost
+				if imgFit == target {
+					variant = ui.VariantPrimary
+				}
+				return ui.Button(ui.ButtonProps{
+					Label:   label,
+					Variant: variant,
+					OnClick: func() { setImgFit(target) },
+				})
+			}
 
-		toolbar := matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					BG:             th.SurfaceElevated,
-					Height:         style.Cells(1),
-					Padding:        style.PadXY(1, 0),
-					Gap:            2,
-					AlignItems:     style.AlignCenter,
-					JustifyContent: style.JustifySpaceBetween,
-					NoShrink:       true,
+			var kittyToggle matrix.Node
+			if props.graphicsMode == matrix.GraphicsAuto && caps.KittyGraphics {
+				kittyToggle = ui.Tooltip(ui.TooltipProps{
+					Text: "Switch between native Kitty Graphics and DEC Sixel fallback",
+				}, ui.Toggle(ui.ToggleProps{
+					Label:    "Kitty",
+					Value:    useKitty,
+					TestID:   "kitty-toggle",
+					OnChange: setUseKitty,
+				}))
+			}
+
+			toolbar := matrix.Row(
+				matrix.HostProps{
+					Style: style.Style{
+						BG:             th.SurfaceElevated,
+						Height:         style.Cells(1),
+						Padding:        style.PadXY(1, 0),
+						Gap:            2,
+						AlignItems:     style.AlignCenter,
+						JustifyContent: style.JustifySpaceBetween,
+						NoShrink:       true,
+					},
 				},
-			},
-			matrix.Row(
-				matrix.HostProps{Style: style.Style{Gap: 1, AlignItems: style.AlignCenter}},
-				fitBtn("Contain", ui.FitContain),
-				fitBtn("Cover", ui.FitCover),
-				fitBtn("Fill", ui.FitFill),
-				kittyToggle,
-			),
-			ui.Badge(ui.BadgeProps{Label: protoBadge, Variant: ui.VariantPrimary}),
-		)
+				matrix.Row(
+					matrix.HostProps{Style: style.Style{Gap: 1, AlignItems: style.AlignCenter}},
+					fitBtn("Contain", ui.FitContain),
+					fitBtn("Cover", ui.FitCover),
+					fitBtn("Fill", ui.FitFill),
+					kittyToggle,
+				),
+				ui.Badge(ui.BadgeProps{Label: protoBadge, Variant: ui.VariantPrimary}),
+			)
 
-		rightPane = matrix.Col(
-			matrix.HostProps{
-				Style: style.Style{
-					FlexGrow:    1,
-					Width:       style.Pct(100),
-					Height:      style.Pct(100),
-					BG:          th.Surface,
-					Border:      th.BorderPreset,
-					BorderColor: th.Border,
-					BorderTitle: filepath.Base(active.path),
-					Overflow:    style.OverflowHidden,
+			return matrix.Col(
+				matrix.HostProps{
+					Style: style.Style{
+						FlexGrow:    1,
+						Width:       style.Pct(100),
+						Height:      style.Pct(100),
+						BG:          th.Surface,
+						Border:      th.BorderPreset,
+						BorderColor: th.Border,
+						BorderTitle: filepath.Base(tabCopy.path),
+						Overflow:    style.OverflowHidden,
+					},
 				},
-			},
-			toolbar,
-			ui.Image(ui.ImageProps{
-				Pixels: active.pixels,
-				Mode:   reqMode,
-				Fit:    imgFit,
-				BG:     th.Canvas,
-				TestID: "image-viewer",
-				Style:  style.Style{FlexGrow: 1, Width: style.Pct(100)},
-			}),
-		)
-
-	case kindText:
-		hl := highlighterForPath(active.path, th)
-		var saveBtn matrix.Node
-		if docDirty {
-			saveBtn = ui.Button(ui.ButtonProps{
-				Label:   "Save",
-				Variant: ui.VariantPrimary,
-				TestID:  "save-btn",
-				OnClick: saveActive,
-			})
-		} else if statusMsg != "" {
-			saveBtn = matrix.Text(statusMsg, style.Style{FG: th.Success, TextWrap: style.WrapNone, NoShrink: true})
-		}
-
-		toolbar := matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					BG:             th.SurfaceElevated,
-					Height:         style.Cells(1),
-					Padding:        style.PadXY(1, 0),
-					Gap:            2,
-					AlignItems:     style.AlignCenter,
-					JustifyContent: style.JustifySpaceBetween,
-					NoShrink:       true,
-				},
-			},
-			matrix.Row(
-				matrix.HostProps{Style: style.Style{Gap: 2, AlignItems: style.AlignCenter}},
-				ui.Toggle(ui.ToggleProps{
-					Label:    "Wrap",
-					Value:    softWrap,
-					TestID:   "wrap-toggle",
-					OnChange: setSoftWrap,
+				toolbar,
+				ui.Image(ui.ImageProps{
+					Pixels: tabCopy.pixels,
+					Mode:   reqMode,
+					Fit:    imgFit,
+					BG:     th.Canvas,
+					TestID: "image-viewer",
+					Style:  style.Style{FlexGrow: 1, Width: style.Pct(100)},
 				}),
-				saveBtn,
-			),
-			matrix.Text(
-				fmt.Sprintf("Ln %d, Col %d", cursorLine+1, cursorCol+1),
-				style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true},
-			),
-		)
+			)
 
-		rightPane = matrix.Col(
-			matrix.HostProps{
-				Style: style.Style{
-					FlexGrow: 1,
-					Width:    style.Pct(100),
-					Height:   style.Pct(100),
-					Overflow: style.OverflowHidden,
-				},
-			},
-			toolbar,
-			editor.CodeEditor(editor.Props{
-				Document:    active.doc,
-				LineNumbers: true,
-				SoftWrap:    softWrap,
-				TabIndents:  true,
-				Highlighter: hl,
-				FocusID:     "editor",
-				TestID:      "code-editor",
-				OnCursor: func(ln, col int) {
-					setCursorLine(ln)
-					setCursorCol(col)
-					if active.doc != nil {
-						setDocDirty(active.doc.Version() != active.savedVer)
-					}
-				},
-				Style: style.Style{
-					FlexGrow:    1,
-					Width:       style.Pct(100),
-					BorderTitle: filepath.Base(active.path),
-				},
-			}).WithKey(active.path),
-		)
+		case kindText:
+			hl := highlighterForPath(tabCopy.path, th)
+			tabDirty := isFileDirty(tabCopy)
+			var saveBtn matrix.Node
+			if tabDirty {
+				saveBtn = ui.Tooltip(ui.TooltipProps{
+					Text: "Write unsaved changes to disk (Ctrl+S)",
+				}, ui.Button(ui.ButtonProps{
+					Label:   "Save",
+					Variant: ui.VariantPrimary,
+					TestID:  "save-btn",
+					OnClick: saveActive,
+				}))
+			} else if statusMsg != "" {
+				saveBtn = matrix.Text(statusMsg, style.Style{FG: th.Success, TextWrap: style.WrapNone, NoShrink: true})
+			}
 
-	case kindBinary:
-		rightPane = matrix.Col(
-			matrix.HostProps{
-				Style: style.Style{
-					FlexGrow:    1,
-					Width:       style.Pct(100),
-					Height:      style.Pct(100),
-					BG:          th.Surface,
-					Border:      th.BorderPreset,
-					BorderTitle: filepath.Base(active.path),
-					Padding:     style.PadXY(2, 1),
-					Gap:         1,
-					Overflow:    style.OverflowHidden,
+			toolbar := matrix.Row(
+				matrix.HostProps{
+					Style: style.Style{
+						BG:             th.SurfaceElevated,
+						Height:         style.Cells(1),
+						Padding:        style.PadXY(1, 0),
+						Gap:            2,
+						AlignItems:     style.AlignCenter,
+						JustifyContent: style.JustifySpaceBetween,
+						NoShrink:       true,
+					},
 				},
-			},
-			matrix.Text(
-				fmt.Sprintf("Binary file (%s) — read-only hex preview", formatBytes(active.size)),
-				style.Style{FG: th.Warning, Attrs: style.AttrBold},
-			),
-			matrix.Text(formatHexDump(active.rawSample), style.Style{FG: th.TextSecondary, TextWrap: style.WrapNone}),
-		)
+				matrix.Row(
+					matrix.HostProps{Style: style.Style{Gap: 2, AlignItems: style.AlignCenter}},
+					ui.Tooltip(ui.TooltipProps{
+						Text: "Toggle soft line wrapping inside the Piece-Table editor",
+					}, ui.Toggle(ui.ToggleProps{
+						Label:    "Wrap",
+						Value:    softWrap,
+						TestID:   "wrap-toggle",
+						OnChange: setSoftWrap,
+					})),
+					saveBtn,
+				),
+				matrix.Text(
+					fmt.Sprintf("Ln %d, Col %d", cursorLine+1, cursorCol+1),
+					style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true},
+				),
+			)
 
-	case kindError:
-		rightPane = matrix.Box(
-			matrix.HostProps{
-				Style: style.Style{
-					FlexGrow:       1,
-					Width:          style.Pct(100),
-					Height:         style.Pct(100),
-					BG:             th.Surface,
-					Border:         th.BorderPreset,
-					JustifyContent: style.JustifyCenter,
-					AlignItems:     style.AlignCenter,
-					Padding:        style.PadXY(2, 1),
+			return matrix.Col(
+				matrix.HostProps{
+					Style: style.Style{
+						FlexGrow: 1,
+						Width:    style.Pct(100),
+						Height:   style.Pct(100),
+						Overflow: style.OverflowHidden,
+					},
 				},
-			},
-			matrix.Text(active.errMsg, style.Style{FG: th.Danger}),
-		)
+				toolbar,
+				editor.CodeEditor(editor.Props{
+					Document:    tabCopy.doc,
+					LineNumbers: true,
+					SoftWrap:    softWrap,
+					TabIndents:  true,
+					Highlighter: hl,
+					FocusID:     "editor:" + tabCopy.path,
+					TestID:      "code-editor",
+					OnCursor: func(ln, col int) {
+						nextCursors := make(map[string][2]int, len(cursorByPath)+1)
+						for k, v := range cursorByPath {
+							nextCursors[k] = v
+						}
+						nextCursors[tabCopy.path] = [2]int{ln, col}
+						setCursorByPath(nextCursors)
+						setDirtyVer(func(v int) int { return v + 1 })
+					},
+					Style: style.Style{
+						FlexGrow:    1,
+						Width:       style.Pct(100),
+						BorderTitle: filepath.Base(tabCopy.path),
+					},
+				}).WithKey(tabCopy.path),
+			)
 
-	default:
+		case kindBinary:
+			return matrix.Col(
+				matrix.HostProps{
+					Style: style.Style{
+						FlexGrow:    1,
+						Width:       style.Pct(100),
+						Height:      style.Pct(100),
+						BG:          th.Surface,
+						Border:      th.BorderPreset,
+						BorderTitle: filepath.Base(tabCopy.path),
+						Padding:     style.PadXY(2, 1),
+						Gap:         1,
+						Overflow:    style.OverflowHidden,
+					},
+				},
+				matrix.Text(
+					fmt.Sprintf("Binary file (%s) — read-only hex preview", formatBytes(tabCopy.size)),
+					style.Style{FG: th.Warning, Attrs: style.AttrBold},
+				),
+				matrix.Text(formatHexDump(tabCopy.rawSample), style.Style{FG: th.TextSecondary, TextWrap: style.WrapNone}),
+			)
+
+		case kindError:
+			return matrix.Box(
+				matrix.HostProps{
+					Style: style.Style{
+						FlexGrow:       1,
+						Width:          style.Pct(100),
+						Height:         style.Pct(100),
+						BG:             th.Surface,
+						Border:         th.BorderPreset,
+						JustifyContent: style.JustifyCenter,
+						AlignItems:     style.AlignCenter,
+						Padding:        style.PadXY(2, 1),
+					},
+				},
+				matrix.Text(tabCopy.errMsg, style.Style{FG: th.Danger}),
+			)
+		}
+		return nil
+	}
+
+	var rightPane matrix.Node
+	if len(openTabs) == 0 {
 		rightPane = matrix.Box(
 			matrix.HostProps{
 				Style: style.Style{
@@ -656,7 +794,185 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 			},
 			matrix.Text("Select a file to edit or preview", style.Style{FG: th.TextMuted}),
 		)
+	} else {
+		var tabStrip matrix.Node
+		if len(openTabs) > 1 {
+			pills := make([]matrix.Node, 0, len(openTabs))
+			for _, tab := range openTabs {
+				tCopy := tab
+				isActiveTab := tCopy.path == activePath
+				label := filepath.Base(tCopy.path)
+				if isFileDirty(tCopy) {
+					label += " ●"
+				}
+				bg := th.Surface
+				fg := th.TextSecondary
+				attrs := style.AttrNone
+				if isActiveTab {
+					bg = th.SelectionBG
+					fg = th.SelectionFG
+					attrs = style.AttrBold
+				}
+				pills = append(pills, matrix.Row(
+					matrix.HostProps{
+						TestID: "tab-" + filepath.Base(tCopy.path),
+						Style:  style.Style{BG: bg, Padding: style.PadXY(1, 0), Gap: 1, Height: style.Cells(1), NoShrink: true},
+						Handlers: matrix.EventHandlers{
+							OnClick: func(ev *matrix.SyntheticMouseEvent) {
+								ev.StopPropagation()
+								setActivePath(tCopy.path)
+								setSelectedPath(tCopy.path)
+							},
+						},
+					},
+					matrix.Text(label, style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapNone, NoShrink: true}),
+					matrix.Box(
+						matrix.HostProps{
+							Style: style.Style{NoShrink: true},
+							Handlers: matrix.EventHandlers{
+								OnClick: func(ev *matrix.SyntheticMouseEvent) {
+									ev.StopPropagation()
+									closeTab(tCopy.path)
+								},
+							},
+						},
+						matrix.Text("×", style.Style{FG: th.TextMuted, TextWrap: style.WrapNone}),
+					),
+				).WithKey("tabhdr-"+tCopy.path))
+			}
+			tabStrip = matrix.Row(
+				matrix.HostProps{
+					TestID: "explorer-tabs",
+					Style:  style.Style{Height: style.Cells(1), BG: th.Canvas, Gap: 1, Overflow: style.OverflowHidden, NoShrink: true},
+				},
+				pills...,
+			)
+		}
+
+		// Render every open file inside its own matrix.Activity boundary so hidden tabs preserve
+		// their mounted CodeEditor scroll offset, cursor, selection, and undo history cleanly!
+		activityPanes := make([]matrix.Node, 0, len(openTabs))
+		for _, tab := range openTabs {
+			mode := matrix.ActivityHidden
+			if tab.path == activePath {
+				mode = matrix.ActivityVisible
+			}
+			activityPanes = append(activityPanes, matrix.Activity(mode, renderFileTab(tab)).WithKey("act-"+tab.path))
+		}
+
+		// Always keep the same Col -> [optional tabStrip, keyed Box(activityPanes...)] structure
+		// so opening a second tab never changes tree depth or unmounts the first Activity tab!
+		rightPane = matrix.Col(
+			matrix.HostProps{Style: style.Style{FlexGrow: 1, Width: style.Pct(100), Height: style.Pct(100), Overflow: style.OverflowHidden}},
+			tabStrip,
+			matrix.Box(
+				matrix.HostProps{Style: style.Style{FlexGrow: 1, Width: style.Pct(100), Overflow: style.OverflowHidden}},
+				activityPanes...,
+			).WithKey("activity-host"),
+		)
 	}
+
+	// Build right-click ContextMenu items for the clicked file tree entry.
+	var ctxItems []ui.MenuItem
+	if ctxMenu.open {
+		ent := ctxMenu.entry
+		if ent.isDir {
+			lbl := "Expand Folder"
+			if ent.expanded {
+				lbl = "Collapse Folder"
+			}
+			ctxItems = append(ctxItems, ui.MenuItem{
+				ID: "toggle", Label: lbl, Icon: "▸",
+				OnSelect: func() { toggleDir(ent.path, nil) },
+			})
+		} else {
+			ctxItems = append(ctxItems,
+				ui.MenuItem{
+					ID: "open", Label: "Open in Tab", Icon: "◈",
+					OnSelect: func() { openFile(ent.path) },
+				},
+				ui.MenuItem{
+					ID: "info", Label: "File Info…", Icon: "ℹ", Shortcut: "Ctrl+I",
+					OnSelect: func() {
+						openFile(ent.path)
+						setInfoAnchor(term.Rect{X: ctxMenu.x, Y: ctxMenu.y, W: 1, H: 1})
+						setInfoOpen(true)
+					},
+				},
+			)
+		}
+		ctxItems = append(ctxItems,
+			ui.MenuItem{Separator: true},
+			ui.MenuItem{
+				ID: "copy-path", Label: "Copy Relative Path", Icon: "⎘",
+				OnSelect: func() {
+					clip.Copy(ent.relPath)
+					flashStatus("Copied " + ent.relPath)
+				},
+			},
+		)
+		for _, tab := range openTabs {
+			if tab.path == ent.path {
+				ctxItems = append(ctxItems, ui.MenuItem{
+					ID: "close-tab", Label: "Close Tab", Icon: "×", Danger: true, Shortcut: "Ctrl+W",
+					OnSelect: func() { closeTab(ent.path) },
+				})
+				break
+			}
+		}
+	}
+
+	// Build Quick Open Combobox options from workspace entries.
+	var quickOpenModal matrix.Node
+	if quickOpen {
+		opts := make([]ui.ComboboxOption, 0, len(entries))
+		for _, e := range entries {
+			if !e.isDir {
+				opts = append(opts, ui.ComboboxOption{
+					Value:       e.path,
+					Label:       e.name,
+					Description: e.relPath,
+				})
+			}
+		}
+		quickOpenModal = ui.Modal(
+			ui.ModalProps{
+				Open:    true,
+				Title:   "Quick Open File (Ctrl+P)",
+				Width:   style.Cells(56),
+				OnClose: func() { setQuickOpen(false) },
+			},
+			ui.Combobox(ui.ComboboxProps{
+				Options:     opts,
+				Value:       activePath,
+				Placeholder: "Type filename to fuzzy-jump...",
+				FocusID:     "quick-open-combobox",
+				AutoFocus:   true,
+				TestID:      "quick-open-combobox",
+				OnChange: func(path string) {
+					setQuickOpen(false)
+					openFile(path)
+				},
+			}),
+		)
+	}
+
+	fileInfoPopover := ui.Popover(
+		ui.PopoverProps{
+			Open:      infoOpen && active.path != "",
+			Anchor:    infoAnchor,
+			Placement: ui.PlacementBottomStart,
+			Title:     "File Info — " + filepath.Base(active.path),
+			Width:     style.Cells(46),
+			TestID:    "file-info-popover",
+			OnClose:   func() { setInfoOpen(false) },
+		},
+		matrix.Text("Path:     "+active.relPath, style.Style{FG: th.TextPrimary, TextWrap: style.WrapTruncate}),
+		matrix.Text("Size:     "+formatBytes(active.size), style.Style{FG: th.TextSecondary}),
+		matrix.Text("Mode:     "+active.mode.String(), style.Style{FG: th.TextSecondary}),
+		matrix.Text("Modified: "+active.modTime.Format("2006-01-02 15:04:05"), style.Style{FG: th.TextSecondary}),
+		matrix.Text(fmt.Sprintf("Tabs:     %d open (preserved via Activity)", len(openTabs)), style.Style{FG: th.Accent}),
+	)
 
 	split := ui.SplitPane(ui.SplitPaneProps{
 		Direction:     style.Row,
@@ -674,19 +990,31 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 		Hints: km.Hints(5),
 	})
 
-	return matrix.Grid(
-		matrix.HostProps{
-			Style: style.Style{
-				Width:               style.Pct(100),
-				Height:              style.Pct(100),
-				BG:                  th.Canvas,
-				GridTemplateColumns: style.Tracks(style.Fr(1)),
-				GridTemplateRows:    style.Tracks(style.TrackCells(1), style.Fr(1), style.TrackCells(1)),
+	return matrix.Fragment(
+		matrix.Grid(
+			matrix.HostProps{
+				Style: style.Style{
+					Width:               style.Pct(100),
+					Height:              style.Pct(100),
+					BG:                  th.Canvas,
+					GridTemplateColumns: style.Tracks(style.Fr(1)),
+					GridTemplateRows:    style.Tracks(style.TrackCells(1), style.Fr(1), style.TrackCells(1)),
+				},
 			},
-		},
-		header,
-		split,
-		statusBar,
+			header,
+			split,
+			statusBar,
+		),
+		ui.ContextMenu(ui.ContextMenuProps{
+			Open:    ctxMenu.open,
+			X:       ctxMenu.x,
+			Y:       ctxMenu.y,
+			Items:   ctxItems,
+			TestID:  "explorer-ctx-menu",
+			OnClose: func() { setCtxMenu(ctxMenuState{}) },
+		}),
+		fileInfoPopover,
+		quickOpenModal,
 	)
 }
 
@@ -786,6 +1114,8 @@ func loadFile(rootDir, fullPath string) loadedFile {
 			relPath:   rel,
 			kind:      kindImage,
 			size:      info.Size(),
+			mode:      info.Mode(),
+			modTime:   info.ModTime(),
 			pixels:    term.PixelBufferFromImage(img),
 			imgFormat: format,
 			imgW:      b.Dx(),
@@ -824,6 +1154,8 @@ func loadFile(rootDir, fullPath string) loadedFile {
 			relPath:   rel,
 			kind:      kindBinary,
 			size:      info.Size(),
+			mode:      info.Mode(),
+			modTime:   info.ModTime(),
 			rawSample: sample,
 		}
 	}
@@ -834,6 +1166,8 @@ func loadFile(rootDir, fullPath string) loadedFile {
 		relPath:  rel,
 		kind:     kindText,
 		size:     info.Size(),
+		mode:     info.Mode(),
+		modTime:  info.ModTime(),
 		doc:      doc,
 		savedVer: doc.Version(),
 	}

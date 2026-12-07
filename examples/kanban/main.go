@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -73,12 +74,33 @@ func initialColumns() []column {
 	}
 }
 
+type cardCtxMenu struct {
+	open   bool
+	x, y   int
+	colIdx int
+	rowIdx int
+	card   card
+}
+
 func main() {
-	if err := matrix.RunWith(App,
+	strictFlag := flag.Bool("strict", false, "enable React StrictMode double-render & effect remount checks")
+	sockFlag := flag.String("devtools-sock", "", "expose remote DevTools Pro Unix domain socket at this path")
+	flag.Parse()
+
+	opts := []matrix.Option{
 		matrix.WithTitle("Matrix Kanban Board"),
 		matrix.WithTheme(&style.TokyoNight),
-		devtools.Option(),
-	); err != nil {
+	}
+	if *strictFlag {
+		opts = append(opts, matrix.WithStrictMode())
+	}
+	if *sockFlag != "" {
+		opts = append(opts, devtools.WithUnixSocket(*sockFlag))
+	} else {
+		opts = append(opts, devtools.Option())
+	}
+
+	if err := matrix.RunWith(App, opts...); err != nil {
 		fmt.Fprintf(os.Stderr, "matrix error: %v\n", err)
 		os.Exit(1)
 	}
@@ -102,6 +124,10 @@ func App(c *matrix.Ctx) matrix.Node {
 
 	newModalOpen, setNewModalOpen := matrix.UseState(c, false)
 	newTitle, setNewTitle := matrix.UseState(c, "")
+	newTag, setNewTag := matrix.UseState(c, "task")
+	viewMode, setViewMode := matrix.UseState(c, "board") // "board" or "table" (preserved via matrix.Activity)
+	tableSel, setTableSel := matrix.UseState(c, 0)
+	ctxMenu, setCtxMenu := matrix.UseState(c, cardCtxMenu{})
 	paletteOpen, setPaletteOpen := matrix.UseState(c, false)
 	helpOpen, setHelpOpen := matrix.UseState(c, false)
 	toasts, setToasts := matrix.UseState(c, []ui.Toast{})
@@ -270,16 +296,59 @@ func App(c *matrix.Ctx) matrix.Node {
 		moveCardTo(activeCol, selectedRow, targetCol, len(cols[targetCol].Cards))
 	}
 
-	deleteCard := func() {
-		if len(cols[activeCol].Cards) == 0 {
+	deleteCardAt := func(ci, ri int) {
+		if ci < 0 || ci >= len(cols) || ri < 0 || ri >= len(cols[ci].Cards) {
 			return
 		}
 		cp := cloneCols()
-		removed := cp[activeCol].Cards[selectedRow]
-		cp[activeCol].Cards = append(cp[activeCol].Cards[:selectedRow], cp[activeCol].Cards[selectedRow+1:]...)
+		removed := cp[ci].Cards[ri]
+		cp[ci].Cards = append(cp[ci].Cards[:ri], cp[ci].Cards[ri+1:]...)
 		setCols(cp)
-		setSelectedRow(max(0, min(selectedRow, len(cp[activeCol].Cards)-1)))
+		if ci == activeCol {
+			setSelectedRow(max(0, min(selectedRow, len(cp[ci].Cards)-1)))
+		}
 		pushToast("Card Archived", removed.Title, ui.VariantWarning)
+	}
+
+	deleteCard := func() {
+		deleteCardAt(activeCol, selectedRow)
+	}
+
+	cyclePriorityAt := func(ci, ri int) {
+		if ci < 0 || ci >= len(cols) || ri < 0 || ri >= len(cols[ci].Cards) {
+			return
+		}
+		cp := cloneCols()
+		order := []ui.Variant{ui.VariantInfo, ui.VariantPrimary, ui.VariantWarning, ui.VariantDanger, ui.VariantSuccess}
+		cur := cp[ci].Cards[ri].Priority
+		next := order[0]
+		for i, v := range order {
+			if v == cur {
+				next = order[(i+1)%len(order)]
+				break
+			}
+		}
+		cp[ci].Cards[ri].Priority = next
+		setCols(cp)
+		pushToast("Priority Updated", cp[ci].Cards[ri].Title, next)
+	}
+
+	updateCardTitleByID := func(id int, nextTitle string) {
+		trimmed := strings.TrimSpace(nextTitle)
+		if trimmed == "" {
+			return
+		}
+		cp := cloneCols()
+		for ci := range cp {
+			for ri := range cp[ci].Cards {
+				if cp[ci].Cards[ri].ID == id {
+					cp[ci].Cards[ri].Title = trimmed
+					setCols(cp)
+					pushToast("Card Renamed", trimmed, ui.VariantInfo)
+					return
+				}
+			}
+		}
 	}
 
 	createCard := func() {
@@ -287,11 +356,15 @@ func App(c *matrix.Ctx) matrix.Node {
 		if title == "" {
 			return
 		}
+		tag := strings.TrimSpace(newTag)
+		if tag == "" {
+			tag = "task"
+		}
 		cp := cloneCols()
 		cp[activeCol].Cards = append(cp[activeCol].Cards, card{
 			ID:       nextID,
 			Title:    title,
-			Tag:      "task",
+			Tag:      tag,
 			Priority: ui.VariantInfo,
 		})
 		setCols(cp)
@@ -300,6 +373,7 @@ func App(c *matrix.Ctx) matrix.Node {
 		setSelectedRow(newIdx)
 		ensureVisible(activeCol, newIdx, len(cp[activeCol].Cards))
 		setNewTitle("")
+		setNewTag("task")
 		setNewModalOpen(false)
 		pushToast("Card Created", title, ui.VariantSuccess)
 	}
@@ -348,7 +422,7 @@ func App(c *matrix.Ctx) matrix.Node {
 		hoverCol, hoverRow = resolveDropTarget(drag.curX, drag.curY)
 	}
 
-	overlayOpen := newModalOpen || paletteOpen || helpOpen
+	overlayOpen := newModalOpen || paletteOpen || helpOpen || ctxMenu.open
 
 	reg := keymap.MustNewStrict(
 		keymap.Binding{
@@ -476,6 +550,22 @@ func App(c *matrix.Ctx) matrix.Node {
 			Run:           deleteCard,
 		},
 		keymap.Binding{
+			ID:            "toggle-view",
+			Keys:          []string{"v"},
+			Category:      "View",
+			Title:         "Toggle Board / DataGrid Pro View",
+			ShortLabel:    "View",
+			HideFromHints: true,
+			Priority:      82,
+			Run: func() {
+				if viewMode == "board" {
+					setViewMode("table")
+				} else {
+					setViewMode("board")
+				}
+			},
+		},
+		keymap.Binding{
 			ID:         "palette",
 			Keys:       keymap.KeysCommandPalette(),
 			Category:   "App",
@@ -567,6 +657,20 @@ func App(c *matrix.Ctx) matrix.Node {
 					},
 					Handlers: matrix.EventHandlers{
 						OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+							if ev.Button == term.MouseRight {
+								ev.StopPropagation()
+								setActiveCol(colIdx)
+								setSelectedRow(rowIdx)
+								setCtxMenu(cardCtxMenu{
+									open:   true,
+									x:      ev.X,
+									y:      ev.Y,
+									colIdx: colIdx,
+									rowIdx: rowIdx,
+									card:   cardCopy,
+								})
+								return
+							}
 							if ev.Button != term.MouseLeft {
 								return
 							}
@@ -729,6 +833,14 @@ func App(c *matrix.Ctx) matrix.Node {
 				Badge: fmt.Sprintf("%d", len(col.Cards)),
 			}
 		}
+		compactPanes := make([]matrix.Node, len(cols))
+		for i, col := range cols {
+			mode := matrix.ActivityHidden
+			if i == activeCol {
+				mode = matrix.ActivityVisible
+			}
+			compactPanes[i] = matrix.Activity(mode, renderColumn(i, col)).WithKey("compact-act-" + col.ID)
+		}
 		board = matrix.Col(
 			matrix.HostProps{
 				OnLayout: onBoardMeasure,
@@ -747,7 +859,7 @@ func App(c *matrix.Ctx) matrix.Node {
 					}
 				},
 			}),
-			renderColumn(activeCol, cols[activeCol]),
+			matrix.Box(matrix.HostProps{Style: style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}}, compactPanes...),
 		)
 	} else {
 		colNodes := make([]matrix.Node, len(cols))
@@ -808,6 +920,7 @@ func App(c *matrix.Ctx) matrix.Node {
 						ShadowColor:   th.Shadow,
 						Padding:       style.PadXY(1, 0),
 						PointerEvents: style.PointerNone,
+						Layer:         true,
 					},
 				},
 				matrix.Text("⠿ "+drag.card.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
@@ -827,6 +940,108 @@ func App(c *matrix.Ctx) matrix.Node {
 		statusLeft = append(statusLeft, ui.Badge(ui.BadgeProps{Label: km.PendingChord, Variant: ui.VariantInfo}))
 	}
 
+	// Flatten cards for the VirtualTable Pro view (toggle with 'v'; preserved via matrix.Activity).
+	type flatCard struct {
+		card   card
+		status string
+	}
+	var allCards []flatCard
+	for _, col := range cols {
+		for _, item := range col.Cards {
+			allCards = append(allCards, flatCard{card: item, status: col.Title})
+		}
+	}
+	if tableSel >= len(allCards) {
+		tableSel = max(0, len(allCards)-1)
+	}
+
+	tableView := matrix.Box(
+		matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(1, 0), Overflow: style.OverflowHidden}},
+		ui.VirtualTable(ui.VirtualTableProps{
+			Columns: []ui.Column{
+				{Key: "id", Title: "ID", Width: style.Cells(6), Pin: ui.PinLeft},
+				{Key: "title", Title: "Title (F2/Enter to edit)", Width: style.Cells(34), Resizable: true, Editable: true},
+				{Key: "tag", Title: "Tag", Width: style.Cells(14), Resizable: true},
+				{Key: "status", Title: "Status", Width: style.Cells(14), Pin: ui.PinRight},
+			},
+			RowCount:           len(allCards),
+			Selected:           tableSel,
+			FocusID:            "kanban-table",
+			TestID:             "kanban-table",
+			Zebra:              true,
+			ResizableColumns:   true,
+			ReorderableColumns: true,
+			Editable:           true,
+			Style:              style.Style{FlexGrow: 1, Width: style.Pct(100), Border: th.BorderPreset, BorderTitle: "Kanban DataGrid Pro (v to return to Board)"},
+			CellValue: func(row int, colKey string) (string, style.Color, style.TextAttr) {
+				if row < 0 || row >= len(allCards) {
+					return "", style.NoColor, style.AttrNone
+				}
+				fc := allCards[row]
+				switch colKey {
+				case "id":
+					return fmt.Sprintf("#%d", fc.card.ID), th.TextMuted, style.AttrNone
+				case "title":
+					return fc.card.Title, th.TextPrimary, style.AttrBold
+				case "tag":
+					return fc.card.Tag, th.Accent, style.AttrNone
+				case "status":
+					return fc.status, th.Success, style.AttrNone
+				}
+				return "", style.NoColor, style.AttrNone
+			},
+			OnSelect: setTableSel,
+			OnCellEdit: func(row int, colKey, val string) {
+				if row >= 0 && row < len(allCards) && colKey == "title" {
+					updateCardTitleByID(allCards[row].card.ID, val)
+				}
+			},
+		}),
+	)
+
+	boardMode := matrix.ActivityVisible
+	tableMode := matrix.ActivityHidden
+	if viewMode == "table" {
+		boardMode = matrix.ActivityHidden
+		tableMode = matrix.ActivityVisible
+	}
+
+	var ctxItems []ui.MenuItem
+	if ctxMenu.open {
+		ci, ri := ctxMenu.colIdx, ctxMenu.rowIdx
+		ctxItems = []ui.MenuItem{
+			{
+				ID: "move-left", Label: "Move Left", Icon: "←", Shortcut: "H",
+				Disabled: ci <= 0,
+				OnSelect: func() { moveCardTo(ci, ri, ci-1, len(cols[ci-1].Cards)) },
+			},
+			{
+				ID: "move-right", Label: "Move Right", Icon: "→", Shortcut: "L",
+				Disabled: ci >= len(cols)-1,
+				OnSelect: func() { moveCardTo(ci, ri, ci+1, len(cols[ci+1].Cards)) },
+			},
+			{
+				ID: "priority", Label: "Cycle Priority", Icon: "★",
+				OnSelect: func() { cyclePriorityAt(ci, ri) },
+			},
+			{Separator: true},
+			{
+				ID: "archive", Label: "Archive Card", Icon: "×", Danger: true, Shortcut: "d",
+				OnSelect: func() { deleteCardAt(ci, ri) },
+			},
+		}
+	}
+
+	tagOptions := []ui.ComboboxOption{
+		{Value: "task", Label: "task", Description: "general"},
+		{Value: "layout", Label: "layout", Description: "flex/grid"},
+		{Value: "term", Label: "term", Description: "terminal/ansi"},
+		{Value: "ui", Label: "ui", Description: "widgets"},
+		{Value: "fiber", Label: "fiber", Description: "reconciler"},
+		{Value: "keymap", Label: "keymap", Description: "shortcuts"},
+		{Value: "testutil", Label: "testutil", Description: "testing"},
+	}
+
 	return matrix.Col(
 		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
 		matrix.Row(
@@ -841,12 +1056,21 @@ func App(c *matrix.Ctx) matrix.Node {
 			},
 			matrix.Text("◆ MATRIX KANBAN", style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
 		),
-		board,
+		matrix.Activity(boardMode, board).WithKey("view-board"),
+		matrix.Activity(tableMode, tableView).WithKey("view-table"),
 		ui.StatusBar(ui.StatusBarProps{
 			Left:  statusLeft,
 			Hints: km.Hints(6),
 		}),
 		dragGhost,
+		ui.ContextMenu(ui.ContextMenuProps{
+			Open:    ctxMenu.open,
+			X:       ctxMenu.x,
+			Y:       ctxMenu.y,
+			Items:   ctxItems,
+			TestID:  "kanban-ctx-menu",
+			OnClose: func() { setCtxMenu(cardCtxMenu{}) },
+		}),
 		ui.Modal(
 			ui.ModalProps{
 				Open:    newModalOpen,
@@ -866,6 +1090,15 @@ func App(c *matrix.Ctx) matrix.Node {
 				AutoFocus:   true,
 				OnChange:    setNewTitle,
 				OnSubmit:    func(_ string) { createCard() },
+			}),
+			ui.Combobox(ui.ComboboxProps{
+				Options:     tagOptions,
+				Value:       newTag,
+				AllowCustom: true,
+				Placeholder: "Tag...",
+				FocusID:     "new-card-tag",
+				TestID:      "new-card-tag",
+				OnChange:    setNewTag,
 			}),
 		),
 		ui.CommandPalette(ui.CommandPaletteProps{

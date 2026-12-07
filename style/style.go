@@ -322,6 +322,7 @@ type Style struct {
 	ZIndex        int
 	Overflow      Overflow
 	PointerEvents PointerEvents
+	Layer         bool // Promote subtree to a composited offscreen term.Buffer for fast blitting
 
 	// Visuals
 	Border           BorderKind
@@ -404,6 +405,7 @@ func (s Style) Equal(o Style) bool {
 		s.ZIndex == o.ZIndex &&
 		s.Overflow == o.Overflow &&
 		s.PointerEvents == o.PointerEvents &&
+		s.Layer == o.Layer &&
 		s.Border == o.Border &&
 		s.BorderSides == o.BorderSides &&
 		s.BorderColor == o.BorderColor &&

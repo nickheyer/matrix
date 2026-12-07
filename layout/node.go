@@ -103,6 +103,7 @@ type Node struct {
 
 	// Dirty-subtree caching & sticky offset state
 	Dirty            bool
+	PaintDirty       bool
 	lastAvailW       int
 	lastAvailH       int
 	lastX            int
@@ -116,22 +117,45 @@ type Node struct {
 	cachedMaxW       int
 	cachedIntrinsicW int
 	cachedIntrinsicH int
+
+	// Composited offscreen layer cache (populated when Style.Layer is true or for root behind Portals)
+	layerBuf         *term.Buffer
+	layerW           int
+	layerH           int
+	layerBaseBG      style.Color
+	layerCursor      term.CursorState
+	lastCompositeBuf *term.Buffer
+	lastOverlayRects []term.Rect
 }
 
 // NewNode constructs a dirty host Node of the given kind.
 func NewNode(kind NodeKind, tag string) *Node {
 	return &Node{
-		ID:    nextNodeID.Add(1),
-		Kind:  kind,
-		Tag:   tag,
-		Dirty: true,
+		ID:         nextNodeID.Add(1),
+		Kind:       kind,
+		Tag:        tag,
+		Dirty:      true,
+		PaintDirty: true,
 	}
 }
 
-// MarkDirty invalidates this node's cached layout and propagates dirtiness up to the root.
+// MarkDirty invalidates this node's cached layout and offscreen paint surface up to the root.
 func (n *Node) MarkDirty() {
 	for cur := n; cur != nil; cur = cur.Parent {
 		cur.Dirty = true
+		cur.PaintDirty = true
+		cur.intrinsicValid = false
+	}
+}
+
+// MarkLayoutOnlyDirty invalidates layout positioning up to the root without discarding
+// this node's cached offscreen layer surface (used when a floating window only moves X/Y).
+func (n *Node) MarkLayoutOnlyDirty() {
+	n.Dirty = true
+	n.intrinsicValid = false
+	for cur := n.Parent; cur != nil; cur = cur.Parent {
+		cur.Dirty = true
+		cur.PaintDirty = true
 		cur.intrinsicValid = false
 	}
 }

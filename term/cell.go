@@ -55,7 +55,21 @@ func BlankCell(bg style.Color) Cell {
 	}
 }
 
-// Equal checks exact visual equality of two cells.
+// TransparentCell returns a sentinel empty cell used by offscreen layer surfaces
+// so untouched pixels remain transparent when composited onto a destination Buffer.
+func TransparentCell() Cell {
+	return Cell{
+		Rune:  0,
+		Width: 0,
+		FG:    style.NoColor,
+		BG:    style.NoColor,
+	}
+}
+
+// IsTransparent reports whether c is an untouched offscreen-layer sentinel cell.
+func (c Cell) IsTransparent() bool {
+	return c.Rune == 0 && c.Width == 0 && c.Grapheme == "" && !c.FG.IsSet() && !c.BG.IsSet()
+}
 func (c Cell) Equal(o Cell) bool {
 	return c.Rune == o.Rune &&
 		c.Width == o.Width &&
@@ -80,14 +94,16 @@ type ImagePlacement struct {
 // Buffer is a 2D cell grid with clipping, alpha compositing, hyperlink interning,
 // native image placements, and dirty row tracking.
 type Buffer struct {
-	Width     int
-	Height    int
-	Cells     []Cell
-	DirtyRows []bool
-	Caps      Capabilities
-	Images    []ImagePlacement
-	clipStack []Rect
-	clip      Rect
+	Width         int
+	Height        int
+	Cells         []Cell
+	DirtyRows     []bool
+	Caps          Capabilities
+	Images        []ImagePlacement
+	ExternalDirty bool // Set when external post-paint passes (PaintFlashing, OverflowTooltip) mutate cells
+	opaque        bool // True when every cell is guaranteed opaque (e.g. after Clear with opaque BG)
+	clipStack     []Rect
+	clip          Rect
 
 	// OSC 8 hyperlink interning table (index 1..N; 0 = no link).
 	links   []string
@@ -151,12 +167,138 @@ func (b *Buffer) Clear(bg style.Color) {
 	for i := range b.DirtyRows {
 		b.DirtyRows[i] = true
 	}
+	b.opaque = bg.IsSet() && bg.IsOpaque()
+	b.ExternalDirty = false
 	b.clipStack = b.clipStack[:0]
 	b.clip = Rect{0, 0, b.Width, b.Height}
 	clear(b.Images)
 	b.Images = b.Images[:0]
 	b.links = b.links[:0]
 	clear(b.linkMap)
+}
+
+// ClearTransparent resets the entire buffer to transparent sentinel cells for offscreen layer compositing.
+func (b *Buffer) ClearTransparent() {
+	if len(b.Cells) > 0 {
+		b.Cells[0] = TransparentCell()
+		for filled := 1; filled < len(b.Cells); filled *= 2 {
+			copy(b.Cells[filled:], b.Cells[:filled])
+		}
+	}
+	for i := range b.DirtyRows {
+		b.DirtyRows[i] = true
+	}
+	b.opaque = false
+	b.ExternalDirty = false
+	b.clipStack = b.clipStack[:0]
+	b.clip = Rect{0, 0, b.Width, b.Height}
+	clear(b.Images)
+	b.Images = b.Images[:0]
+	b.links = b.links[:0]
+	clear(b.linkMap)
+}
+
+// BlitRect copies a sub-rectangle region directly from an opaque same-sized source Buffer
+// into b, marking ONLY the affected rows dirty. Used for O(damage) restoration of cached
+// background regions vacated or overlapped by floating overlays.
+func (b *Buffer) BlitRect(src *Buffer, region Rect) {
+	if src == nil || !src.opaque || src.Width != b.Width || src.Height != b.Height {
+		b.Blit(src, 0, 0)
+		return
+	}
+	vis := region.Intersect(b.clip)
+	if vis.Empty() {
+		return
+	}
+	// Expand by 1 cell left/right if region boundaries cut across a wide character.
+	x0, x1 := vis.X, vis.X+vis.W
+	if x0 > 0 {
+		x0--
+	}
+	if x1 < b.Width {
+		x1++
+	}
+	for y := vis.Y; y < vis.Y+vis.H; y++ {
+		rowBase := y * b.Width
+		copy(b.Cells[rowBase+x0:rowBase+x1], src.Cells[rowBase+x0:rowBase+x1])
+		b.DirtyRows[y] = true
+	}
+}
+
+// Blit composites an offscreen layer Buffer src onto b at (dstX, dstY),
+// respecting b's active clip rectangle, transparent sentinel cells, alpha blending,
+// wide-character integrity, OSC 8 hyperlink interning, and native image placements.
+func (b *Buffer) Blit(src *Buffer, dstX, dstY int) {
+	if src == nil || src.Width <= 0 || src.Height <= 0 {
+		return
+	}
+	dstRect := Rect{X: dstX, Y: dstY, W: src.Width, H: src.Height}
+	vis := dstRect.Intersect(b.clip)
+	if vis.Empty() {
+		return
+	}
+
+	// O(1)-checked fast full-buffer opaque copy: skips per-cell opacity scan completely!
+	if src.opaque && dstX == 0 && dstY == 0 && src.Width == b.Width && src.Height == b.Height &&
+		vis.X == 0 && vis.Y == 0 && vis.W == b.Width && vis.H == b.Height &&
+		len(src.links) == 0 && len(src.Images) == 0 {
+		copy(b.Cells, src.Cells)
+		for y := range b.DirtyRows {
+			b.DirtyRows[y] = true
+		}
+		return
+	}
+
+	for y := vis.Y; y < vis.Y+vis.H; y++ {
+		sy := y - dstY
+		srcRow := sy * src.Width
+		dstRow := y * b.Width
+		b.DirtyRows[y] = true
+		for x := vis.X; x < vis.X+vis.W; x++ {
+			sx := x - dstX
+			c := src.Cells[srcRow+sx]
+			if c.IsTransparent() {
+				continue
+			}
+			// Skip wide-char continuation cells; the leading cell handles writing x+1.
+			if c.Width == 0 {
+				continue
+			}
+			if c.LinkID != 0 {
+				c.LinkID = b.InternLink(src.LinkURL(c.LinkID))
+			}
+			// Fast path: opaque 1-cell glyph with no destination wide-char collision.
+			if c.Width == 1 && c.BG.IsSet() && c.BG.IsOpaque() && (!c.FG.IsSet() || c.FG.IsOpaque()) {
+				dstIdx := dstRow + x
+				existing := b.Cells[dstIdx]
+				if existing.Width == 1 {
+					if !c.FG.IsSet() {
+						c.FG = existing.FG
+					}
+					b.Cells[dstIdx] = c
+					continue
+				}
+			}
+			b.SetCell(x, y, c)
+		}
+	}
+
+	// Translate and copy native image placements from src into b.
+	for _, img := range src.Images {
+		shifted := Rect{
+			X: img.Rect.X + dstX,
+			Y: img.Rect.Y + dstY,
+			W: img.Rect.W,
+			H: img.Rect.H,
+		}
+		clipped := shifted.Intersect(b.clip)
+		if clipped.Empty() {
+			continue
+		}
+		cp := img
+		cp.Rect = clipped
+		b.Images = append(b.Images, cp)
+	}
 }
 
 // MarkAllDirty forces every row to be diffed.

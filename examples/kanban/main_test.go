@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/testutil"
 )
@@ -114,5 +115,70 @@ func TestKanbanChordsDragDropScrollModalResponsiveAndHelp(t *testing.T) {
 	h.Resize(76, 24)
 	if h.FindByTestID("col-done") != nil || !h.Contains("In Progress (7)") {
 		t.Fatalf("expected compact single-column layout at 76 cols:\n%s", h.ScreenText())
+	}
+}
+
+func TestKanbanContextMenuVirtualTableProAndActivityPreservation(t *testing.T) {
+	// Run under StrictMode to verify double-render & effect remount safety end-to-end.
+	h, err := testutil.NewWithOptions(App, 120, 28, matrix.WithStrictMode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// 1. Right-click card-1 -> ContextMenu -> "Move Right" moves card-1 from Backlog to In Progress!
+	card1 := h.FindByTestID("card-1")
+	if card1 == nil {
+		t.Fatal("expected card-1")
+	}
+	h.Engine().InjectEvent(term.MouseEvent{X: card1.Rect.X + 2, Y: card1.Rect.Y + 1, Button: term.MouseRight, Action: term.MousePress})
+	h.Flush()
+	if !h.Contains("Move Right") || !h.Contains("Archive Card") {
+		t.Fatalf("expected card ContextMenu:\n%s", h.ScreenText())
+	}
+	// First selectable item is "Move Right" because "Move Left" is disabled in Backlog!
+	h.Press(term.KeyEnter)
+	h.AdvanceClock(2600 * time.Millisecond)
+	if !h.Contains("Backlog (2)") || !h.Contains("In Progress (3)") {
+		t.Fatalf("expected ContextMenu Move Right to shift card-1 to In Progress:\n%s", h.ScreenText())
+	}
+
+	// 2. Press 'v' to switch to VirtualTable Pro view (preserved via matrix.Activity).
+	h.Type("v")
+	if !h.Contains("Kanban DataGrid Pro") || !h.Contains("CSS Grid track solver") {
+		t.Fatalf("expected Kanban DataGrid Pro view:\n%s", h.ScreenText())
+	}
+
+	// Resize the Title column wider via mouse drag on its grip.
+	grip := h.FindByTestID("col-resize-title")
+	if grip == nil {
+		t.Fatal("expected col-resize-title grip in Kanban DataGrid Pro")
+	}
+	origX := grip.Rect.X
+	h.Drag(origX, grip.Rect.Y, origX+6, grip.Rect.Y)
+	gripAfter := h.FindByTestID("col-resize-title")
+	if gripAfter == nil || gripAfter.Rect.X != origX+6 {
+		t.Fatalf("expected title column resized +6 cells from %d, got %+v", origX, gripAfter)
+	}
+
+	// Focus table, navigate to Title column (Right once from pinned ID), press F2, edit inline, Enter!
+	h.ClickTestID("kanban-table")
+	h.Press(term.KeyRight)
+	h.Press(term.KeyF2)
+	h.Type(" [v0.5]")
+	h.Press(term.KeyEnter)
+	h.AdvanceClock(2600 * time.Millisecond)
+
+	// Switch back to Board ('v') -> edited title must be reflected live on the Kanban card!
+	h.Type("v")
+	if !h.Contains("[v0.5]") {
+		t.Fatalf("expected inline table edit synced to Kanban board:\n%s", h.ScreenText())
+	}
+
+	// Switch back to Table ('v') -> matrix.Activity must have preserved the +6 resized Title column width!
+	h.Type("v")
+	gripPreserved := h.FindByTestID("col-resize-title")
+	if gripPreserved == nil || gripPreserved.Rect.X != origX+6 {
+		t.Fatalf("expected Activity to preserve resized column width (%d), got %+v", origX+6, gripPreserved)
 	}
 }

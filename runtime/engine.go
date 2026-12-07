@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +17,10 @@ import (
 
 // DevToolsFactory injects the live DevTools overlay without creating circular package imports.
 type DevToolsFactory func(engine *Engine) vdom.Node
+
+// DevToolsServerFactory starts an optional remote DevTools server (e.g. Unix domain socket)
+// without creating circular package imports between runtime and devtools.
+type DevToolsServerFactory func(engine *Engine, addr string) (io.Closer, error)
 
 // Options configures the Matrix application runtime.
 type Options struct {
@@ -32,8 +38,11 @@ type Options struct {
 	DisableProbe            bool          // Skip active startup capability probing (use env heuristics only)
 	ProbeTimeout            time.Duration // Maximum wait for active capability probing (default 120ms)
 	SpatialNavigation       bool          // Enable built-in Alt+Arrow geometric spatial focus navigation
+	StrictMode              bool          // Enable React StrictMode dev checks (double-render & effect remount)
 	EnableDevTools          bool
 	DevToolsFactory         DevToolsFactory
+	DevToolsSock            string // Optional Unix socket path for remote DevTools attach (defaults to $MATRIX_DEVTOOLS_SOCK)
+	DevToolsServerFactory   DevToolsServerFactory
 	DisableOverflowTooltips bool // Disable automatic hover popover revealing truncated text
 	Headless                bool
 }
@@ -49,6 +58,7 @@ func DefaultOptions() Options {
 		SyncOutput:     true,
 		ProbeTimeout:   term.DefaultProbeTimeout,
 		EnableDevTools: true,
+		DevToolsSock:   os.Getenv("MATRIX_DEVTOOLS_SOCK"),
 	}
 }
 
@@ -94,7 +104,13 @@ type Engine struct {
 	caps              term.Capabilities
 	probeState        *term.ProbeState // Render-goroutine owned
 	devToolsOpen      bool
-	highlightRect *term.Rect
+	paintFlashing     bool
+	commitProfiling   bool
+	remoteDevTools    io.Closer
+	flashPrevCells    []term.Cell
+	flashPrevW        int
+	flashPrevH        int
+	highlightRect     *term.Rect
 	hoveredNode       *layout.Node
 	capturedNode      *layout.Node
 	overflowTarget    *layout.Node // Render-goroutine owned
@@ -223,6 +239,7 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 	container.Style.Height = style.Cells(h)
 
 	e.reconciler = fiber.NewReconciler(container, e)
+	e.reconciler.StrictMode = opts.StrictMode
 	e.reconciler.OnSchedule = func(_ fiber.Lanes) {
 		e.wake()
 	}
@@ -287,6 +304,16 @@ func (e *Engine) Run() error {
 	//    writes never stall the UI/input loop, while flushInFlight provides exact PTY backpressure.
 	if !e.opts.Headless {
 		e.startFlusher()
+	}
+
+	// 3b. Start optional remote DevTools Unix-socket server if configured.
+	if e.opts.EnableDevTools && e.opts.DevToolsSock != "" && e.opts.DevToolsServerFactory != nil {
+		if srv, err := e.opts.DevToolsServerFactory(e, e.opts.DevToolsSock); err == nil && srv != nil {
+			e.mu.Lock()
+			e.remoteDevTools = srv
+			e.commitProfiling = true
+			e.mu.Unlock()
+		}
 	}
 
 	// 4. Start off-UI passive effect runner goroutine (UseEffect never blocks paint!).
@@ -455,6 +482,13 @@ func (e *Engine) startFlusher() {
 
 func (e *Engine) shutdown() {
 	e.clearOverflowTooltip()
+	e.mu.Lock()
+	remoteSrv := e.remoteDevTools
+	e.remoteDevTools = nil
+	e.mu.Unlock()
+	if remoteSrv != nil {
+		_ = remoteSrv.Close()
+	}
 	if e.flushCh != nil {
 		close(e.flushCh)
 		e.flushWG.Wait()
@@ -495,6 +529,8 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 	w, h := e.width, e.height
 	th := e.theme
 	hl := e.highlightRect
+	paintFlashing := e.paintFlashing
+	recordCommit := committed && (e.devToolsOpen || e.commitProfiling || e.remoteDevTools != nil)
 	e.mu.Unlock()
 
 	if !committed && !forceFull {
@@ -517,6 +553,9 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 
 	// Paint pass into back CellBuffer (exposing active Caps for unified Canvas graphics).
 	paintStart := time.Now()
+	if forceFull {
+		e.renderer.Back.ExternalDirty = true
+	}
 	e.renderer.Back.Caps = e.Capabilities()
 	baseBG := style.Default
 	if th != nil && th.Canvas.IsSet() {
@@ -531,12 +570,17 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 			if e.overflowTarget.Truncated && e.overflowTarget.Text != "" && !e.overflowTarget.Rect.Empty() &&
 				isNodeMounted(container, portals, e.overflowTarget) {
 				layout.PaintOverflowTooltip(e.renderer.Back, e.overflowTarget.Rect, e.overflowTarget.Text, th)
+				e.renderer.Back.ExternalDirty = true
 			} else {
 				e.clearOverflowTooltip()
 			}
 		}
 	}
 	e.renderer.Cursor = paintRes.Cursor
+	if paintFlashing {
+		e.applyPaintFlashing(e.renderer.Back)
+		e.renderer.Back.ExternalDirty = true
+	}
 	paintDur := time.Since(paintStart)
 
 	// Double-buffered zero-alloc ANSI diff & single-write (or pipelined async) flush.
@@ -581,6 +625,21 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 		FibersBailed:  recStats.FibersBailed,
 		Interrupted:   recStats.Interrupted,
 	}, recStats.SlowComponents)
+
+	if recordCommit {
+		if flameRoot, appRendered := BuildFlameTree(e.reconciler.Snapshot()); flameRoot != nil && appRendered {
+			e.metrics.RecordCommit(CommitRecord{
+				Timestamp:    frameStart,
+				Total:        int64(totalDur),
+				Reconcile:    flameRoot.TreeTime,
+				Commit:       int64(recStats.CommitDuration),
+				Lanes:        uint32(recStats.Lanes),
+				UnitsWorked:  recStats.UnitsProcessed,
+				FibersBailed: recStats.FibersBailed,
+				Root:         flameRoot,
+			})
+		}
+	}
 
 	// Trigger post-paint passive effects (UseEffect).
 	if e.opts.Headless {
@@ -1312,6 +1371,65 @@ func (e *Engine) DevToolsOpen() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.devToolsOpen
+}
+
+// SetPaintFlashing enables or disables DevTools Paint Flashing mode, which tints
+// every cell modified since the previous frame so over-rendering is immediately visible.
+func (e *Engine) SetPaintFlashing(enabled bool) {
+	e.mu.Lock()
+	e.paintFlashing = enabled
+	if !enabled {
+		e.flashPrevCells = nil
+		e.flashPrevW = 0
+		e.flashPrevH = 0
+	}
+	e.forceFull = true
+	e.mu.Unlock()
+	e.wake()
+}
+
+// PaintFlashing reports whether Paint Flashing mode is currently active.
+func (e *Engine) PaintFlashing() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.paintFlashing
+}
+
+// SetCommitProfiling enables or disables per-commit Fiber flamegraph capture
+// (automatically enabled whenever in-process or remote DevTools is attached).
+func (e *Engine) SetCommitProfiling(enabled bool) {
+	e.mu.Lock()
+	e.commitProfiling = enabled
+	e.mu.Unlock()
+}
+
+func (e *Engine) applyPaintFlashing(back *term.Buffer) {
+	if back == nil || len(back.Cells) == 0 {
+		return
+	}
+	n := len(back.Cells)
+	sameSize := e.flashPrevW == back.Width && e.flashPrevH == back.Height && len(e.flashPrevCells) == n
+	if !sameSize {
+		e.flashPrevCells = make([]term.Cell, n)
+		copy(e.flashPrevCells, back.Cells)
+		e.flashPrevW = back.Width
+		e.flashPrevH = back.Height
+		return
+	}
+	tint := style.RGBA(247, 118, 142, 95)
+	for i := 0; i < n; i++ {
+		cur := back.Cells[i]
+		prev := e.flashPrevCells[i]
+		e.flashPrevCells[i] = cur
+		if !cur.Equal(prev) {
+			cur.BG = tint.BlendOver(cur.BG)
+			back.Cells[i] = cur
+			y := i / back.Width
+			if y < len(back.DirtyRows) {
+				back.DirtyRows[y] = true
+			}
+		}
+	}
 }
 
 // SetHighlightRect sets or clears the DevTools live bounding-box overlay highlight.

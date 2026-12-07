@@ -8,21 +8,37 @@ import (
 	"github.com/nickheyer/matrix/term"
 )
 
-// PaintResult carries auxiliary info discovered during painting (such as hardware cursor placement).
+// PaintResult carries auxiliary info discovered during painting (such as hardware cursor placement
+// and composited offscreen layer cache statistics).
 type PaintResult struct {
-	Cursor term.CursorState
+	Cursor        term.CursorState
+	LayerHits     int
+	LayerRepaints int
 }
 
 // Paint renders the root layout tree and all Portal overlay trees into buf, respecting z-index,
-// overflow clipping, alpha compositing, borders, drop shadows, and gradients.
+// overflow clipping, alpha compositing, offscreen layer surfaces, borders, drop shadows, and gradients.
 func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, highlight *term.Rect) PaintResult {
-	buf.Clear(baseBG)
 	var res PaintResult
 
+	rootUsedDamage := false
 	if root != nil {
-		paintNode(root, buf, &res)
+		// Automatically composite the primary root tree via its offscreen layer when floating
+		// Portal overlays are present (or when Style.Layer is opted in), so dragging or updating
+		// a floating window only restores/blits the damaged overlay region without touching clean rows!
+		if (len(portals) > 0 || root.Style.Layer) && root.Rect.W == buf.Width && root.Rect.H == buf.Height && root.Rect.X == 0 && root.Rect.Y == 0 {
+			rootUsedDamage = paintRootLayerSurface(root, buf, &res, baseBG)
+		} else {
+			root.lastCompositeBuf = nil
+			root.lastOverlayRects = root.lastOverlayRects[:0]
+			buf.Clear(baseBG)
+			paintNode(root, buf, &res, false)
+		}
+	} else {
+		buf.Clear(baseBG)
 	}
 
+	var curOverlays []term.Rect
 	if len(portals) > 0 {
 		ordered := make([]*Node, len(portals))
 		copy(ordered, portals)
@@ -34,7 +50,8 @@ func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, hi
 				if len(buf.Images) > 0 {
 					demoteOccludedImages(buf, p)
 				}
-				paintNode(p, buf, &res)
+				paintNode(p, buf, &res, false)
+				collectOverlayBounds(p, &curOverlays)
 			}
 		}
 	}
@@ -46,9 +63,61 @@ func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, hi
 		hlFG := style.RGB(122, 162, 247)
 		buf.FillRect(*highlight, hlBG, 0)
 		buf.DrawBorder(*highlight, style.BorderSingle, style.BorderAll, hlFG, style.NoColor, "", style.TextLeft, hlFG)
+		curOverlays = append(curOverlays, *highlight)
+	}
+
+	if root != nil && rootUsedDamage {
+		root.lastOverlayRects = append(root.lastOverlayRects[:0], curOverlays...)
 	}
 
 	return res
+}
+
+func collectOverlayBounds(n *Node, out *[]term.Rect) {
+	if n == nil || n.Rect.Empty() {
+		return
+	}
+	if n.Style.BG.IsSet() || n.Style.Border != style.BorderNone || n.Kind != KindBox {
+		r := n.Rect
+		if n.Style.Shadow {
+			r.W += 2
+			r.H += 1
+		}
+		*out = append(*out, r)
+		return
+	}
+	for _, ch := range n.Children {
+		collectOverlayBounds(ch, out)
+	}
+}
+
+func paintRootLayerSurface(root *Node, buf *term.Buffer, res *PaintResult, baseBG style.Color) bool {
+	valid := !root.PaintDirty &&
+		root.layerBuf != nil &&
+		root.layerW == root.Rect.W &&
+		root.layerH == root.Rect.H &&
+		root.layerBuf.Caps == buf.Caps &&
+		root.layerBaseBG == baseBG
+
+	// Incremental damage-rect path: root is clean and buf already holds root.layerBuf from the
+	// previous frame -> restore ONLY the rects covered by previous overlays and leave all other
+	// rows clean so DiffEncode skips them in O(1)!
+	if valid && !buf.ExternalDirty && root.lastCompositeBuf == buf && len(root.layerBuf.Images) == 0 {
+		res.LayerHits++
+		for _, r := range root.lastOverlayRects {
+			buf.BlitRect(root.layerBuf, r)
+		}
+		if root.layerCursor.Visible && buf.Clip().Contains(root.layerCursor.X, root.layerCursor.Y) {
+			res.Cursor = root.layerCursor
+		}
+		return true
+	}
+
+	// Full root composite (either root repainted or buf had external mutations like PaintFlashing/Resize).
+	paintLayerSurface(root, buf, res, true, baseBG)
+	buf.ExternalDirty = false
+	root.lastCompositeBuf = buf
+	return true
 }
 
 // demoteOccludedImages falls back any native Kitty/Sixel image overlapped by visible nodes in
@@ -70,16 +139,110 @@ func demoteOccludedImages(buf *term.Buffer, n *Node) {
 	}
 }
 
-func paintNode(n *Node, buf *term.Buffer, res *PaintResult) {
+func paintLayerSurface(n *Node, buf *term.Buffer, res *PaintResult, isRoot bool, baseBG style.Color) {
 	if n == nil || n.Rect.Empty() {
+		return
+	}
+	if !isRoot && n.Rect.Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 {
+		return
+	}
+
+	// Draw drop shadow onto destination buffer before blitting so it alpha-blends with the live backdrop.
+	if !isRoot && n.Style.Shadow {
+		sc := n.Style.ShadowColor
+		if !sc.IsSet() {
+			sc = style.RGBA(0, 0, 0, 140)
+		}
+		buf.DrawShadow(n.Rect, sc)
+	}
+
+	valid := !n.PaintDirty &&
+		n.layerBuf != nil &&
+		n.layerW == n.Rect.W &&
+		n.layerH == n.Rect.H &&
+		n.layerBuf.Caps == buf.Caps &&
+		(!isRoot || n.layerBaseBG == baseBG)
+
+	if valid {
+		res.LayerHits++
+	} else {
+		res.LayerRepaints++
+		if n.layerBuf == nil {
+			n.layerBuf = term.NewBuffer(n.Rect.W, n.Rect.H)
+		} else if n.layerBuf.Width != n.Rect.W || n.layerBuf.Height != n.Rect.H {
+			n.layerBuf.Resize(n.Rect.W, n.Rect.H)
+		}
+		n.layerBuf.Caps = buf.Caps
+		if isRoot {
+			n.layerBuf.Clear(baseBG)
+		} else {
+			n.layerBuf.ClearTransparent()
+		}
+
+		ox, oy := n.Rect.X, n.Rect.Y
+		if ox != 0 || oy != 0 {
+			offsetSubtreeGeometry(n, -ox, -oy)
+		}
+		var layerRes PaintResult
+		paintNode(n, n.layerBuf, &layerRes, true)
+		if ox != 0 || oy != 0 {
+			offsetSubtreeGeometry(n, ox, oy)
+		}
+		res.LayerHits += layerRes.LayerHits
+		res.LayerRepaints += layerRes.LayerRepaints
+
+		n.layerW = n.Rect.W
+		n.layerH = n.Rect.H
+		n.layerBaseBG = baseBG
+		n.layerCursor = layerRes.Cursor
+		n.PaintDirty = false
+	}
+
+	buf.Blit(n.layerBuf, n.Rect.X, n.Rect.Y)
+
+	if n.layerCursor.Visible {
+		cx := n.layerCursor.X + n.Rect.X
+		cy := n.layerCursor.Y + n.Rect.Y
+		if buf.Clip().Contains(cx, cy) {
+			res.Cursor = term.CursorState{
+				X:       cx,
+				Y:       cy,
+				Visible: true,
+				Shape:   n.layerCursor.Shape,
+			}
+		}
+	}
+}
+
+func offsetSubtreeGeometry(n *Node, dx, dy int) {
+	if n == nil {
+		return
+	}
+	n.Rect.X += dx
+	n.Rect.Y += dy
+	n.ContentRect.X += dx
+	n.ContentRect.Y += dy
+	n.ClipRect.X += dx
+	n.ClipRect.Y += dy
+	for _, ch := range n.Children {
+		offsetSubtreeGeometry(ch, dx, dy)
+	}
+}
+
+func paintNode(n *Node, buf *term.Buffer, res *PaintResult, skipLayer bool) {
+	if n == nil || n.Rect.Empty() {
+		return
+	}
+	if !skipLayer && n.Style.Layer && (!n.Style.BG.IsSet() || n.Style.BG.IsOpaque()) {
+		paintLayerSurface(n, buf, res, false, style.NoColor)
 		return
 	}
 	if n.Rect.Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 {
 		return
 	}
 
-	// Draw drop shadow beneath elevated box if requested.
-	if n.Style.Shadow {
+	// Draw drop shadow beneath elevated box if requested (already drawn on parent when skipLayer).
+	if n.Style.Shadow && !skipLayer {
 		sc := n.Style.ShadowColor
 		if !sc.IsSet() {
 			sc = style.RGBA(0, 0, 0, 140)
@@ -324,7 +487,7 @@ func paintChildren(parent *Node, buf *term.Buffer, res *PaintResult) {
 	}
 	if !needsSort {
 		for _, ch := range parent.Children {
-			paintNode(ch, buf, res)
+			paintNode(ch, buf, res, false)
 		}
 		return
 	}
@@ -332,7 +495,7 @@ func paintChildren(parent *Node, buf *term.Buffer, res *PaintResult) {
 	copy(ordered, parent.Children)
 	slices.SortStableFunc(ordered, compareStackOrder)
 	for _, ch := range ordered {
-		paintNode(ch, buf, res)
+		paintNode(ch, buf, res, false)
 	}
 }
 

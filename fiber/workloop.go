@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"fmt"
+	"math/bits"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ type RenderStats struct {
 	RenderDuration time.Duration
 	CommitDuration time.Duration
 	Lanes          Lanes
+	ExpiredLanes   Lanes
 	Interrupted    bool
 	SlowComponents []SlowRenderRecord
 }
@@ -31,11 +33,13 @@ type SlowRenderRecord struct {
 
 // fiberRoot is the top-level container anchoring the double-buffered Fiber trees.
 type fiberRoot struct {
-	current      *Fiber
-	container    *layout.Node
-	portals      []*layout.Node
-	pendingLanes Lanes
-	rootElement  vdom.Node
+	current         *Fiber
+	container       *layout.Node
+	portals         []*layout.Node
+	pendingLanes    Lanes
+	expiredLanes    Lanes
+	expirationTimes [32]time.Time
+	rootElement     vdom.Node
 }
 
 type contextEntry struct {
@@ -74,13 +78,20 @@ type Reconciler struct {
 	contextStack []contextEntry
 
 	// Queued effects from last commit
+	pendingLayoutDestroys []Cleanup
 	pendingLayoutEffects  []*effect
 	pendingPassiveEffects []*effect
 	pendingDestroyEffects []Cleanup
 
+	// StrictMode enables double-invoking pure render functions and double-mounting effects.
+	StrictMode bool
+
 	// Watchdog threshold for slow-render profiling
-	SlowThreshold time.Duration
-	lastStats     RenderStats
+	SlowThreshold        time.Duration
+	lastStats            RenderStats
+	starvationPromotions atomic.Uint64
+	commitSeq            uint64
+	renderSeq            uint64
 }
 
 // NewReconciler creates a Reconciler mounted onto a root layout.Node container.
@@ -120,8 +131,9 @@ func (r *Reconciler) Portals() []*layout.Node {
 func (r *Reconciler) Snapshot() *FiberSnapshot {
 	r.mu.Lock()
 	cur := r.root.current
+	seq := r.commitSeq
 	r.mu.Unlock()
-	return SnapshotTree(cur)
+	return snapshotTreeWithSeq(cur, seq)
 }
 
 // Render schedules a root VDOM element update on SyncLane.
@@ -226,6 +238,47 @@ func (r *Reconciler) LastStats() RenderStats {
 	return r.lastStats
 }
 
+// StarvationPromotions returns the total count of starved low-priority lanes promoted to urgent.
+func (r *Reconciler) StarvationPromotions() uint64 {
+	return r.starvationPromotions.Load()
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Services != nil {
+		if clk := r.Services.Clock(); clk != nil {
+			return clk.Now()
+		}
+	}
+	return time.Now()
+}
+
+// markStarvedLanesAsExpired assigns expiration deadlines to pending lanes and promotes
+// any lane whose deadline has elapsed so low-priority work can never starve under continuous input.
+// Caller must hold r.mu.
+func (r *Reconciler) markStarvedLanesAsExpired(now time.Time) {
+	lanes := r.root.pendingLanes
+	for lanes != NoLanes {
+		idx := bits.TrailingZeros32(uint32(lanes))
+		lane := Lanes(1 << idx)
+		lanes &^= lane
+
+		exp := r.root.expirationTimes[idx]
+		if exp.IsZero() {
+			timeout := LaneExpirationTimeout(lane)
+			if timeout > 0 {
+				r.root.expirationTimes[idx] = now.Add(timeout)
+			}
+			continue
+		}
+		if !now.Before(exp) {
+			if !IncludesSomeLane(r.root.expiredLanes, lane) {
+				r.starvationPromotions.Add(1)
+			}
+			r.root.expiredLanes = MergeLanes(r.root.expiredLanes, lane)
+		}
+	}
+}
+
 // PerformWork runs one synchronous or time-sliced concurrent reconciliation step.
 // Returns (committed, hasMoreWork).
 func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
@@ -237,8 +290,17 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 		r.mu.Unlock()
 		return false, false
 	}
+	r.markStarvedLanesAsExpired(r.now())
+
+	expired := r.root.expiredLanes & pending
 	nextLane := GetHighestPriorityLane(pending)
 	urgent := IsUrgent(nextLane)
+	if expired != NoLanes {
+		// Promote expired lanes to synchronous execution alongside the highest pending lane
+		// so starved transitions/defaults commit promptly without dropping urgent input.
+		nextLane = MergeLanes(nextLane, expired)
+		urgent = true
+	}
 
 	// If a higher-priority lane arrived while we had a paused lower-priority WIP tree,
 	// preempt it cleanly by starting a fresh WIP pass for the urgent lane!
@@ -249,7 +311,7 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 
 	renderStart := time.Now()
 	deadline := renderStart.Add(timeSlice)
-	stats := RenderStats{Lanes: nextLane}
+	stats := RenderStats{Lanes: nextLane, ExpiredLanes: expired}
 
 	// Work loop (synchronous for UrgentLanes, time-sliced interruptible for Concurrent lanes!)
 	for r.wip != nil {
@@ -317,8 +379,17 @@ func (r *Reconciler) FlushPassiveEffects() {
 			safeCallCleanup(eff.destroy)
 			eff.destroy = nil
 		}
+		eff.active = false
 		if eff.create != nil {
+			if eff.strictDoubleMount {
+				d1 := safeCallEffect(eff.create)
+				if d1 != nil {
+					safeCallCleanup(d1)
+				}
+				eff.strictDoubleMount = false
+			}
 			eff.destroy = safeCallEffect(eff.create)
+			eff.active = true
 		}
 	}
 }
@@ -331,13 +402,23 @@ func (r *Reconciler) Unmount() {
 	if cur != nil {
 		r.collectSubtreeCleanups(cur)
 	}
+	for _, d := range r.pendingLayoutDestroys {
+		safeCallCleanup(d)
+	}
+	r.pendingLayoutDestroys = r.pendingLayoutDestroys[:0]
 	r.FlushPassiveEffects()
 }
 
 func (r *Reconciler) prepareFreshStack(lanes Lanes) {
 	r.contextStack = r.contextStack[:0]
 	r.wipRenderLanes = lanes
+	r.renderSeq = r.commitSeq + 1
 	r.wipRoot = createWorkInProgress(r.root.current, nil)
+	if r.StrictMode {
+		r.wipRoot.Mode |= ModeStrict
+	} else {
+		r.wipRoot.Mode &^= ModeStrict
+	}
 	r.wip = r.wipRoot
 }
 
@@ -349,13 +430,15 @@ func (r *Reconciler) performUnitOfWork(unit *Fiber, stats *RenderStats) {
 	unit.MemoizedProps = unit.PendingProps
 
 	if unit.Tag == FunctionComponent || unit.Tag == MemoComponent {
-		dur := time.Since(start)
-		unit.ActualDuration = dur
-		if r.SlowThreshold > 0 && dur > r.SlowThreshold {
-			stats.SlowComponents = append(stats.SlowComponents, SlowRenderRecord{
-				Name:     unit.Name,
-				Duration: dur,
-			})
+		if unit.LastCommitSeq == r.renderSeq {
+			dur := time.Since(start)
+			unit.ActualDuration = dur
+			if r.SlowThreshold > 0 && dur > r.SlowThreshold {
+				stats.SlowComponents = append(stats.SlowComponents, SlowRenderRecord{
+					Name:     unit.Name,
+					Duration: dur,
+				})
+			}
 		}
 	}
 
@@ -378,7 +461,7 @@ func (r *Reconciler) beginWork(current, wip *Fiber, renderLanes Lanes, stats *Re
 	//    skips rendering and descends ONLY down dirty ChildLanes paths!
 	//    A boundary re-entering beginWork after capturing an error/suspension (DidCapture)
 	//    must never bail out, or it would re-clone already-cloned WIP children.
-	if current != nil && wip.Tag != HostRoot && wip.Flags&DidCapture == 0 && !IncludesSomeLane(wip.Lanes, renderLanes) {
+	if current != nil && wip.Tag != HostRoot && wip.Tag != OffscreenComponent && wip.Flags&DidCapture == 0 && !IncludesSomeLane(wip.Lanes, renderLanes) {
 		canBail := wip.ClonedWithoutUpdate
 		if !canBail && wip.Tag == MemoComponent {
 			if wip.CompareFn != nil {
@@ -477,6 +560,14 @@ func (r *Reconciler) beginWork(current, wip *Fiber, renderLanes Lanes, stats *Re
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
 
+	case StrictMode:
+		wip.Mode |= ModeStrict
+		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
+		return wip.Child
+
+	case OffscreenComponent:
+		return r.updateOffscreenComponent(current, wip, renderLanes)
+
 	case FunctionComponent, MemoComponent:
 		return r.updateFunctionComponent(current, wip, renderLanes)
 	}
@@ -484,24 +575,83 @@ func (r *Reconciler) beginWork(current, wip *Fiber, renderLanes Lanes, stats *Re
 	return nil
 }
 
-func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes Lanes) *Fiber {
-	ctx := &Ctx{
-		reconciler:     r,
-		current:        current,
-		workInProgress: wip,
-		renderLanes:    renderLanes,
-		isMount:        current == nil || current.MemoizedState == nil,
+func (r *Reconciler) updateOffscreenComponent(current, wip *Fiber, renderLanes Lanes) *Fiber {
+	props, _ := wip.PendingProps.(vdom.ActivityProps)
+	nextHidden := props.Mode == vdom.ActivityHidden
+	wasHidden := current != nil && current.Hidden
+	wip.Hidden = nextHidden
+
+	if nextHidden {
+		if current != nil && !wasHidden {
+			// Visible -> Hidden transition: tear down effects & detach host nodes on commit,
+			// preserving all child Fibers, Hook state, and scroll offsets intact!
+			wip.Flags |= Visibility
+		}
+		if !IncludesSomeLane(renderLanes, OffscreenLane) {
+			// Defer hidden subtree reconciliation to lowest-priority OffscreenLane so hidden
+			// tabs never steal frame budget from visible UI.
+			wip.Lanes = MergeLanes(wip.Lanes, OffscreenLane)
+			if current != nil {
+				wip.Child = current.Child
+				return nil
+			}
+			return nil
+		}
+		// OffscreenLane pre-render pass: reconcile hidden children quietly (effects stay suspended).
+		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
+		return wip.Child
 	}
-	wip.ContextDeps = nil
+
+	// Visible mode!
+	if current != nil && wasHidden {
+		// Hidden -> Visible transition: re-attach host nodes and re-mount suspended effects.
+		wip.Flags |= Visibility
+		// Promote any pending OffscreenLane work in the subtree so reveal renders fresh state immediately.
+		promoteOffscreenSubtree(current.Child, renderLanes)
+	}
+	wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
+	return wip.Child
+}
+
+func promoteOffscreenSubtree(f *Fiber, lane Lanes) {
+	for cur := f; cur != nil; cur = cur.Sibling {
+		if IncludesSomeLane(cur.Lanes, OffscreenLane) {
+			cur.Lanes = MergeLanes(RemoveLanes(cur.Lanes, OffscreenLane), lane)
+			if cur.Alternate != nil {
+				cur.Alternate.Lanes = MergeLanes(RemoveLanes(cur.Alternate.Lanes, OffscreenLane), lane)
+			}
+		}
+		if IncludesSomeLane(cur.ChildLanes, OffscreenLane) {
+			cur.ChildLanes = MergeLanes(RemoveLanes(cur.ChildLanes, OffscreenLane), lane)
+			if cur.Alternate != nil {
+				cur.Alternate.ChildLanes = MergeLanes(RemoveLanes(cur.Alternate.ChildLanes, OffscreenLane), lane)
+			}
+			promoteOffscreenSubtree(cur.Child, lane)
+		}
+	}
+}
+
+func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes Lanes) *Fiber {
+	strict := wip.Mode&ModeStrict != 0
+	isMount := current == nil || current.MemoizedState == nil
 	wip.RenderCount++
+	wip.LastCommitSeq = r.renderSeq
 
-	var rendered vdom.Node
-	var caughtErr error
-	var caughtStack string
-	var suspended bool
-	var suspSig suspenseSignal
+	runOnce := func() (rendered vdom.Node, caughtErr error, caughtStack string, suspended bool, suspSig suspenseSignal) {
+		ctx := &Ctx{
+			reconciler:     r,
+			current:        current,
+			workInProgress: wip,
+			renderLanes:    renderLanes,
+			isMount:        isMount,
+		}
+		wip.ContextDeps = nil
+		wip.Effects = wip.Effects[:0]
+		wip.Flags &^= Passive | Layout
+		if isMount {
+			wip.MemoizedState = nil
+		}
 
-	func() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				if sig, ok := rec.(suspenseSignal); ok {
@@ -520,7 +670,14 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 		if wip.RenderFn != nil {
 			rendered = wip.RenderFn(ctx, wip.PendingProps)
 		}
-	}()
+		return
+	}
+
+	rendered, caughtErr, caughtStack, suspended, suspSig := runOnce()
+	if strict && !suspended && caughtErr == nil {
+		// StrictMode: double-invoke pure render function to surface impure side effects.
+		rendered, caughtErr, caughtStack, suspended, suspSig = runOnce()
+	}
 
 	if suspended {
 		// Unwind to nearest eligible Suspense boundary and subscribe it to wake when ready.
@@ -674,6 +831,13 @@ func (r *Reconciler) completeWork(current, wip *Fiber) {
 		treeDur += ch.TreeBaseDuration
 	}
 	wip.SubtreeFlags = subtreeFlags
+	if wip.Tag == OffscreenComponent && wip.Hidden {
+		// Collapse any pending lanes inside a hidden Activity into OffscreenLane so
+		// hidden-tab updates never keep higher-priority lanes spinning at the root.
+		if childLanes != NoLanes {
+			childLanes = OffscreenLane
+		}
+	}
 	wip.ChildLanes = childLanes
 	wip.TreeBaseDuration = treeDur
 }
@@ -684,21 +848,23 @@ func (r *Reconciler) completeWork(current, wip *Fiber) {
 // 3. Synchronous Layout effects (UseLayoutEffect)
 // 4. Queue Passive effects (UseEffect) for post-paint asynchronous execution
 func (r *Reconciler) commitRoot(finishedWork *Fiber, committedLanes Lanes) {
+	r.pendingLayoutDestroys = r.pendingLayoutDestroys[:0]
 	r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
 
 	// 1. Commit hook update queues for committedLanes, apply deletions, host updates, and collect effects.
 	commitHookQueues(finishedWork, committedLanes)
-	r.commitMutationEffects(finishedWork)
+	r.commitMutationEffects(finishedWork, false)
 
 	// Synchronize host container children cleanly from the committed fiber tree.
 	r.syncHostTree(r.root.container, finishedWork)
 
-	// Collect mounted Portal roots.
+	// Collect mounted Portal roots (excluding portals inside hidden Activity boundaries).
 	var portals []*layout.Node
 	collectPortals(finishedWork, &portals)
 
 	// 2. Swap current pointer atomically and preserve any lanes queued concurrently during render!
 	r.mu.Lock()
+	r.commitSeq = r.renderSeq
 	r.root.current = finishedWork
 	r.root.portals = portals
 	remaining := MergeLanes(finishedWork.Lanes, finishedWork.ChildLanes)
@@ -706,17 +872,36 @@ func (r *Reconciler) commitRoot(finishedWork *Fiber, committedLanes Lanes) {
 		remaining = MergeLanes(remaining, s.lane)
 	}
 	r.root.pendingLanes = remaining
-	_ = committedLanes
+	r.root.expiredLanes = RemoveLanes(r.root.expiredLanes, committedLanes) & remaining
+	// Clear expiration deadlines for any lanes no longer pending.
+	for i := 0; i < 32; i++ {
+		if !IncludesSomeLane(remaining, Lanes(1<<i)) {
+			r.root.expirationTimes[i] = time.Time{}
+		}
+	}
 	r.mu.Unlock()
 
-	// 3. Execute synchronous Layout effects.
+	// 3. Execute synchronous Layout cleanups (from unmounts / Activity hide) and Layout effects.
+	for _, d := range r.pendingLayoutDestroys {
+		safeCallCleanup(d)
+	}
+	r.pendingLayoutDestroys = r.pendingLayoutDestroys[:0]
 	for _, eff := range r.pendingLayoutEffects {
 		if eff.destroy != nil {
 			safeCallCleanup(eff.destroy)
 			eff.destroy = nil
 		}
+		eff.active = false
 		if eff.create != nil {
+			if eff.strictDoubleMount {
+				d1 := safeCallEffect(eff.create)
+				if d1 != nil {
+					safeCallCleanup(d1)
+				}
+				eff.strictDoubleMount = false
+			}
 			eff.destroy = safeCallEffect(eff.create)
+			eff.active = true
 		}
 	}
 	r.pendingLayoutEffects = r.pendingLayoutEffects[:0]
@@ -736,9 +921,28 @@ func commitHookQueues(f *Fiber, committedLanes Lanes) {
 	}
 }
 
-func (r *Reconciler) commitMutationEffects(f *Fiber) {
+func (r *Reconciler) commitMutationEffects(f *Fiber, inHidden bool) {
 	if f == nil {
 		return
+	}
+
+	// Handle Activity/Offscreen visibility transitions!
+	if f.Tag == OffscreenComponent {
+		if f.Hidden {
+			if f.Flags&Visibility != 0 && !inHidden {
+				// Visible -> Hidden: run effect cleanups without unmounting Fibers or Hook state.
+				r.collectSubtreeCleanups(f)
+			}
+			// Suppress effect execution inside hidden subtrees, while still committing deletions/host updates.
+			r.commitMutationEffectsChildren(f, true)
+			return
+		}
+		if f.Flags&Visibility != 0 && !inHidden {
+			// Hidden -> Visible: commit normal child updates first, then reappear any suspended effects.
+			r.commitMutationEffectsChildren(f, false)
+			r.reappearSubtreeEffects(f)
+			return
+		}
 	}
 
 	// Process deletions first (runs component unmount cleanups!).
@@ -751,33 +955,93 @@ func (r *Reconciler) commitMutationEffects(f *Fiber) {
 
 	// Descend only if subtree actually has flags.
 	if f.SubtreeFlags != NoFlags {
-		for ch := f.Child; ch != nil; ch = ch.Sibling {
-			r.commitMutationEffects(ch)
-		}
+		r.commitMutationEffectsChildren(f, inHidden)
 	}
 
 	// Apply host property mutations.
 	if f.Flags&Update != 0 {
 		if node, ok := f.StateNode.(*layout.Node); ok {
 			if props, ok2 := f.PendingProps.(vdom.HostProps); ok2 {
+				posOnly := false
+				if node.Style.Layer && props.Style.Layer && f.Alternate != nil {
+					if prevProps, ok3 := f.Alternate.MemoizedProps.(vdom.HostProps); ok3 {
+						posOnly = hostPropsOnlyPositionChanged(prevProps, props)
+					}
+				}
 				applyHostProps(node, props)
-				node.MarkDirty()
+				if posOnly {
+					node.MarkLayoutOnlyDirty()
+				} else {
+					node.MarkDirty()
+				}
 			}
 		}
 	}
 
-	// Queue Layout and Passive effects discovered on this fiber.
+	// Queue Layout and Passive effects discovered on this fiber (suppressed while inside hidden Activity).
 	if len(f.Effects) > 0 {
+		if !inHidden {
+			r.mu.Lock()
+			for _, eff := range f.Effects {
+				if eff.kind == effectLayout {
+					r.pendingLayoutEffects = append(r.pendingLayoutEffects, eff)
+				} else {
+					r.pendingPassiveEffects = append(r.pendingPassiveEffects, eff)
+				}
+			}
+			r.mu.Unlock()
+		}
+		f.Effects = f.Effects[:0]
+	}
+}
+
+func (r *Reconciler) commitMutationEffectsChildren(f *Fiber, inHidden bool) {
+	for ch := f.Child; ch != nil; ch = ch.Sibling {
+		r.commitMutationEffects(ch, inHidden)
+	}
+}
+
+func (r *Reconciler) reappearSubtreeEffects(f *Fiber) {
+	if f == nil {
+		return
+	}
+	for ch := f.Child; ch != nil; ch = ch.Sibling {
+		if ch.Tag == OffscreenComponent && ch.Hidden {
+			// Keep nested hidden Activities suspended.
+			continue
+		}
+		r.reappearSubtreeEffects(ch)
+	}
+	for hk := f.MemoizedState; hk != nil; hk = hk.next {
+		eff, ok := hk.memoizedState.(*effect)
+		if !ok || eff == nil || eff.active || eff.create == nil {
+			continue
+		}
+		// Skip if already queued by this commit's render pass.
 		r.mu.Lock()
-		for _, eff := range f.Effects {
-			if eff.kind == effectLayout {
+		queued := false
+		if eff.kind == effectLayout {
+			for _, existing := range r.pendingLayoutEffects {
+				if existing == eff {
+					queued = true
+					break
+				}
+			}
+			if !queued {
 				r.pendingLayoutEffects = append(r.pendingLayoutEffects, eff)
-			} else {
+			}
+		} else {
+			for _, existing := range r.pendingPassiveEffects {
+				if existing == eff {
+					queued = true
+					break
+				}
+			}
+			if !queued {
 				r.pendingPassiveEffects = append(r.pendingPassiveEffects, eff)
 			}
 		}
 		r.mu.Unlock()
-		f.Effects = f.Effects[:0]
 	}
 }
 
@@ -789,12 +1053,19 @@ func (r *Reconciler) collectSubtreeCleanups(f *Fiber) {
 		r.collectSubtreeCleanups(ch)
 	}
 	for hk := f.MemoizedState; hk != nil; hk = hk.next {
-		if eff, ok := hk.memoizedState.(*effect); ok && eff.destroy != nil {
-			destroy := eff.destroy
-			eff.destroy = nil
-			r.mu.Lock()
-			r.pendingDestroyEffects = append(r.pendingDestroyEffects, destroy)
-			r.mu.Unlock()
+		if eff, ok := hk.memoizedState.(*effect); ok && eff != nil {
+			eff.active = false
+			if eff.destroy != nil {
+				destroy := eff.destroy
+				eff.destroy = nil
+				if eff.kind == effectLayout {
+					r.pendingLayoutDestroys = append(r.pendingLayoutDestroys, destroy)
+				} else {
+					r.mu.Lock()
+					r.pendingDestroyEffects = append(r.pendingDestroyEffects, destroy)
+					r.mu.Unlock()
+				}
+			}
 		}
 	}
 }
@@ -831,6 +1102,9 @@ func (r *Reconciler) syncHostTree(hostParent *layout.Node, fiberParent *Fiber) {
 
 func syncDescendantHostFibers(r *Reconciler, f *Fiber) {
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
+		if ch.Tag == OffscreenComponent && ch.Hidden {
+			continue
+		}
 		switch ch.Tag {
 		case HostComponent, HostText, HostCanvas, Portal:
 			if hn, ok := ch.StateNode.(*layout.Node); ok {
@@ -844,6 +1118,9 @@ func syncDescendantHostFibers(r *Reconciler, f *Fiber) {
 
 func collectDirectHostChildren(f *Fiber, out *[]*layout.Node) {
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
+		if ch.Tag == OffscreenComponent && ch.Hidden {
+			continue
+		}
 		switch ch.Tag {
 		case HostComponent, HostText, HostCanvas:
 			if hn, ok := ch.StateNode.(*layout.Node); ok {
@@ -860,6 +1137,9 @@ func collectDirectHostChildren(f *Fiber, out *[]*layout.Node) {
 
 func collectPortals(f *Fiber, out *[]*layout.Node) {
 	if f == nil {
+		return
+	}
+	if f.Tag == OffscreenComponent && f.Hidden {
 		return
 	}
 	if f.Tag == Portal {
@@ -917,6 +1197,27 @@ func hostPropsEqual(a, b vdom.HostProps) bool {
 		return false
 	}
 	return a.Style.Equal(b.Style)
+}
+
+func hostPropsOnlyPositionChanged(a, b vdom.HostProps) bool {
+	if a.Text != b.Text ||
+		a.ScrollX != b.ScrollX ||
+		a.ScrollY != b.ScrollY ||
+		a.FocusID != b.FocusID ||
+		a.Focusable != b.Focusable ||
+		a.FocusTabIndex != b.FocusTabIndex ||
+		a.FocusTrap != b.FocusTrap ||
+		a.TestID != b.TestID ||
+		a.Cursor != b.Cursor ||
+		a.CanvasDraw != nil || b.CanvasDraw != nil {
+		return false
+	}
+	sa, sb := a.Style, b.Style
+	sa.Top, sb.Top = nil, nil
+	sa.Right, sb.Right = nil, nil
+	sa.Bottom, sb.Bottom = nil, nil
+	sa.Left, sb.Left = nil, nil
+	return sa.Equal(sb)
 }
 
 func hasHandlers(h layout.EventHandlers) bool {

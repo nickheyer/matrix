@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,11 +29,48 @@ const (
 
 // effect represents a queued UseEffect or UseLayoutEffect entry on a Fiber.
 type effect struct {
-	kind    effectKind
-	create  func() Cleanup
-	destroy Cleanup
-	deps    []any
-	changed bool
+	kind              effectKind
+	create            func() Cleanup
+	destroy           Cleanup
+	deps              []any
+	changed           bool
+	active            bool
+	strictDoubleMount bool
+}
+
+// hookKind identifies the hook constructor that allocated a hook slot (used by DevTools Pro).
+type hookKind uint8
+
+const (
+	hookUnknown hookKind = iota
+	hookState
+	hookReducer
+	hookRef
+	hookMemo
+	hookEffect
+	hookLayoutEffect
+	hookId
+)
+
+func (k hookKind) String() string {
+	switch k {
+	case hookState:
+		return "State"
+	case hookReducer:
+		return "Reducer"
+	case hookRef:
+		return "Ref"
+	case hookMemo:
+		return "Memo"
+	case hookEffect:
+		return "Effect"
+	case hookLayoutEffect:
+		return "LayoutEffect"
+	case hookId:
+		return "Id"
+	default:
+		return "Hook"
+	}
 }
 
 // Ref holds a mutable value that persists across renders without triggering re-renders.
@@ -42,6 +80,7 @@ type Ref[T any] struct {
 
 // hook is a single node in a Fiber's linked hook list (mirrors ReactFiberHooks.js).
 type hook struct {
+	kind          hookKind
 	memoizedState any
 	queue         *updateQueue
 	next          *hook
@@ -86,7 +125,7 @@ func (q *updateQueue) peek(renderLanes Lanes) (applied []stateUpdate, skippedLan
 		return nil, NoLanes
 	}
 	for _, u := range q.pending {
-		if IsSubsetOfLanes(renderLanes, u.lane) || u.lane == NoLanes {
+		if IsSubsetOfLanes(renderLanes, u.lane) || u.lane == NoLanes || IncludesSomeLane(renderLanes, OffscreenLane) {
 			applied = append(applied, u)
 		} else {
 			skippedLanes = MergeLanes(skippedLanes, u.lane)
@@ -109,7 +148,7 @@ func (q *updateQueue) commit(committedLanes Lanes) {
 	remaining := make([]stateUpdate, 0, len(q.pending))
 	for i := 0; i < limit; i++ {
 		u := q.pending[i]
-		if !IsSubsetOfLanes(committedLanes, u.lane) && u.lane != NoLanes {
+		if !IsSubsetOfLanes(committedLanes, u.lane) && u.lane != NoLanes && !IncludesSomeLane(committedLanes, OffscreenLane) {
 			remaining = append(remaining, u)
 		}
 	}
@@ -206,6 +245,7 @@ func (c *Ctx) nextHook() (*hook, bool) {
 	c.currentHook = cur
 
 	clone := &hook{
+		kind:          cur.kind,
 		memoizedState: cur.memoizedState,
 		queue:         cur.queue,
 	}
@@ -239,6 +279,7 @@ func UseState[T any](c *Ctx, initial T) (T, func(T)) {
 func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 	hk, mounted := c.nextHook()
 	if mounted {
+		hk.kind = hookState
 		q := &updateQueue{
 			lastRenderedState: initial,
 			fiber:             c.workInProgress,
@@ -279,6 +320,9 @@ func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 // UseReducer manages complex state transitions via a pure reducer(state, action) function.
 func UseReducer[S, A any](c *Ctx, reducer func(S, A) S, initial S) (S, func(A)) {
 	state, setFn := UseStateFunc(c, initial)
+	if c.workInProgressHk != nil {
+		c.workInProgressHk.kind = hookReducer
+	}
 	dispatch := func(action A) {
 		setFn(func(prev S) S {
 			return reducer(prev, action)
@@ -291,6 +335,7 @@ func UseReducer[S, A any](c *Ctx, reducer func(S, A) S, initial S) (S, func(A)) 
 func UseRef[T any](c *Ctx, initial T) *Ref[T] {
 	hk, mounted := c.nextHook()
 	if mounted {
+		hk.kind = hookRef
 		r := &Ref[T]{Current: initial}
 		hk.memoizedState = r
 		return r
@@ -298,15 +343,22 @@ func UseRef[T any](c *Ctx, initial T) *Ref[T] {
 	return hk.memoizedState.(*Ref[T])
 }
 
+type valueInspectable interface {
+	inspectValue() any
+}
+
 type memoState[T any] struct {
 	value T
 	deps  []any
 }
 
+func (m *memoState[T]) inspectValue() any { return m.value }
+
 // UseMemo caches an expensive derived calculation and recomputes only when deps change.
 func UseMemo[T any](c *Ctx, compute func() T, deps ...any) T {
 	hk, mounted := c.nextHook()
 	if mounted {
+		hk.kind = hookMemo
 		val := compute()
 		hk.memoizedState = &memoState[T]{value: val, deps: cloneDeps(deps)}
 		return val
@@ -341,6 +393,11 @@ var OnMount = struct{ mountOnly bool }{mountOnly: true}
 
 func pushEffect(c *Ctx, kind effectKind, create func() Cleanup, deps []any) {
 	hk, mounted := c.nextHook()
+	if kind == effectLayout {
+		hk.kind = hookLayoutEffect
+	} else {
+		hk.kind = hookEffect
+	}
 	var prevEff *effect
 	if !mounted && hk.memoizedState != nil {
 		prevEff = hk.memoizedState.(*effect)
@@ -348,13 +405,15 @@ func pushEffect(c *Ctx, kind effectKind, create func() Cleanup, deps []any) {
 
 	changed := mounted || len(deps) == 0 || !depsEqual(prevEff.deps, deps)
 	eff := &effect{
-		kind:    kind,
-		create:  create,
-		deps:    cloneDeps(deps),
-		changed: changed,
+		kind:              kind,
+		create:            create,
+		deps:              cloneDeps(deps),
+		changed:           changed,
+		strictDoubleMount: mounted && c.workInProgress != nil && c.workInProgress.Mode&ModeStrict != 0,
 	}
 	if prevEff != nil {
 		eff.destroy = prevEff.destroy
+		eff.active = prevEff.active
 	}
 	hk.memoizedState = eff
 
@@ -435,6 +494,7 @@ func UseDeferredValue[T any](c *Ctx, value T) T {
 func UseId(c *Ctx) string {
 	hk, mounted := c.nextHook()
 	if mounted {
+		hk.kind = hookId
 		c.idCounter++
 		id := fmt.Sprintf(":r%d-%d:", c.workInProgress.ID, c.idCounter)
 		hk.memoizedState = id
@@ -1149,4 +1209,81 @@ func valuesEqual(a, b any) bool {
 		return a == b
 	}
 	return reflect.DeepEqual(a, b)
+}
+
+func formatHookValue(hk *hook) string {
+	if hk == nil {
+		return "<nil>"
+	}
+	switch hk.kind {
+	case hookEffect, hookLayoutEffect:
+		if eff, ok := hk.memoizedState.(*effect); ok && eff != nil {
+			status := "inactive"
+			if eff.active {
+				status = "active"
+			}
+			return fmt.Sprintf("%s (deps=%d)", status, len(eff.deps))
+		}
+		return "effect"
+	case hookRef:
+		if hk.memoizedState == nil {
+			return "ref(<nil>)"
+		}
+		rv := reflect.ValueOf(hk.memoizedState)
+		if rv.Kind() == reflect.Pointer && !rv.IsNil() && rv.Elem().Kind() == reflect.Struct && rv.Elem().NumField() > 0 {
+			f0 := rv.Elem().Field(0)
+			if f0.CanInterface() {
+				return truncateHookStr(formatAnyShort(f0.Interface()), 80)
+			}
+		}
+		return truncateHookStr(formatAnyShort(hk.memoizedState), 80)
+	case hookMemo:
+		if vi, ok := hk.memoizedState.(valueInspectable); ok {
+			return truncateHookStr(formatAnyShort(vi.inspectValue()), 80)
+		}
+		return truncateHookStr(formatAnyShort(hk.memoizedState), 80)
+	default:
+		return truncateHookStr(formatAnyShort(hk.memoizedState), 80)
+	}
+}
+
+func formatAnyShort(v any) string {
+	if v == nil {
+		return "<nil>"
+	}
+	switch x := v.(type) {
+	case string:
+		return fmt.Sprintf("%q", x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return fmt.Sprintf("%v", x)
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Func:
+		return "func"
+	case reflect.Slice:
+		if rv.Len() > 8 {
+			return fmt.Sprintf("%T(len=%d)", v, rv.Len())
+		}
+	case reflect.Map:
+		if rv.Len() > 6 {
+			return fmt.Sprintf("%T(len=%d)", v, rv.Len())
+		}
+	}
+	return fmt.Sprintf("%+v", v)
+}
+
+func truncateHookStr(s string, maxRunes int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", "")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }

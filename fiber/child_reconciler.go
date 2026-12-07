@@ -48,6 +48,10 @@ func reconcileSingleElement(returnFiber, currentFirstChild *Fiber, el *vdom.Elem
 
 	created := createFiberFromElement(el, lanes)
 	created.Return = returnFiber
+	created.Mode = returnFiber.Mode
+	if created.Tag == StrictMode {
+		created.Mode |= ModeStrict
+	}
 	created.Flags |= Placement
 	return created
 }
@@ -108,6 +112,10 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *Fiber, newChildren [
 			}
 			newFiber := createFiberFromElement(el, lanes)
 			newFiber.Return = returnFiber
+			newFiber.Mode = returnFiber.Mode
+			if newFiber.Tag == StrictMode {
+				newFiber.Mode |= ModeStrict
+			}
 			lastPlacedIndex = placeChild(newFiber, lastPlacedIndex, newIdx)
 			if previousNewFiber == nil {
 				resultingFirstChild = newFiber
@@ -182,10 +190,18 @@ func updateElement(returnFiber, current *Fiber, el *vdom.Element, lanes Lanes) *
 	if current != nil && sameElementType(current, el) {
 		existing := useFiber(current, el)
 		existing.Return = returnFiber
+		existing.Mode = returnFiber.Mode
+		if existing.Tag == StrictMode {
+			existing.Mode |= ModeStrict
+		}
 		return existing
 	}
 	created := createFiberFromElement(el, lanes)
 	created.Return = returnFiber
+	created.Mode = returnFiber.Mode
+	if created.Tag == StrictMode {
+		created.Mode |= ModeStrict
+	}
 	return created
 }
 
@@ -269,6 +285,10 @@ func tagMatchesKind(tag WorkTag, kind vdom.ElementKind) bool {
 		return tag == ErrorBoundary
 	case vdom.KindSuspense:
 		return tag == Suspense
+	case vdom.KindOffscreen:
+		return tag == OffscreenComponent
+	case vdom.KindStrictMode:
+		return tag == StrictMode
 	default:
 		return false
 	}
