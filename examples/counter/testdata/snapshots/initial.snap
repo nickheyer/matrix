@@ -6,20 +6,20 @@
 
 
 
-                 ╭─ Matrix Counter ───────────────────────────╮
-                 │                                            │
-                 │              Count: 0   ZERO               │
-                 │                                            │
-                 │            -1     Reset     +1             │
-                 │                                            │
-                 ╰────────────────────────────────────────────╯
+                             ╭─ Counter ─────────╮
+                             │                   │
+                             │   Count: 0        │
+                             │                   │
+                             │     Increment     │
+                             │                   │
+                             ╰───────────────────╯
 
 
 
 
 
 
-  Tokyo Night          +  Inc   -  Dec   r  Reset   t  Theme   q  Quit
+
 --- style ---
 00: [0..79 fg=default bg=#16161e]
 01: [0..79 fg=default bg=#16161e]
@@ -27,17 +27,17 @@
 03: [0..79 fg=default bg=#16161e]
 04: [0..79 fg=default bg=#16161e]
 05: [0..79 fg=default bg=#16161e]
-06: [0..16 fg=default bg=#16161e] [17..18 fg=#7aa2f7 bg=#1a1b26] [19..34 fg=#7aa2f7 bg=#1a1b26 bold] [35..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
-07: [0..16 fg=default bg=#16161e] [17..17 fg=#7aa2f7 bg=#1a1b26] [18..61 fg=default bg=#1a1b26] [62..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
-08: [0..16 fg=default bg=#16161e] [17..17 fg=#7aa2f7 bg=#1a1b26] [18..31 fg=default bg=#1a1b26] [32..39 fg=#7aa2f7 bg=#1a1b26 bold] [40..41 fg=default bg=#1a1b26] [42..42 fg=default bg=#203344] [43..46 fg=#7dcfff bg=#203344 bold] [47..47 fg=default bg=#203344] [48..61 fg=default bg=#1a1b26] [62..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
-09: [0..16 fg=default bg=#16161e] [17..17 fg=#7aa2f7 bg=#1a1b26] [18..61 fg=default bg=#1a1b26] [62..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
-10: [0..16 fg=default bg=#16161e] [17..17 fg=#7aa2f7 bg=#1a1b26] [18..27 fg=default bg=#1a1b26] [28..29 fg=default bg=#283457] [30..31 fg=#7aa2f7 bg=#283457 bold] [32..33 fg=default bg=#283457] [34..36 fg=default bg=#1a1b26] [37..41 fg=#a9b1d6 bg=#1a1b26 bold] [42..44 fg=default bg=#1a1b26] [45..46 fg=default bg=#7aa2f7] [47..48 fg=#15161e bg=#7aa2f7 bold] [49..50 fg=default bg=#7aa2f7] [51..61 fg=default bg=#1a1b26] [62..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
-11: [0..16 fg=default bg=#16161e] [17..17 fg=#7aa2f7 bg=#1a1b26] [18..61 fg=default bg=#1a1b26] [62..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
-12: [0..16 fg=default bg=#16161e] [17..62 fg=#7aa2f7 bg=#1a1b26] [63..79 fg=default bg=#16161e]
+06: [0..28 fg=default bg=#16161e] [29..30 fg=#3b4261 bg=#1a1b26] [31..39 fg=#c0caf5 bg=#1a1b26 bold] [40..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+07: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+08: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..32 fg=default bg=#1a1b26] [33..40 fg=#7aa2f7 bg=#1a1b26 bold] [41..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+09: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+10: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..32 fg=default bg=#1a1b26] [33..34 fg=default bg=#7aa2f7] [35..43 fg=#15161e bg=#7aa2f7 bold] [44..45 fg=default bg=#7aa2f7] [46..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+11: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+12: [0..28 fg=default bg=#16161e] [29..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
 13: [0..79 fg=default bg=#16161e]
 14: [0..79 fg=default bg=#16161e]
 15: [0..79 fg=default bg=#16161e]
 16: [0..79 fg=default bg=#16161e]
 17: [0..79 fg=default bg=#16161e]
 18: [0..79 fg=default bg=#16161e]
-19: [0..0 fg=default bg=#24283b] [1..1 fg=default bg=#283457] [2..12 fg=#7aa2f7 bg=#283457 bold] [13..13 fg=default bg=#283457] [14..21 fg=default bg=#24283b] [22..22 fg=default bg=#292e42] [23..23 fg=#7aa2f7 bg=#292e42 bold] [24..24 fg=default bg=#292e42] [25..25 fg=default bg=#24283b] [26..28 fg=#a9b1d6 bg=#24283b] [29..30 fg=default bg=#24283b] [31..31 fg=default bg=#292e42] [32..32 fg=#7aa2f7 bg=#292e42 bold] [33..33 fg=default bg=#292e42] [34..34 fg=default bg=#24283b] [35..37 fg=#a9b1d6 bg=#24283b] [38..39 fg=default bg=#24283b] [40..40 fg=default bg=#292e42] [41..41 fg=#7aa2f7 bg=#292e42 bold] [42..42 fg=default bg=#292e42] [43..43 fg=default bg=#24283b] [44..48 fg=#a9b1d6 bg=#24283b] [49..50 fg=default bg=#24283b] [51..51 fg=default bg=#292e42] [52..52 fg=#7aa2f7 bg=#292e42 bold] [53..53 fg=default bg=#292e42] [54..54 fg=default bg=#24283b] [55..59 fg=#a9b1d6 bg=#24283b] [60..61 fg=default bg=#24283b] [62..62 fg=default bg=#292e42] [63..63 fg=#7aa2f7 bg=#292e42 bold] [64..64 fg=default bg=#292e42] [65..65 fg=default bg=#24283b] [66..69 fg=#a9b1d6 bg=#24283b] [70..79 fg=default bg=#24283b]
+19: [0..79 fg=default bg=#16161e]

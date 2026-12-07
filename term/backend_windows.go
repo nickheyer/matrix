@@ -3,6 +3,7 @@
 package term
 
 import (
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -180,7 +181,29 @@ func (t *WindowsTerminal) Size() (int, int, error) {
 	return w, h, nil
 }
 
-func (t *WindowsTerminal) Read(p []byte) (int, error)       { return t.in.Read(p) }
+func (t *WindowsTerminal) Read(p []byte) (int, error) {
+	inH := windows.Handle(t.in.Fd())
+	for {
+		select {
+		case <-t.stopCh:
+			return 0, io.EOF
+		default:
+		}
+		ev, err := windows.WaitForSingleObject(inH, 50)
+		if err != nil {
+			return 0, err
+		}
+		if ev == uint32(windows.WAIT_TIMEOUT) {
+			continue
+		}
+		select {
+		case <-t.stopCh:
+			return 0, io.EOF
+		default:
+		}
+		return t.in.Read(p)
+	}
+}
 func (t *WindowsTerminal) Write(p []byte) (int, error)      { return t.out.Write(p) }
 func (t *WindowsTerminal) ResizeCh() <-chan ResizeEvent     { return t.resizeCh }
 func (t *WindowsTerminal) ColorProfile() style.ColorProfile {

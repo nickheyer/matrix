@@ -3,6 +3,7 @@
 package term
 
 import (
+	"io"
 	"os"
 	"os/signal"
 	"sync"
@@ -27,6 +28,9 @@ type UnixTerminal struct {
 	sigCh              chan os.Signal
 	stopCh             chan struct{}
 	sigOnce            sync.Once
+	wakeR              *os.File
+	wakeW              *os.File
+	readWG             sync.WaitGroup
 	closed             bool
 }
 
@@ -37,6 +41,10 @@ func OpenDefault() (Terminal, error) {
 
 // NewUnixTerminal wraps the given input and output file descriptors.
 func NewUnixTerminal(in, out *os.File) (*UnixTerminal, error) {
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		wakeR, wakeW = nil, nil
+	}
 	return &UnixTerminal{
 		in:        in,
 		out:       out,
@@ -45,6 +53,8 @@ func NewUnixTerminal(in, out *os.File) (*UnixTerminal, error) {
 		resizeCh:  make(chan ResizeEvent, 8),
 		sigCh:     make(chan os.Signal, 8),
 		stopCh:    make(chan struct{}),
+		wakeR:     wakeR,
+		wakeW:     wakeW,
 	}, nil
 }
 
@@ -260,7 +270,43 @@ func (t *UnixTerminal) Size() (int, int, error) {
 }
 
 func (t *UnixTerminal) Read(p []byte) (int, error) {
-	return t.in.Read(p)
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return 0, io.EOF
+	}
+	t.readWG.Add(1)
+	wakeFd := int32(-1)
+	if t.wakeR != nil {
+		wakeFd = int32(t.wakeR.Fd())
+	}
+	inFile := t.in
+	t.mu.Unlock()
+	defer t.readWG.Done()
+
+	if wakeFd < 0 {
+		return inFile.Read(p)
+	}
+
+	fds := []unix.PollFd{
+		{Fd: int32(inFile.Fd()), Events: unix.POLLIN},
+		{Fd: wakeFd, Events: unix.POLLIN},
+	}
+	for {
+		_, err := unix.Poll(fds, -1)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if fds[1].Revents != 0 {
+			return 0, io.EOF
+		}
+		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			return inFile.Read(p)
+		}
+	}
 }
 
 func (t *UnixTerminal) Write(p []byte) (int, error) {
@@ -295,10 +341,26 @@ func (t *UnixTerminal) CopyClipboard(text string) error {
 
 func (t *UnixTerminal) Close() error {
 	t.mu.Lock()
+	var wakeR, wakeW *os.File
+	justClosed := false
 	if !t.closed {
 		t.closed = true
+		justClosed = true
 		close(t.stopCh)
+		wakeR, wakeW = t.wakeR, t.wakeW
+		t.wakeR, t.wakeW = nil, nil
 	}
 	t.mu.Unlock()
+
+	if justClosed {
+		if wakeW != nil {
+			_, _ = wakeW.Write([]byte{1})
+			_ = wakeW.Close()
+		}
+		t.readWG.Wait()
+		if wakeR != nil {
+			_ = wakeR.Close()
+		}
+	}
 	return t.Restore()
 }

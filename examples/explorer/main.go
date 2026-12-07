@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -61,20 +62,51 @@ type loadedFile struct {
 }
 
 type explorerProps struct {
-	rootDir     string
-	initialFile string
+	rootDir      string
+	initialFile  string
+	graphicsMode matrix.GraphicsMode
+}
+
+func parseGraphicsFlag(v string) (matrix.GraphicsMode, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "auto":
+		return matrix.GraphicsAuto, nil
+	case "kitty":
+		return matrix.GraphicsKitty, nil
+	case "sixel":
+		return matrix.GraphicsSixel, nil
+	case "halfblock":
+		return matrix.GraphicsHalfBlock, nil
+	case "quadrant":
+		return matrix.GraphicsQuadrant, nil
+	case "sextant":
+		return matrix.GraphicsSextant, nil
+	case "braille":
+		return matrix.GraphicsBraille, nil
+	default:
+		return matrix.GraphicsAuto, fmt.Errorf("unknown graphics mode %q (expected auto, kitty, sixel, halfblock, quadrant, sextant, braille)", v)
+	}
 }
 
 func main() {
+	graphicsFlag := flag.String("graphics", "auto", "image graphics protocol: auto, kitty, sixel, halfblock, quadrant, sextant, braille")
+	flag.Parse()
+
+	mode, err := parseGraphicsFlag(*graphicsFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "explorer error: %v\n", err)
+		os.Exit(2)
+	}
+
 	target := "."
-	if len(os.Args) > 1 {
-		target = os.Args[1]
+	if flag.NArg() > 0 {
+		target = flag.Arg(0)
 	}
 	rootDir, initialFile := resolveStartTarget(target)
 
-	err := matrix.RunWith(
+	err = matrix.RunWith(
 		func(c *matrix.Ctx) matrix.Node {
-			return App(rootDir, initialFile)(c)
+			return appWithGraphics(rootDir, initialFile, mode)(c)
 		},
 		matrix.WithTitle("Matrix Explorer — "+filepath.Base(rootDir)),
 		matrix.WithAutoTheme(nil, nil),
@@ -101,10 +133,15 @@ func resolveStartTarget(target string) (rootDir, initialFile string) {
 
 // App mounts the File Explorer + Editor/Viewer rooted at rootDir (optionally pre-opening initialFile).
 func App(rootDir, initialFile string) func(*matrix.Ctx) matrix.Node {
+	return appWithGraphics(rootDir, initialFile, matrix.GraphicsAuto)
+}
+
+func appWithGraphics(rootDir, initialFile string, mode matrix.GraphicsMode) func(*matrix.Ctx) matrix.Node {
 	return func(c *matrix.Ctx) matrix.Node {
 		return matrix.FC(explorerComponent, explorerProps{
-			rootDir:     rootDir,
-			initialFile: initialFile,
+			rootDir:      rootDir,
+			initialFile:  initialFile,
+			graphicsMode: mode,
 		})
 	}
 }
@@ -124,6 +161,7 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 	softWrap, setSoftWrap := matrix.UseState(c, false)
 	useKitty, setUseKitty := matrix.UseState(c, true)
 	imgFit, setImgFit := matrix.UseState(c, ui.FitContain)
+	splitRatio, setSplitRatio := matrix.UseState(c, 0.27)
 	statusMsg, setStatusMsg := matrix.UseState(c, "")
 
 	statusTimerRef := matrix.UseRef[matrix.Cleanup](c, nil)
@@ -230,12 +268,12 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 			Run: saveActive,
 		},
 		keymap.Binding{
-			ID: "pane-left", Keys: []string{"alt+left"}, Category: "Navigate",
+			ID: "pane-left", Keys: []string{"alt+left", "alt+h"}, Category: "Navigate",
 			Title: "Focus Tree", ShortLabel: "Tree", Priority: 80,
 			Run: func() { app.MoveFocus(matrix.FocusLeft) },
 		},
 		keymap.Binding{
-			ID: "pane-right", Keys: []string{"alt+right"}, Category: "Navigate",
+			ID: "pane-right", Keys: []string{"alt+right", "alt+l"}, Category: "Navigate",
 			Title: "Focus Editor", ShortLabel: "Editor", Priority: 79,
 			Run: func() { app.MoveFocus(matrix.FocusRight) },
 		},
@@ -247,8 +285,20 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 	)
 	km := keymap.UseKeymap(c, reg)
 
-	// Tree-scoped Left/Right directory expand/collapse keys.
+	// Tree-scoped Left/Right directory expand/collapse and '[' / ']' divider resize keys.
 	matrix.UseScopedKey(c, "tree", false, func(ev *matrix.SyntheticKeyEvent) {
+		if ev.Key == term.KeyRune {
+			switch ev.Rune {
+			case '[':
+				ev.StopPropagation()
+				setSplitRatio(max(0.15, splitRatio-0.035))
+				return
+			case ']':
+				ev.StopPropagation()
+				setSplitRatio(min(0.72, splitRatio+0.035))
+				return
+			}
+		}
 		if selectedIdx < 0 || selectedIdx >= len(entries) {
 			return
 		}
@@ -394,9 +444,9 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 	var rightPane matrix.Node
 	switch active.kind {
 	case kindImage:
-		// If terminal supports Kitty Graphics, expose toggle: ON = Kitty, OFF = force Sixel (falls back cleanly if no Sixel).
-		reqMode := matrix.GraphicsAuto
-		if caps.KittyGraphics {
+		// If terminal supports Kitty Graphics in auto mode, expose toggle: ON = Kitty, OFF = force Sixel (falls back cleanly if no Sixel).
+		reqMode := props.graphicsMode
+		if reqMode == matrix.GraphicsAuto && caps.KittyGraphics {
 			if useKitty {
 				reqMode = matrix.GraphicsKitty
 			} else {
@@ -405,7 +455,7 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 		}
 		resolved := term.ResolveGraphicsMode(reqMode, caps)
 		protoBadge := strings.ToUpper(resolved.String())
-		if caps.KittyGraphics && !useKitty && !caps.Sixel {
+		if props.graphicsMode == matrix.GraphicsAuto && caps.KittyGraphics && !useKitty && !caps.Sixel {
 			protoBadge = "HALFBLOCK (NO SIXEL)"
 		}
 
@@ -422,7 +472,7 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 		}
 
 		var kittyToggle matrix.Node
-		if caps.KittyGraphics {
+		if props.graphicsMode == matrix.GraphicsAuto && caps.KittyGraphics {
 			kittyToggle = ui.Toggle(ui.ToggleProps{
 				Label:    "Kitty",
 				Value:    useKitty,
@@ -609,13 +659,15 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 	}
 
 	split := ui.SplitPane(ui.SplitPaneProps{
-		Direction:    style.Row,
-		InitialRatio: 0.27,
-		MinRatio:     0.15,
-		MaxRatio:     0.60,
-		First:        treePane,
-		Second:       rightPane,
-		Style:        style.Style{FlexGrow: 1, Width: style.Pct(100)},
+		Direction:     style.Row,
+		InitialRatio:  0.27,
+		Ratio:         splitRatio,
+		OnRatioChange: setSplitRatio,
+		MinRatio:      0.15,
+		MaxRatio:      0.72,
+		First:         treePane,
+		Second:        rightPane,
+		Style:         style.Style{FlexGrow: 1, Width: style.Pct(100)},
 	})
 
 	statusBar := ui.StatusBar(ui.StatusBarProps{

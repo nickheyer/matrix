@@ -119,12 +119,12 @@ This document defines the complete end-state architecture of `github.com/nickhey
 - Retained Flexbox layout with dirty-subtree cache, z-ordered hit-testing, `PointerEvents`, and pointer capture.
 - Zero-alloc double-buffered ANSI diff renderer with DEC 2026, `uniseg` grapheme clusters, alpha compositing, Unix `SIGTSTP`/`SIGCONT`, Windows resize watcher, capability detection, inline mode.
 - 6 themes, 20+ widgets (including 1M-row `VirtualTable`, interactive draggable `Scrollbar`, `TextInput`/`TextArea` with undo/redo & scroll, `CommandPalette`, `Modal`, `ToastStack`, `SplitPane`, `TreeView`, `BrailleChart`, `Markdown`).
-- Draggable `F12` DevTools, headless `testutil` harness, 100k-row Mission Control showcase, cross-platform CI.
+- Draggable `F12` DevTools, headless `testutil` harness, 1M-row live VDOM benchmark (`examples/dom`), cross-platform CI.
 
 ### `v0.2` — Adoption & Ergonomics *(Complete)*
 - Package boundary review & root API freeze: unexported internal reconciler state (`hook`, `effect`, `updateQueue`, `fiberRoot`, internal Fiber constructors), added `UseApp`, `Clock`/`FakeClock`, and canonical Shift/uppercase `KeyEvent` matching while keeping extension packages cleanly importable.
 - Declarative `keymap` package: multi-key chords (`g g`, `ctrl+x ctrl+s`, `space f f`), modal modes (`ModeNormal`/`ModeInsert`/`ModeVisual`), focus scopes, `When` predicates, startup conflict validation (`NewStrict`), host-interception awareness (VS Code/tmux/screen), and automatic `StatusBar`, `CommandPalette`, and `HelpModal` adapters.
-- Tested `examples/` gallery (`counter`, `form`, `logtail`, `kanban`, `3d-braille-renderer`) + [Migrating from Bubble Tea](MIGRATING_FROM_BUBBLE_TEA.md) guide + VHS demo tapes in `docs/demos/`.
+- Tested `examples/` gallery (`neodos`, `3d-renderer`, `explorer`, `dom`, `kanban`, `counter`) + [Migrating from Bubble Tea](MIGRATING_FROM_BUBBLE_TEA.md) guide + VHS demo tapes in `docs/demos/`.
 - Additional Hooks: `UseDebounce`, `UseThrottle`, `UseClipboard`, `UseMediaQuery`, `UseSyncExternalStore` (+ `UseSyncExternalStoreWithEqual`), `UseApp`, and deterministic Clock-backed `UseInterval`.
 - `testutil` golden snapshot testing (`AssertSnapshot` / `AssertPlainSnapshot` with `MATRIX_UPDATE_SNAPSHOTS=1` / `-update`), semantic queries (`FindByText`, `ClickText`, `FindAllByTestID`, `WaitFor`), and deterministic `FakeClock` (`AdvanceClock`).
 

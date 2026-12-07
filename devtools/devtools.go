@@ -133,11 +133,6 @@ func devToolsComponent(c *matrix.Ctx, eng *runtime.Engine) matrix.Node {
 		cachePct = float64(lf.LayoutSkipped) * 100.0 / float64(lf.LayoutVisited+lf.LayoutSkipped)
 	}
 
-	maxFPS := 0.0
-	if metrics.P50FrameTime > 0 {
-		maxFPS = float64(time.Second) / float64(metrics.P50FrameTime)
-	}
-
 	var body matrix.Node
 	switch tab {
 	case "perf":
@@ -145,7 +140,6 @@ func devToolsComponent(c *matrix.Ctx, eng *runtime.Engine) matrix.Node {
 			matrix.HostProps{Style: style.Style{FlexGrow: 1, Gap: 1, Overflow: style.OverflowHidden}},
 			matrix.Row(
 				matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true, Overflow: style.OverflowHidden}},
-				metricPill(th, "DRAW", fmt.Sprintf("%3.0f/s", metrics.FPS), th.Success),
 				metricPill(th, "P50", fmtDur(metrics.P50FrameTime), th.Accent),
 				metricPill(th, "P95", fmtDur(metrics.P95FrameTime), th.Warning),
 				metricPill(th, "P99", fmtDur(metrics.P99FrameTime), th.Danger),
@@ -159,7 +153,7 @@ func devToolsComponent(c *matrix.Ctx, eng *runtime.Engine) matrix.Node {
 				matrix.Text(fmt.Sprintf("Lay %s", fmtDur(lf.Layout)), style.Style{FG: th.Info, NoShrink: true}),
 				matrix.Text(fmt.Sprintf("Pnt %s", fmtDur(lf.Paint)), style.Style{FG: th.Success, NoShrink: true}),
 				matrix.Text(fmt.Sprintf("Dif %s", fmtDur(lf.Diff)), style.Style{FG: th.Warning, NoShrink: true}),
-				matrix.Text(fmt.Sprintf("Cap ~%4.0ffps", maxFPS), style.Style{FG: th.Success, Attrs: style.AttrBold, NoShrink: true}),
+				matrix.Text(fmt.Sprintf("Tot %s", fmtDur(lf.Total)), style.Style{FG: th.TextPrimary, Attrs: style.AttrBold, NoShrink: true}),
 			),
 			matrix.Row(
 				matrix.HostProps{Style: style.Style{Gap: 2, NoShrink: true, Overflow: style.OverflowHidden}},

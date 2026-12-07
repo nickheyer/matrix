@@ -597,3 +597,90 @@ func TestEnginePipelinedAsyncFlusherNonBlockingAndDrainsCleanly(t *testing.T) {
 		t.Fatalf("expected pipelined flusher to drain at least 1 write before shutdown")
 	}
 }
+
+func TestEngineUrgentClicksNeverBlockOnSlowTerminalWrite(t *testing.T) {
+	mem := term.NewMemoryTerminal(80, 24)
+	slow := &slowWriteTerm{MemoryTerminal: mem, delay: 40 * time.Millisecond}
+
+	opts := DefaultOptions()
+	opts.Terminal = slow
+	opts.Headless = false
+	opts.DisableProbe = true
+	opts.EnableDevTools = false
+
+	var clicks atomic.Int32
+	paintedCh := make(chan struct{}, 1)
+	root := func(c *fiber.Ctx) vdom.Node {
+		count, setCount := fiber.UseStateFunc(c, 0)
+		select {
+		case paintedCh <- struct{}{}:
+		default:
+		}
+		return vdom.Box(
+			vdom.HostProps{
+				Style: style.Style{Width: style.Cells(80), Height: style.Cells(24)},
+				Handlers: layout.EventHandlers{
+					OnMouseDown: func(_ *layout.SyntheticMouseEvent) {
+						clicks.Add(1)
+						setCount(func(n int) int { return n + 1 })
+					},
+				},
+			},
+			vdom.Text(fmt.Sprintf("clicks=%d", count), vdom.HostProps{}),
+		)
+	}
+
+	eng, err := NewEngine(root, opts)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- eng.Run()
+	}()
+
+	select {
+	case <-paintedCh:
+	case <-time.After(time.Second):
+		eng.Quit()
+		t.Fatalf("engine did not paint initial frame")
+	}
+
+	// Send a rapid burst of 6 SGR mouse press + release clicks while 40ms writes are in flight.
+	for i := 0; i < 6; i++ {
+		slow.PushInput([]byte("\x1b[<0;10;5M\x1b[<0;10;5m"))
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if clicks.Load() == 6 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := clicks.Load(); got != 6 {
+		eng.Quit()
+		t.Fatalf("expected all 6 rapid clicks processed under slow write, got %d", got)
+	}
+
+	// Verify Quit() returns promptly (must not deadlock on flushCh) and UI frames stayed < 20ms.
+	quitStart := time.Now()
+	eng.Quit()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("Engine.Run returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Engine.Run hung on Quit after rapid clicks during slow PTY writes")
+	}
+	if time.Since(quitStart) > time.Second {
+		t.Fatalf("Quit took too long: %v", time.Since(quitStart))
+	}
+
+	snap := eng.MetricsSnapshot()
+	if snap.LastFrame.Total >= 20*time.Millisecond {
+		t.Fatalf("expected UI frame duration < 20ms despite 40ms PTY writes, got %v", snap.LastFrame.Total)
+	}
+}

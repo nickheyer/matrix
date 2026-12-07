@@ -60,6 +60,13 @@ func Test3DBrailleRendererShapesSpringZoomAndOrbit(t *testing.T) {
 	if !h.Contains("Octahedron") || !h.Contains("POINTS") || !containsBraille(h.ScreenText()) {
 		t.Fatalf("expected Octahedron point cloud:\n%s", h.ScreenText())
 	}
+
+	// Switch to Bunny ('4') and wireframe mode ('w').
+	h.Type("w")
+	h.Type("4")
+	if !h.Contains("Bunny") || !h.Contains("WIREFRAME") || !containsBraille(h.ScreenText()) {
+		t.Fatalf("expected Bunny wireframe:\n%s", h.ScreenText())
+	}
 }
 
 func containsBraille(s string) bool {

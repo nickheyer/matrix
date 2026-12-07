@@ -69,6 +69,6 @@ Target budget per active frame (60fps = `16.67ms` total):
 
 Every PR and release must satisfy:
 - `go vet ./...` — zero diagnostics
-- `go test -race -count=1 ./...` — zero data races across all packages and showcase end-to-end tests
+- `go test -race -count=1 ./...` — zero data races across all packages and end-to-end example tests
 - Cross-platform compilation: `linux/amd64`, `darwin/arm64`, `windows/amd64`
 - Zero-alloc assertion on `term.BenchmarkDiffIncremental240x80` and `term.BenchmarkDiffFull240x80`

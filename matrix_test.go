@@ -63,7 +63,7 @@ func TestEndToEndCounterTextInputAndDevTools(t *testing.T) {
 	if !h.Engine().DevToolsOpen() || !h.Contains("Matrix DevTools") {
 		t.Fatalf("expected F12 DevTools overlay to open, got:\n%s", h.ScreenText())
 	}
-	for _, want := range []string{"DRAW", "CACHE", "Cap ~", "Goroutines", "MB", "Bailed"} {
+	for _, want := range []string{"P50", "CACHE", "Tot", "Goroutines", "MB", "Bailed"} {
 		if !h.Contains(want) {
 			t.Fatalf("expected unclipped DevTools metric %q, got:\n%s", want, h.ScreenText())
 		}
@@ -521,8 +521,8 @@ func BenchmarkVirtualTable1MillionRowsScroll(b *testing.B) {
 	defer h.Close()
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+
+	for b.Loop() {
 		h.Press(term.KeyDown)
 	}
 }

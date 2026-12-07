@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"runtime"
+	rtmetrics "runtime/metrics"
 	"slices"
 	"sync"
 	"time"
@@ -30,17 +31,16 @@ type FrameSample struct {
 
 // MetricsSnapshot is an immutable snapshot of live engine telemetry for DevTools.
 type MetricsSnapshot struct {
-	FrameCount      uint64
-	FPS             float64
-	P50FrameTime    time.Duration
-	P95FrameTime    time.Duration
-	P99FrameTime    time.Duration
-	LastFrame       FrameSample
-	History         []FrameSample
-	SlowRenders     []fiber.SlowRenderRecord
-	Goroutines      int
-	HeapAllocBytes  uint64
-	InterruptCount  uint64
+	FrameCount     uint64
+	P50FrameTime   time.Duration
+	P95FrameTime   time.Duration
+	P99FrameTime   time.Duration
+	LastFrame      FrameSample
+	History        []FrameSample
+	SlowRenders    []fiber.SlowRenderRecord
+	Goroutines     int
+	HeapAllocBytes uint64
+	InterruptCount uint64
 }
 
 // Metrics collects rolling frame performance telemetry with bounded memory.
@@ -52,6 +52,7 @@ type Metrics struct {
 	frameCount     uint64
 	interruptCount uint64
 	slowLog        []fiber.SlowRenderRecord
+	heapSample     [1]rtmetrics.Sample
 }
 
 // Record stores a completed frame sample and any slow component warnings.
@@ -86,9 +87,13 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		InterruptCount: m.interruptCount,
 	}
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	snap.HeapAllocBytes = ms.HeapAlloc
+	if m.heapSample[0].Name == "" {
+		m.heapSample[0].Name = "/memory/classes/heap/objects:bytes"
+	}
+	rtmetrics.Read(m.heapSample[:])
+	if m.heapSample[0].Value.Kind() == rtmetrics.KindUint64 {
+		snap.HeapAllocBytes = m.heapSample[0].Value.Uint64()
+	}
 
 	if m.count == 0 {
 		return snap
@@ -97,19 +102,13 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	hist := make([]FrameSample, m.count)
 	start := (m.head - m.count + len(m.ring)) % len(m.ring)
 	durations := make([]time.Duration, m.count)
-	now := time.Now()
-	recentFrames := 0
 	for i := 0; i < m.count; i++ {
 		sample := m.ring[(start+i)%len(m.ring)]
 		hist[i] = sample
 		durations[i] = sample.Total
-		if now.Sub(sample.Timestamp) <= time.Second {
-			recentFrames++
-		}
 	}
 	snap.History = hist
 	snap.LastFrame = hist[len(hist)-1]
-	snap.FPS = float64(recentFrames)
 
 	slices.Sort(durations)
 	snap.P50FrameTime = percentile(durations, 0.50)

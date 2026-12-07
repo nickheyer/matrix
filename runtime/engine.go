@@ -384,7 +384,7 @@ func (e *Engine) Run() error {
 			// while a PTY write is in flight or inside frameInterval, coalescing cleanly.
 			now := time.Now()
 			minPace := max(frameInterval, lastFlushDur)
-			if urgent || (e.flushInFlight.Load() == 0 && (lastFrameDone.IsZero() || now.Sub(lastFrameDone) >= minPace)) {
+			if e.flushInFlight.Load() == 0 && (urgent || lastFrameDone.IsZero() || now.Sub(lastFrameDone) >= minPace) {
 				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
 					lastFrameDone = time.Now()
 					lastFlushDur = flushDur
@@ -553,7 +553,11 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 			}
 			outBuf = append(outBuf[:0], raw...)
 			e.flushInFlight.Add(1)
-			e.flushCh <- outBuf
+			select {
+			case e.flushCh <- outBuf:
+			case <-e.quitCh:
+				e.flushInFlight.Add(-1)
+			}
 		}
 	} else {
 		diffStats, _ = e.renderer.DiffAndFlush(e.term, forceFull)
@@ -674,6 +678,11 @@ func (e *Engine) inputLoop() {
 	go func() {
 		buf := make([]byte, 4096)
 		for {
+			select {
+			case <-e.quitCh:
+				return
+			default:
+			}
 			n, err := e.term.Read(buf)
 			if n > 0 {
 				chunk := make([]byte, n)
@@ -708,7 +717,7 @@ func (e *Engine) inputLoop() {
 		select {
 		case e.eventCh <- ev:
 		default:
-			// Drop oldest mouse-move if channel full under extreme storm
+			// Drop oldest mouse-move if channel full under extreme burst
 			select {
 			case <-e.eventCh:
 			default:
@@ -1319,7 +1328,7 @@ func (e *Engine) SetHighlightRect(r *term.Rect) {
 	e.wake()
 }
 
-// MetricsSnapshot returns live frame timing, FPS, diff ratio, and slow-render diagnostics.
+// MetricsSnapshot returns live frame timing, diff ratio, and slow-render diagnostics.
 func (e *Engine) MetricsSnapshot() MetricsSnapshot {
 	return e.metrics.Snapshot()
 }

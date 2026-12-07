@@ -1,14 +1,16 @@
 # matrix
 
-A React Fiber-inspired Virtual DOM TUI framework for Go. Build interactive, mouse-first terminal UIs with typed hooks, Flexbox layout, and zero-allocation ANSI frame diffing.
+A React Fiber-inspired Virtual DOM TUI framework for Go. Build interactive terminal UIs with typed hooks, Flexbox layout, and zero-allocation ANSI frame diffing.
+
+![Matrix Demo](docs/demos/demo.gif)
 
 ## Why Matrix
 
-- **Component tree & hooks:** Write functional components with `UseState`, `UseEffect`, `UseAsync`, `UseStream`, `UseSpring`, `Context`, `Portal`, `ErrorBoundary`, and `Suspense`.
-- **Non-blocking concurrency:** Urgent keyboard and mouse input preempts background renders, streams, and transitions. Sleeps at 0% CPU when idle.
-- **Flexbox & mouse engine:** Retained Flexbox layout with z-ordered hit-testing, pointer capture for drag-and-drop, scrollbars, focus traps, and automatic overflow tooltips.
-- **Fast terminal renderer:** Double-buffered zero-alloc ANSI cell diffing, DEC Mode 2026 sync output, TrueColor with alpha blending, Kitty keyboard protocol, and SGR mouse support on Linux, macOS, and Windows.
-- **Themes and Components:** 25+ themed widgets (`VirtualTable`, `VirtualList`, `TextArea`, `CommandPalette`, `Modal`, `SplitPane`, `BrailleChart`), host-aware declarative `keymap` chords, live `F12` DevTools, and a deterministic `testutil` harness with fake clock and golden snapshots.
+- **Component tree & hooks:** Write functional components with `UseState`, `UseEffect`, `UseAsync`, `UseStream`, `UseSpring`, `Context`, `Portal`, `ErrorBoundary`, and `Suspense`
+- **Non-blocking concurrency:** Urgent keyboard and mouse input preempts background renders, streams, and transitions
+- **Flexbox & mouse engine:** Flexbox layout with z-ordering, pointer capture for drag-and-drop, scrollbars, focus traps, and automatic overflow tooltips
+- **Fast terminal renderer:** Double-buffered zero-alloc ANSI cell diffing, DEC Mode 2026 sync output, TrueColor with alpha blending, Kitty keyboard protocol, and SGR mouse support on Linux, macOS, and Windows
+- **Themes and Components:** 25+ themed widgets (`VirtualTable`, `VirtualList`, `TextArea`, `CommandPalette`, `Modal`, `SplitPane`, `BrailleChart`), declarative `keymap`, `F12` DevTools
 
 ## Install
 
@@ -67,21 +69,26 @@ func main() {
 }
 ```
 
-## More Examples
+## Virtual DOM Performance
+
+See 1,000,000-rows get mutated live in a lock-free Virtual DOM (`go run ./examples/dom`).
+
+Important figures are `P50`/`P99` frame times, cell diff percentages, layout cache hit rates, and non-blocking query/sort under up to 50,000 mutations/sec:
+
+![Matrix Virtual DOM Performance](docs/demos/dom.gif)
+
+## Demo Suite
 
 ```bash
-go run ./cmd/showcase                  # 100k-row virtual table, charts, editor, F12 DevTools
-go run ./examples/counter              # minimal starter with keymap + theme switching
-go run ./examples/form                 # debounced validation, select, checkboxes, modal
-go run ./examples/logtail              # live channel stream, virtual list, "/" search, clipboard
-go run ./examples/kanban               # drag-and-drop cards, chords, responsive layout
-go run ./examples/3d-braille-renderer  # 60Hz 3D Braille torus/cube with spring zoom & mouse orbit
-go run ./examples/explorer             # file tree, Piece-Table code editor, Kitty/Sixel image viewer
+make demo
+
+# OR
+
+go run ./examples/all
 ```
 
 ## Docs
 
 - [Architecture](docs/ARCHITECTURE.md) — package boundaries, threading model, and frame budgets
-- [Migrating from Bubble Tea](docs/MIGRATING_FROM_BUBBLE_TEA.md) — Elm Architecture to Matrix hooks side by side
 - [Roadmap](docs/ROADMAP.md) — milestones and planned capabilities
 

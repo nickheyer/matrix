@@ -235,13 +235,15 @@ func treeViewComponent(c *matrix.Ctx, p TreeViewProps) matrix.Node {
 
 // SplitPaneProps configures a mouse-draggable horizontal or vertical split container.
 type SplitPaneProps struct {
-	Direction    style.FlexDirection // style.Row (left/right) or style.Column (top/bottom)
-	InitialRatio float64             // 0.1 .. 0.9 (default 0.35)
-	MinRatio     float64
-	MaxRatio     float64
-	First        matrix.Node
-	Second       matrix.Node
-	Style        style.Style
+	Direction     style.FlexDirection // style.Row (left/right) or style.Column (top/bottom)
+	InitialRatio  float64             // 0.1 .. 0.9 (default 0.35)
+	Ratio         float64             // Optional controlled ratio (0 < Ratio < 1)
+	OnRatioChange func(float64)       // Optional callback fired when divider moves
+	MinRatio      float64
+	MaxRatio      float64
+	First         matrix.Node
+	Second        matrix.Node
+	Style         style.Style
 }
 
 // SplitPane renders two panes separated by a mouse-draggable divider bar.
@@ -282,6 +284,11 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 		isRow = true
 	}
 
+	curRatio := ratio
+	if p.Ratio > 0 && p.Ratio < 1 {
+		curRatio = max(minR, min(maxR, p.Ratio))
+	}
+
 	updateFromPos := func(mx, my int) {
 		rect := rectRef.Current
 		var extent, rel int
@@ -301,9 +308,12 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 		}
 		lastPosRef.Current = splitDragPos{extent: extent, cell: cell}
 		setRatio(r)
+		if p.OnRatioChange != nil {
+			p.OnRatioChange(r)
+		}
 	}
 
-	firstPct := ratio * 100.0
+	firstPct := curRatio * 100.0
 	var firstStyle, secondStyle, divStyle style.Style
 	divChar := '│'
 	if isRow {
@@ -340,7 +350,7 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 				if isRow {
 					extent = rect.W
 				}
-				lastPosRef.Current = splitDragPos{extent: extent, cell: int(ratio*float64(extent) + 0.5)}
+				lastPosRef.Current = splitDragPos{extent: extent, cell: int(curRatio*float64(extent) + 0.5)}
 				setDragging(true)
 			},
 			OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {

@@ -21,6 +21,7 @@ const (
 	meshTorus meshKind = iota
 	meshCube
 	meshOctahedron
+	meshBunny
 )
 
 func (m meshKind) Name() string {
@@ -31,6 +32,8 @@ func (m meshKind) Name() string {
 		return "Cube"
 	case meshOctahedron:
 		return "Octahedron"
+	case meshBunny:
+		return "Bunny"
 	default:
 		return "Torus"
 	}
@@ -48,7 +51,7 @@ var brailleBits = [4][2]rune{
 
 func main() {
 	if err := matrix.RunWith(App,
-		matrix.WithTitle("Matrix 3D Braille Renderer"),
+		matrix.WithTitle("Matrix 3D Renderer"),
 		matrix.WithTheme(&style.TokyoNight),
 		devtools.Option(),
 	); err != nil {
@@ -67,8 +70,7 @@ type dragOrbit struct {
 	lastY  int
 }
 
-// App renders a real-time 3D software engine into a 2x4 sub-cell Braille Canvas with
-// spring camera zoom, mouse-drag orbit, and keymap controls.
+// Renders a real-time 3D software engine into a 2x4 sub-cell Braille Canvas
 func App(c *matrix.Ctx) matrix.Node {
 	th := matrix.UseTheme(c)
 	app := matrix.UseApp(c)
@@ -88,6 +90,9 @@ func App(c *matrix.Ctx) matrix.Node {
 	}
 	matrix.UseInterval(c, spinInterval, func() {
 		setRot(func(r rotState) rotState {
+			if mesh == meshBunny {
+				return rotState{ax: r.ax, ay: r.ay + 0.042}
+			}
 			return rotState{ax: r.ax + 0.024, ay: r.ay + 0.038}
 		})
 	})
@@ -103,6 +108,10 @@ func App(c *matrix.Ctx) matrix.Node {
 		keymap.Binding{ID: "mesh-torus", Keys: []string{"1"}, Category: "Mesh", Title: "Torus", ShortLabel: "Torus", Priority: 90, Run: func() { setMesh(meshTorus) }},
 		keymap.Binding{ID: "mesh-cube", Keys: []string{"2"}, Category: "Mesh", Title: "Cube", ShortLabel: "Cube", Priority: 85, Run: func() { setMesh(meshCube) }},
 		keymap.Binding{ID: "mesh-octa", Keys: []string{"3"}, Category: "Mesh", Title: "Octahedron", ShortLabel: "Octa", Priority: 80, Run: func() { setMesh(meshOctahedron) }},
+		keymap.Binding{ID: "mesh-bunny", Keys: []string{"4"}, Category: "Mesh", Title: "Bunny", ShortLabel: "Bunny", Priority: 78, Run: func() {
+			setMesh(meshBunny)
+			setRot(func(r rotState) rotState { return rotState{ax: 0.18, ay: r.ay} })
+		}},
 		keymap.Binding{ID: "spin", Keys: []string{"space"}, Category: "Camera", Title: "Pause / Resume Spin", ShortLabel: "Spin", Priority: 75, Run: func() { setSpinning(!spinning) }},
 		keymap.Binding{ID: "wire", Keys: []string{"w"}, Category: "Render", Title: "Toggle Wireframe / Point Cloud", ShortLabel: "Mode", Priority: 70, Run: func() { setWireframe(!wireframe) }},
 		keymap.Binding{ID: "zoom-in", Keys: []string{"+", "="}, Category: "Camera", Title: "Zoom In (Spring)", ShortLabel: "Zoom+", Priority: 65, Run: zoomIn},
@@ -150,14 +159,20 @@ func App(c *matrix.Ctx) matrix.Node {
 				}
 			},
 			OnWheel: func(ev *matrix.SyntheticMouseEvent) {
-				if ev.Action == term.MouseWheelUp {
+				switch ev.Action {
+				case term.MouseWheelUp:
 					zoomIn()
-				} else if ev.Action == term.MouseWheelDown {
+				case term.MouseWheelDown:
 					zoomOut()
 				}
 			},
 		},
 	})
+
+	spinLabel := "60Hz"
+	if !spinning {
+		spinLabel = "PAUSED"
+	}
 
 	return matrix.Col(
 		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
@@ -171,40 +186,19 @@ func App(c *matrix.Ctx) matrix.Node {
 					NoShrink:       true,
 				},
 			},
-			matrix.Row(
-				matrix.HostProps{Style: style.Style{Gap: 1}},
-				matrix.Text("◆ MATRIX 3D BRAILLE RENDERER", style.Style{
-					GradientFrom: th.GradientStart,
-					GradientTo:   th.GradientEnd,
-					Attrs:        style.AttrBold,
-				}),
-				ui.Badge(ui.BadgeProps{Label: mesh.Name(), Variant: ui.VariantPrimary}),
-				ui.Badge(ui.BadgeProps{Label: modeLabel, Variant: ui.VariantInfo}),
-			),
-			matrix.Text(fmt.Sprintf("rot=(%.2f, %.2f) zoom=%.2fx", rot.ax, rot.ay, zoom), style.Style{FG: th.TextMuted}),
+			matrix.Text("◆ MATRIX 3D", style.Style{
+				GradientFrom: th.GradientStart,
+				GradientTo:   th.GradientEnd,
+				Attrs:        style.AttrBold,
+			}),
+			matrix.Text(fmt.Sprintf("rot=(%.2f, %.2f) zoom=%.2fx • %s", rot.ax, rot.ay, zoom, spinLabel), style.Style{FG: th.TextMuted}),
 		),
 		matrix.Box(
 			matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(1, 0), Overflow: style.OverflowHidden}},
 			viewport,
 		),
 		ui.StatusBar(ui.StatusBarProps{
-			Left: []matrix.Node{
-				ui.Badge(ui.BadgeProps{
-					Label: func() string {
-						if spinning {
-							return "60Hz SPIN"
-						}
-						return "PAUSED"
-					}(),
-					Variant: func() ui.Variant {
-						if spinning {
-							return ui.VariantSuccess
-						}
-						return ui.VariantWarning
-					}(),
-				}),
-			},
-			Hints: km.Hints(7),
+			Hints: km.Hints(8),
 		}),
 	)
 }
@@ -287,6 +281,31 @@ func renderMesh3D(buf *term.Buffer, r term.Rect, kind meshKind, wireframe bool, 
 		return sx, sy, z2
 	}
 
+	drawEdgeMesh := func(verts []vec3, edges []edge, pointSteps int) {
+		px := make([]int, len(verts))
+		py := make([]int, len(verts))
+		pz := make([]float64, len(verts))
+		for i, v := range verts {
+			px[i], py[i], pz[i] = project(v)
+		}
+		for _, e := range edges {
+			if wireframe {
+				drawLine(px[e.a], py[e.a], pz[e.a], px[e.b], py[e.b], pz[e.b])
+			} else {
+				for s := 0; s <= pointSteps; s++ {
+					t := float64(s) / float64(pointSteps)
+					p := vec3{
+						x: verts[e.a].x + (verts[e.b].x-verts[e.a].x)*t,
+						y: verts[e.a].y + (verts[e.b].y-verts[e.a].y)*t,
+						z: verts[e.a].z + (verts[e.b].z-verts[e.a].z)*t,
+					}
+					x, y, z := project(p)
+					plot(x, y, z)
+				}
+			}
+		}
+	}
+
 	switch kind {
 	case meshTorus:
 		const (
@@ -345,28 +364,7 @@ func renderMesh3D(buf *term.Buffer, r term.Rect, kind meshKind, wireframe bool, 
 			{4, 5}, {5, 6}, {6, 7}, {7, 4},
 			{0, 4}, {1, 5}, {2, 6}, {3, 7},
 		}
-		px := make([]int, len(verts))
-		py := make([]int, len(verts))
-		pz := make([]float64, len(verts))
-		for i, v := range verts {
-			px[i], py[i], pz[i] = project(v)
-		}
-		for _, e := range edges {
-			if wireframe {
-				drawLine(px[e.a], py[e.a], pz[e.a], px[e.b], py[e.b], pz[e.b])
-			} else {
-				for s := 0; s <= 12; s++ {
-					t := float64(s) / 12.0
-					p := vec3{
-						x: verts[e.a].x + (verts[e.b].x-verts[e.a].x)*t,
-						y: verts[e.a].y + (verts[e.b].y-verts[e.a].y)*t,
-						z: verts[e.a].z + (verts[e.b].z-verts[e.a].z)*t,
-					}
-					x, y, z := project(p)
-					plot(x, y, z)
-				}
-			}
-		}
+		drawEdgeMesh(verts, edges, 12)
 
 	case meshOctahedron:
 		verts := []vec3{
@@ -379,28 +377,10 @@ func renderMesh3D(buf *term.Buffer, r term.Rect, kind meshKind, wireframe bool, 
 			{1, 2}, {1, 3}, {1, 4}, {1, 5},
 			{2, 4}, {4, 3}, {3, 5}, {5, 2},
 		}
-		px := make([]int, len(verts))
-		py := make([]int, len(verts))
-		pz := make([]float64, len(verts))
-		for i, v := range verts {
-			px[i], py[i], pz[i] = project(v)
-		}
-		for _, e := range edges {
-			if wireframe {
-				drawLine(px[e.a], py[e.a], pz[e.a], px[e.b], py[e.b], pz[e.b])
-			} else {
-				for s := 0; s <= 10; s++ {
-					t := float64(s) / 10.0
-					p := vec3{
-						x: verts[e.a].x + (verts[e.b].x-verts[e.a].x)*t,
-						y: verts[e.a].y + (verts[e.b].y-verts[e.a].y)*t,
-						z: verts[e.a].z + (verts[e.b].z-verts[e.a].z)*t,
-					}
-					x, y, z := project(p)
-					plot(x, y, z)
-				}
-			}
-		}
+		drawEdgeMesh(verts, edges, 10)
+
+	case meshBunny:
+		drawEdgeMesh(bunnyVerts, bunnyEdges, 3)
 	}
 
 	// Flush Braille bitmasks into term.Buffer with TrueColor depth shading.
