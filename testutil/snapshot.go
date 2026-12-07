@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -61,31 +62,31 @@ func assertGoldenExt(t testing.TB, name, ext, got string) {
 	if err != nil {
 		t.Fatalf("testutil.AssertSnapshot: %v", err)
 	}
-	path := filepath.Join("testdata", "snapshots", rel+ext)
+	snapPath := filepath.Join("testdata", "snapshots", filepath.FromSlash(rel)+ext)
 
 	if shouldUpdateSnapshots() {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatalf("testutil.AssertSnapshot: mkdir %s: %v", filepath.Dir(path), err)
+		if err := os.MkdirAll(filepath.Dir(snapPath), 0o755); err != nil {
+			t.Fatalf("testutil.AssertSnapshot: mkdir %s: %v", filepath.Dir(snapPath), err)
 		}
-		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-			t.Fatalf("testutil.AssertSnapshot: write %s: %v", path, err)
+		if err := os.WriteFile(snapPath, []byte(got), 0o644); err != nil {
+			t.Fatalf("testutil.AssertSnapshot: write %s: %v", snapPath, err)
 		}
 		return
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(snapPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			t.Fatalf("snapshot %s does not exist (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -update` to create it)\n\nActual snapshot:\n%s", path, got)
+			t.Fatalf("snapshot %s does not exist (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -update` to create it)\n\nActual snapshot:\n%s", snapPath, got)
 		}
-		t.Fatalf("testutil.AssertSnapshot: read %s: %v", path, err)
+		t.Fatalf("testutil.AssertSnapshot: read %s: %v", snapPath, err)
 	}
 
 	want := normalizeNewlines(string(raw))
 	gotNorm := normalizeNewlines(got)
 	if want != gotNorm {
 		t.Fatalf("snapshot mismatch for %s (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -update` if this change is intentional):\n%s",
-			path, formatLineDiff(want, gotNorm))
+			snapPath, formatLineDiff(want, gotNorm))
 	}
 }
 
@@ -94,9 +95,12 @@ func sanitizeSnapshotName(name string) (string, error) {
 	if clean == "" {
 		return "", fmt.Errorf("snapshot name must not be empty")
 	}
+	if filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" {
+		return "", fmt.Errorf("invalid snapshot name %q", name)
+	}
 	clean = strings.ReplaceAll(clean, "\\", "/")
-	clean = filepath.Clean(clean)
-	if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+	clean = path.Clean(clean)
+	if path.IsAbs(clean) || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("invalid snapshot name %q", name)
 	}
 	var b strings.Builder
