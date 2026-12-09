@@ -2,7 +2,7 @@
 
 A React Fiber-inspired Virtual DOM TUI framework for Go. Build interactive terminal UIs with typed hooks, Flexbox layout, and zero-allocation ANSI frame diffing.
 
-[![Matrix Demo (click to play)](docs/demos/demo.png)](docs/demos/demo.webm)
+![Matrix Demo](docs/demos/demo.webm)
 
 ## Why Matrix
 
@@ -69,25 +69,22 @@ func main() {
 }
 ```
 
-## Virtual DOM Performance
+## Virtual DOM
 
 See 1,000,000-rows get mutated live in a lock-free Virtual DOM (`go run ./examples/dom`).
 
-Important figures are `P50`/`P99` frame times, cell diff percentages, layout cache hit rates, and non-blocking query/sort under up to 50,000 mutations/sec:
+![Matrix DOM](docs/demos/dom.webm)
 
-[![Matrix Virtual DOM Performance (click to play)](docs/demos/dom.png)](docs/demos/dom.webm)
-
-## Demo Suite
+## Demos
 
 ```bash
-make demo
+make dev
 
-# OR
-
-go run ./examples/all
+# measure performance in another terminal
+make devtools
 ```
 
-## Official Extensions (`v1.0.0`)
+## Extensions (`v1.0.0`)
 
 Optional modules live under `ext/` so core `matrix` stays minimal (`stdlib` + `x/sys` + `uniseg`):
 

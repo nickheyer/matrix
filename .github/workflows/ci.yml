@@ -21,44 +21,17 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Vet (Core)
-        run: go vet ./...
-
-      - name: Build (Core)
-        run: go build ./...
-
-      - name: Test with Race Detector (Core)
-        run: go test -race -count=1 ./...
-
-      - name: Vet, Build & Test Extensions
+      - name: Vet
         shell: bash
         run: |
-          for d in ext/neo ext/syntax ext/ssh ext/web ext/router ext/dock; do
-            echo "=== Testing $d ==="
-            (cd "$d" && go vet ./... && go build ./... && go test -race -count=1 ./...) || exit 1
-          done
+          go vet ./...
+          (cd ext/dock && go vet ./...)
+          (cd ext/neo && go vet ./...)
+          (cd ext/router && go vet ./...)
+          (cd ext/ssh && go vet ./...)
+          (cd ext/syntax && go vet ./...)
+          (cd ext/web && go vet ./...)
 
-      - name: Incremental Paint Matches Full Paint (Linux)
-        if: runner.os == 'Linux'
-        run: make verify-paint
-
-      - name: Coverage Gate >= 85% (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          go test -count=1 -cover ./anim ./devtools ./fiber ./keymap ./layout ./runtime ./style ./term ./testutil ./ui ./ui/editor ./vdom | tee /tmp/core-cover.txt
-          # The root package's tests live in ./tests/matrix, so its coverage is measured through them.
-          go test -count=1 -cover -coverpkg=github.com/nickheyer/matrix ./tests/matrix | tee -a /tmp/core-cover.txt
-          awk '/^FAIL/ { printf("FAIL: tests failed: %s\n", $0); fail=1 } /coverage:/ { pct=$5; sub(/%/, "", pct); if (pct+0 < 85.0) { printf("FAIL: %s coverage %.1f%% < 85%%\n", $2, pct+0); fail=1 } } END { exit fail }' /tmp/core-cover.txt
-          for d in ext/neo ext/syntax ext/ssh ext/web ext/router ext/dock; do
-            (cd "$d" && go test -count=1 -cover ./... | tee /tmp/ext-cover.txt && awk '/^FAIL/ { printf("FAIL: tests failed: %s\n", $0); fail=1 } /coverage:/ { pct=$5; sub(/%/, "", pct); if (pct+0 < 85.0) { printf("FAIL: %s coverage %.1f%% < 85%%\n", $2, pct+0); fail=1 } } END { exit fail }' /tmp/ext-cover.txt) || exit 1
-          done
-
-      - name: Zero-Alloc Diff Benchmark (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          go test -bench='BenchmarkDiff(Incremental|Full)240x80' -benchmem -benchtime=250ms -run=^$ ./term | tee /tmp/diff-bench.txt
-          grep -E 'BenchmarkDiff(Incremental|Full)240x80' /tmp/diff-bench.txt | awk '{ if ($5 != "0" || $7 != "0") { print "FAIL: diff benchmark allocated:", $0; exit 1 } }'
-
-      - name: Fuzz Smoke Tests (Linux)
-        if: runner.os == 'Linux'
-        run: make fuzz
+      - name: Test
+        shell: bash
+        run: make test
