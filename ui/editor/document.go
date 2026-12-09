@@ -2,6 +2,7 @@ package editor
 
 import (
 	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -39,6 +40,7 @@ func (s Selection) Len() int { return s.End() - s.Start() }
 // MoveDir identifies a cursor movement direction.
 type MoveDir uint8
 
+// MoveDir constants specify cursor navigation motions in [Document.Move].
 const (
 	MoveLeft MoveDir = iota
 	MoveRight
@@ -199,11 +201,11 @@ func (d *Document) AddCursorAbove() bool {
 	if len(d.Cursors) == 0 {
 		return false
 	}
-	topLine, topCol := d.pt.RunePositionAt(d.Cursors[0].Active)
+	topLine, topCol := d.visualColOf(d.Cursors[0].Active)
 	if topLine <= 0 {
 		return false
 	}
-	off := d.pt.OffsetAt(topLine-1, topCol)
+	off := d.offsetAtVisualCol(topLine-1, topCol)
 	before := len(d.Cursors)
 	d.AddCursor(off)
 	return len(d.Cursors) > before
@@ -215,11 +217,11 @@ func (d *Document) AddCursorBelow() bool {
 		return false
 	}
 	last := d.Cursors[len(d.Cursors)-1]
-	botLine, botCol := d.pt.RunePositionAt(last.Active)
+	botLine, botCol := d.visualColOf(last.Active)
 	if botLine >= d.LineCount()-1 {
 		return false
 	}
-	off := d.pt.OffsetAt(botLine+1, botCol)
+	off := d.offsetAtVisualCol(botLine+1, botCol)
 	before := len(d.Cursors)
 	d.AddCursor(off)
 	return len(d.Cursors) > before
@@ -282,6 +284,7 @@ func (d *Document) SelectNextOccurrence() bool {
 			return false
 		}
 		d.Cursors[0] = Selection{Anchor: s, Active: e}
+		d.normalizeCursors()
 		d.resetPreferredCols()
 		d.groupBroken = true
 		return true
@@ -292,30 +295,86 @@ func (d *Document) SelectNextOccurrence() bool {
 		return false
 	}
 
+	// Search forward from the last selection, wrapping around once, for the first occurrence that
+	// does not overlap any existing selection (cursors are sorted and non-overlapping).
 	lastEnd := d.Cursors[len(d.Cursors)-1].End()
-	full := d.pt.String()
-	findFrom := func(from, limit int) int {
-		if from >= limit || from < 0 {
-			return -1
+	overlapsSelection := func(s, e int) bool {
+		i := sort.Search(len(d.Cursors), func(i int) bool { return d.Cursors[i].End() > s })
+		for ; i < len(d.Cursors) && d.Cursors[i].Start() < e; i++ {
+			if !d.Cursors[i].Empty() {
+				return true
+			}
 		}
-		idx := strings.Index(full[from:limit], needle)
-		if idx < 0 {
-			return -1
-		}
-		return from + idx
+		return false
 	}
+	pos := -1
+	if !strings.ContainsRune(needle, '\n') {
+		findOnLine := func(ln, fromCol, maxStartByte int) int {
+			ls, le := d.pt.LineBounds(ln)
+			if fromCol < 0 {
+				fromCol = 0
+			}
+			if le-ls-fromCol < len(needle) {
+				return -1
+			}
+			lineText := d.pt.Slice(ls, le)
+			for col := fromCol; col <= len(lineText)-len(needle); {
+				idx := strings.Index(lineText[col:], needle)
+				if idx < 0 {
+					return -1
+				}
+				cand := ls + col + idx
+				if maxStartByte >= 0 && cand >= maxStartByte {
+					return -1
+				}
+				if !overlapsSelection(cand, cand+len(needle)) {
+					return cand
+				}
+				next := d.pt.nextGraphemeOffset(cand)
+				if next <= cand {
+					next = cand + 1
+				}
+				col = next - ls
+			}
+			return -1
+		}
 
-	pos := findFrom(lastEnd, len(full))
-	if pos < 0 {
-		pos = findFrom(0, d.Cursors[0].Start())
+		startLine, startCol := d.pt.PositionAt(lastEnd)
+		lineCount := d.pt.LineCount()
+		pos = findOnLine(startLine, startCol, -1)
+		for ln := startLine + 1; ln < lineCount && pos < 0; ln++ {
+			pos = findOnLine(ln, 0, -1)
+		}
+		for ln := 0; ln < startLine && pos < 0; ln++ {
+			pos = findOnLine(ln, 0, -1)
+		}
+		if pos < 0 {
+			pos = findOnLine(startLine, 0, lastEnd)
+		}
+	} else {
+		full := d.pt.String()
+		for from, wrapped := lastEnd, false; ; {
+			idx := -1
+			if from <= len(full) {
+				idx = strings.Index(full[from:], needle)
+			}
+			if idx >= 0 && (!wrapped || from+idx < lastEnd) {
+				if cand := from + idx; !overlapsSelection(cand, cand+len(needle)) {
+					pos = cand
+					break
+				} else {
+					from = d.pt.nextGraphemeOffset(cand)
+					continue
+				}
+			}
+			if wrapped {
+				break
+			}
+			from, wrapped = 0, true
+		}
 	}
 	if pos < 0 {
 		return false
-	}
-	for _, c := range d.Cursors {
-		if c.Start() == pos && c.End() == pos+len(needle) {
-			return false
-		}
 	}
 	d.Cursors = append(d.Cursors, Selection{Anchor: pos, Active: pos + len(needle)})
 	d.normalizeCursors()
@@ -357,23 +416,24 @@ func (d *Document) Move(dir MoveDir, extend, byWord bool, pageLines int) {
 			if byWord {
 				nextActive = d.prevWordBoundary(cur.Active)
 			} else {
-				nextActive = d.pt.PrevRuneOffset(cur.Active)
+				nextActive = d.pt.prevGraphemeOffset(cur.Active)
 			}
 		case MoveRight:
 			if byWord {
 				nextActive = d.nextWordBoundary(cur.Active)
 			} else {
-				nextActive = d.pt.NextRuneOffset(cur.Active)
+				nextActive = d.pt.nextGraphemeOffset(cur.Active)
 			}
 		case MoveHome:
 			line, _ := d.pt.PositionAt(cur.Active)
 			lineStart, lineEnd := d.pt.LineBounds(line)
-			// Smart Home: toggle between first non-whitespace char and column 0.
+			// Smart Home: toggle between the first non-whitespace cluster and column 0. Scanning
+			// clusters (not runes) keeps the caret off a combining mark that follows the indent.
 			lineText := d.pt.Slice(lineStart, lineEnd)
 			indentOff := lineStart
-			for idx, r := range lineText {
-				if r != ' ' && r != '\t' {
-					indentOff = lineStart + idx
+			for it := newGraphemeIter(lineText, 4); it.next(); {
+				if cl := it.text(); cl != " " && cl != "\t" {
+					indentOff = lineStart + it.start
 					break
 				}
 			}
@@ -391,10 +451,11 @@ func (d *Document) Move(dir MoveDir, extend, byWord bool, pageLines int) {
 		case MoveDocEnd:
 			nextActive = d.pt.Len()
 		case MoveUp, MoveDown, MovePageUp, MovePageDown:
-			line, runeCol := d.pt.RunePositionAt(cur.Active)
+			// The sticky goal is a *visual* column (tabs expanded, wide clusters counted as 2 cells).
+			line, visCol := d.visualColOf(cur.Active)
 			pref := d.preferredCols[i]
 			if pref < 0 {
-				pref = runeCol
+				pref = visCol
 				d.preferredCols[i] = pref
 			}
 			delta := -1
@@ -408,13 +469,11 @@ func (d *Document) Move(dir MoveDir, extend, byWord bool, pageLines int) {
 			}
 			targetLine := line + delta
 			if targetLine < 0 {
-				targetLine = 0
 				nextActive = 0
 			} else if targetLine >= d.LineCount() {
-				targetLine = d.LineCount() - 1
 				nextActive = d.pt.Len()
 			} else {
-				nextActive = d.pt.OffsetAt(targetLine, pref)
+				nextActive = d.offsetAtVisualCol(targetLine, pref)
 			}
 		}
 
@@ -502,7 +561,7 @@ func (d *Document) Backspace(byWord bool) {
 			targets[i] = Selection{Anchor: c.Start(), Active: c.End()}
 			anyChange = true
 		} else if c.Active > 0 {
-			prev := d.pt.PrevRuneOffset(c.Active)
+			prev := d.pt.prevGraphemeOffset(c.Active)
 			if byWord {
 				prev = d.prevWordBoundary(c.Active)
 			}
@@ -536,7 +595,7 @@ func (d *Document) DeleteForward(byWord bool) {
 			targets[i] = Selection{Anchor: c.Start(), Active: c.End()}
 			anyChange = true
 		} else if c.Active < docLen {
-			next := d.pt.NextRuneOffset(c.Active)
+			next := d.pt.nextGraphemeOffset(c.Active)
 			if byWord {
 				next = d.nextWordBoundary(c.Active)
 			}
@@ -574,43 +633,29 @@ func (d *Document) Indent() {
 		return
 	}
 
-	// Indent all unique lines spanned by selections in descending line order.
+	// Indent all unique lines spanned by selections in descending line order, remembering each
+	// line's original start so selections can be shifted with a binary search (O((L+C) log L)).
 	lines := d.selectedLines()
 	before := cloneSelections(d.Cursors)
-	var ops []rawOp
-	for i := len(lines) - 1; i >= 0; i-- {
-		ls := d.pt.LineOffset(lines[i])
-		d.pt.Insert(ls, tabStr)
-		ops = append(ops, rawOp{offset: ls, inserted: tabStr})
+	starts := make([]int, len(lines))
+	for k, ln := range lines {
+		starts[k] = d.pt.LineOffset(ln)
 	}
-	// Adjust selections to reflect inserted indentation.
+	ops := make([]rawOp, 0, len(lines))
+	for k := len(lines) - 1; k >= 0; k-- {
+		d.pt.Insert(starts[k], tabStr)
+		ops = append(ops, rawOp{offset: starts[k], inserted: tabStr})
+	}
+	// Every indented line starting at or before an offset pushes it right by len(tabStr).
+	shift := func(off int) int {
+		return off + sort.SearchInts(starts, off+1)*len(tabStr)
+	}
 	for i := range d.Cursors {
 		c := &d.Cursors[i]
-		addAnchor := 0
-		addActive := 0
-		for _, ln := range lines {
-			ls := d.pt.LineOffset(ln) - addLineShift(lines, ln, len(tabStr))
-			if ls <= c.Anchor {
-				addAnchor += len(tabStr)
-			}
-			if ls <= c.Active {
-				addActive += len(tabStr)
-			}
-		}
-		c.Anchor += addAnchor
-		c.Active += addActive
+		c.Anchor = shift(c.Anchor)
+		c.Active = shift(c.Active)
 	}
 	d.commitUndoGroup(ops, before, cloneSelections(d.Cursors), editKindOther, false)
-}
-
-func addLineShift(sortedLines []int, targetLine, shift int) int {
-	cnt := 0
-	for _, ln := range sortedLines {
-		if ln < targetLine {
-			cnt++
-		}
-	}
-	return cnt * shift
 }
 
 // Outdent removes up to TabSize leading spaces (or 1 leading tab) from every line touched by cursors.
@@ -653,26 +698,37 @@ func (d *Document) Outdent() {
 	if len(ops) == 0 {
 		return
 	}
-	// Adjust cursors for removed leading indentation (removals are descending by origOff).
+	// Adjust cursors for the removed leading indentation. Each removal sits at the start of its
+	// own line, so an offset is affected by the removals that start before it: the nearest one
+	// either swallows it (the offset was inside the removed indentation) or shifts it, and every
+	// earlier one shifts it. With the removals in ascending order and their running total, that
+	// is one binary search per offset (O((L+C) log L)) instead of a pass over every removal.
+	n := len(removals)
+	offs := make([]int, n)
+	removedBefore := make([]int, n+1) // removedBefore[i] = bytes removed by removals 0..i-1
+	for i := range removals {
+		offs[i] = removals[n-1-i].origOff // removals were collected last line first
+	}
+	for i := range offs {
+		removedBefore[i+1] = removedBefore[i] + removals[n-1-i].count
+	}
+	shift := func(off int) int {
+		j := sort.SearchInts(offs, off) - 1 // last removal starting before off
+		if j < 0 {
+			return off
+		}
+		if count := removedBefore[j+1] - removedBefore[j]; off <= offs[j]+count {
+			return offs[j] - removedBefore[j]
+		}
+		return off - removedBefore[j+1]
+	}
 	for i := range d.Cursors {
 		c := &d.Cursors[i]
-		for _, r := range removals {
-			c.Anchor = adjustOffsetAfterDelete(c.Anchor, r.origOff, r.count)
-			c.Active = adjustOffsetAfterDelete(c.Active, r.origOff, r.count)
-		}
+		c.Anchor = shift(c.Anchor)
+		c.Active = shift(c.Active)
 	}
 	d.normalizeCursors()
 	d.commitUndoGroup(ops, before, cloneSelections(d.Cursors), editKindOther, false)
-}
-
-func adjustOffsetAfterDelete(off, delStart, delLen int) int {
-	if off <= delStart {
-		return off
-	}
-	if off <= delStart+delLen {
-		return delStart
-	}
-	return off - delLen
 }
 
 // SelectedText returns all non-empty selections joined with '\n'.
@@ -799,6 +855,11 @@ func (d *Document) replaceSelectionsWithBefore(before []Selection, repls []strin
 		for i := range repls {
 			repls[i] = base
 		}
+	}
+	// The PieceTable normalizes line endings on insert, so the undo log and caret math must use the
+	// normalized text as well (otherwise Undo removes the wrong number of bytes).
+	for i := range repls {
+		repls[i] = normalizeLineEndings(repls[i])
 	}
 
 	orig := cloneSelections(d.Cursors)
@@ -943,67 +1004,54 @@ func (d *Document) wordBoundsAt(byteOffset int) (int, int) {
 		return ls, ls
 	}
 	txt := d.pt.Slice(ls, le)
-	rel := byteOffset - ls
-	if rel >= len(txt) {
-		_, sz := utf8.DecodeLastRuneInString(txt)
-		rel = max(0, len(txt)-sz)
-	}
-	r, _ := utf8.DecodeRuneInString(txt[rel:])
-	kind := runeClass(r)
-
-	start := rel
-	for start > 0 {
-		pr, sz := utf8.DecodeLastRuneInString(txt[:start])
-		if runeClass(pr) != kind {
-			break
+	rel := min(byteOffset-ls, len(txt)-1) // past EOL: the last cluster
+	// One forward pass over grapheme clusters: remember where the current class run began, find the
+	// cluster containing rel, then extend to the end of its run.
+	runStart, runClass, start, want := 0, uint8(255), -1, uint8(0)
+	it := newGraphemeIter(txt, 4)
+	for it.next() {
+		cls := clusterClass(it.text())
+		if start >= 0 {
+			if cls != want {
+				return ls + start, ls + it.start
+			}
+			continue
 		}
-		start -= sz
-	}
-	end := rel
-	for end < len(txt) {
-		nr, sz := utf8.DecodeRuneInString(txt[end:])
-		if runeClass(nr) != kind {
-			break
+		if cls != runClass {
+			runStart, runClass = it.start, cls
 		}
-		end += sz
+		if rel < it.end {
+			start, want = runStart, cls
+		}
 	}
-	return ls + start, ls + end
+	return ls + start, le
 }
 
 func (d *Document) prevWordBoundary(byteOffset int) int {
 	if byteOffset <= 0 {
 		return 0
 	}
-	off := d.pt.PrevRuneOffset(byteOffset)
+	off := d.pt.prevGraphemeOffset(byteOffset)
 	line, _ := d.pt.PositionAt(off)
 	ls, _ := d.pt.LineBounds(line)
 	if off < ls {
 		return ls
 	}
+	// Skip trailing whitespace, then one run of same-class clusters: i.e. the start of the last
+	// non-whitespace run in [ls, byteOffset).
 	txt := d.pt.Slice(ls, byteOffset)
-	pos := len(txt)
-	// Skip trailing whitespace first.
-	for pos > 0 {
-		r, sz := utf8.DecodeLastRuneInString(txt[:pos])
-		if !unicode.IsSpace(r) {
-			break
+	runStart, runClass, lastWordRun := 0, uint8(255), 0
+	it := newGraphemeIter(txt, 4)
+	for it.next() {
+		cls := clusterClass(it.text())
+		if cls != runClass {
+			runStart, runClass = it.start, cls
 		}
-		pos -= sz
-	}
-	if pos == 0 {
-		return ls
-	}
-	r, sz := utf8.DecodeLastRuneInString(txt[:pos])
-	cls := runeClass(r)
-	pos -= sz
-	for pos > 0 {
-		pr, psz := utf8.DecodeLastRuneInString(txt[:pos])
-		if runeClass(pr) != cls {
-			break
+		if cls != 0 {
+			lastWordRun = runStart
 		}
-		pos -= psz
 	}
-	return ls + pos
+	return ls + lastWordRun
 }
 
 func (d *Document) nextWordBoundary(byteOffset int) int {
@@ -1016,26 +1064,50 @@ func (d *Document) nextWordBoundary(byteOffset int) int {
 	if byteOffset >= le {
 		return min(docLen, le+1)
 	}
+	// Skip one run of same-class clusters, then any whitespace after it.
 	txt := d.pt.Slice(byteOffset, le)
-	pos := 0
-	r, sz := utf8.DecodeRuneInString(txt[pos:])
-	cls := runeClass(r)
-	pos += sz
-	for pos < len(txt) {
-		nr, nsz := utf8.DecodeRuneInString(txt[pos:])
-		if runeClass(nr) != cls {
-			break
+	it := newGraphemeIter(txt, 4)
+	it.next()
+	first := clusterClass(it.text())
+	inSpace := first == 0
+	for it.next() {
+		cls := clusterClass(it.text())
+		if !inSpace && cls != first {
+			if cls != 0 {
+				return byteOffset + it.start
+			}
+			inSpace = true
+		} else if inSpace && cls != 0 {
+			return byteOffset + it.start
 		}
-		pos += nsz
 	}
-	for pos < len(txt) {
-		nr, nsz := utf8.DecodeRuneInString(txt[pos:])
-		if !unicode.IsSpace(nr) {
-			break
-		}
-		pos += nsz
+	return le
+}
+
+// clusterClass classifies a grapheme cluster by its base rune (0 space, 1 word, 2 punctuation).
+func clusterClass(cl string) uint8 {
+	r, _ := utf8.DecodeRuneInString(cl)
+	return runeClass(r)
+}
+
+// visualColOf returns the line of byte offset off and the visual (cell) column of the grapheme
+// cluster containing it, with tabs expanded to TabSize.
+func (d *Document) visualColOf(off int) (line, col int) {
+	line, byteCol := d.pt.PositionAt(off)
+	if byteCol == 0 {
+		return line, 0
 	}
-	return byteOffset + pos
+	return line, visualColAtByte(d.pt.Line(line), byteCol, d.TabSize)
+}
+
+// offsetAtVisualCol returns the byte offset of the grapheme cluster covering visual column col on
+// line (the line end when col lies past it).
+func (d *Document) offsetAtVisualCol(line, col int) int {
+	ls, le := d.pt.LineBounds(line)
+	if col <= 0 || ls == le {
+		return ls
+	}
+	return ls + byteAtVisualCol(d.pt.Slice(ls, le), col, d.TabSize)
 }
 
 func runeClass(r rune) uint8 {

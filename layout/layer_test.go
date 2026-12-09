@@ -47,8 +47,8 @@ func TestCompositedLayerBlitsWithoutRepaintingOnMove(t *testing.T) {
 	ComputePortalLayout(portal, 40, 12)
 
 	res1 := Paint(root, []*Node{portal}, buf, style.RGB(10, 12, 18), nil)
-	if res1.LayerRepaints != 2 || res1.LayerHits != 0 {
-		t.Fatalf("frame 1: expected 2 repaints (root + floating win) and 0 hits, got repaints=%d hits=%d", res1.LayerRepaints, res1.LayerHits)
+	if res1.LayerRepaints != 1 || res1.LayerHits != 0 {
+		t.Fatalf("frame 1: expected 1 repaint (the floating window's layer) and 0 hits, got repaints=%d hits=%d", res1.LayerRepaints, res1.LayerHits)
 	}
 	if winPaints != 1 {
 		t.Fatalf("expected canvas painted once on frame 1, got %d", winPaints)
@@ -57,16 +57,26 @@ func TestCompositedLayerBlitsWithoutRepaintingOnMove(t *testing.T) {
 		t.Fatalf("frame 1 missing expected text:\n%s", buf.PlainText())
 	}
 
-	// Move floating window to (12, 4) with MarkLayoutOnlyDirty -> ZERO repaints for both root and floating window!
+	// Move the floating window to (12, 4) with MarkLayoutOnlyDirty: its layer is blitted from
+	// cache, and only the cells it left and the cells it now covers are painted at all.
 	win.Style.Left = style.IntPtr(12)
 	win.Style.Top = style.IntPtr(4)
 	win.MarkLayoutOnlyDirty()
 	ComputeLayout(root, 40, 12)
 	ComputePortalLayout(portal, 40, 12)
+	for y := range buf.DirtyRows {
+		buf.DirtyRows[y] = false // as the diff renderer leaves them after flushing frame 1
+	}
 
 	res2 := Paint(root, []*Node{portal}, buf, style.RGB(10, 12, 18), nil)
-	if res2.LayerRepaints != 0 || res2.LayerHits != 2 {
-		t.Fatalf("frame 2 (drag): expected 0 repaints and 2 layer hits, got repaints=%d hits=%d", res2.LayerRepaints, res2.LayerHits)
+	if res2.LayerRepaints != 0 || res2.LayerHits != 1 {
+		t.Fatalf("frame 2 (drag): expected 0 repaints and 1 layer hit, got repaints=%d hits=%d", res2.LayerRepaints, res2.LayerHits)
+	}
+	// Rows 2..9 hold the window before and after (with its shadow); nothing else was touched.
+	for y, dirty := range buf.DirtyRows {
+		if want := y >= 2 && y <= 9; dirty != want {
+			t.Fatalf("frame 2 (drag): row %d dirty=%v, want %v", y, dirty, want)
+		}
 	}
 	if winPaints != 1 {
 		t.Fatalf("expected floating canvas NOT repainted on position-only drag, got %d", winPaints)
@@ -80,11 +90,11 @@ func TestCompositedLayerBlitsWithoutRepaintingOnMove(t *testing.T) {
 		t.Fatalf("expected vacated old cell (3,3) restored to background space, got %q", got)
 	}
 
-	// Mutating inner content invalidates ONLY the floating window layer, NOT the root background layer!
+	// Mutating inner content repaints the floating window's layer and nothing else.
 	canvas.MarkDirty()
 	res3 := Paint(root, []*Node{portal}, buf, style.RGB(10, 12, 18), nil)
-	if res3.LayerRepaints != 1 || res3.LayerHits != 1 {
-		t.Fatalf("frame 3 (inner dirty): expected 1 repaint (win) and 1 hit (root), got repaints=%d hits=%d", res3.LayerRepaints, res3.LayerHits)
+	if res3.LayerRepaints != 1 || res3.LayerHits != 0 {
+		t.Fatalf("frame 3 (inner dirty): expected 1 repaint (win) and 0 hits, got repaints=%d hits=%d", res3.LayerRepaints, res3.LayerHits)
 	}
 	if winPaints != 2 {
 		t.Fatalf("expected winPaints=2 after inner MarkDirty, got %d", winPaints)

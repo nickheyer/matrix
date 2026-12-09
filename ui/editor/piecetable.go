@@ -389,20 +389,31 @@ func (pt *PieceTable) Slice(start, end int) string {
 		return ""
 	}
 
-	out := make([]byte, 0, end-start)
+	need := end - start
 	node, nodeStart := pt.findNodeByOffset(start)
+	if node == pt.sentinel {
+		return ""
+	}
+	relStart := start - nodeStart
+	if take := node.piece.length - relStart; take >= need {
+		buf := pt.buffers[node.piece.bufIdx].data
+		return string(buf[node.piece.start+relStart : node.piece.start+relStart+need])
+	}
+
+	var sb strings.Builder
+	sb.Grow(need)
 	curOff := start
 	for node != pt.sentinel && curOff < end {
 		p := node.piece
 		relStart := curOff - nodeStart
 		take := min(p.length-relStart, end-curOff)
 		buf := pt.buffers[p.bufIdx].data
-		out = append(out, buf[p.start+relStart:p.start+relStart+take]...)
+		sb.Write(buf[p.start+relStart : p.start+relStart+take])
 		curOff += take
 		nodeStart += p.length
 		node = pt.nextNode(node)
 	}
-	return string(out)
+	return sb.String()
 }
 
 // String returns the entire document contents as a string.
@@ -543,15 +554,27 @@ func (pt *PieceTable) ClampUTF8Boundary(byteOffset int) int {
 	if byteOffset >= pt.totalBytes {
 		return pt.totalBytes
 	}
-	// Inspect up to 4 bytes around byteOffset.
+	// Decode-consistent boundary: byteOffset is inside a rune only if a lead byte at most 3 bytes
+	// back starts a *valid* sequence that extends past byteOffset. Stray continuation bytes and
+	// truncated sequences decode as 1-byte runes (exactly like `for range` / utf8.DecodeRune), so
+	// such offsets are already boundaries and must not be moved into a preceding valid rune.
 	winStart := max(0, byteOffset-3)
-	winEnd := min(pt.totalBytes, byteOffset+1)
+	winEnd := min(pt.totalBytes, byteOffset+3)
 	s := pt.Slice(winStart, winEnd)
 	rel := byteOffset - winStart
-	for rel > 0 && !utf8.RuneStart(s[rel]) {
-		rel--
+	if utf8.RuneStart(s[rel]) {
+		return byteOffset
 	}
-	return winStart + rel
+	for p := rel - 1; p >= 0; p-- {
+		if !utf8.RuneStart(s[p]) {
+			continue
+		}
+		if r, sz := utf8.DecodeRuneInString(s[p:]); (r != utf8.RuneError || sz > 1) && p+sz > rel {
+			return winStart + p
+		}
+		break
+	}
+	return byteOffset
 }
 
 // PrevRuneOffset returns the byte offset of the UTF-8 rune immediately preceding byteOffset.

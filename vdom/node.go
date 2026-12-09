@@ -20,6 +20,7 @@ type Node interface {
 // ElementKind classifies each VDOM Element.
 type ElementKind uint8
 
+// ElementKind constants identify each VDOM [Element] variant.
 const (
 	KindHostBox ElementKind = iota + 1
 	KindHostText
@@ -40,6 +41,7 @@ type HostProps struct {
 	Style         style.Style
 	Text          string
 	CanvasDraw    func(buf *term.Buffer, rect term.Rect)
+	CanvasOcclude func(buf *term.Buffer, rect term.Rect) term.Rect // See layout.Node.CanvasOcclude
 	ScrollX       int
 	ScrollY       int
 	Handlers      layout.EventHandlers
@@ -129,6 +131,7 @@ type SuspenseProps struct {
 // ActivityMode controls whether an Activity / Offscreen boundary is visible or hidden.
 type ActivityMode uint8
 
+// ActivityMode constants configure visibility for an [Activity] / [Offscreen] boundary.
 const (
 	ActivityVisible ActivityMode = iota
 	ActivityHidden
@@ -139,8 +142,7 @@ type ActivityProps struct {
 	Mode ActivityMode
 }
 
-// Host element constructors.
-
+// Box constructs a container host element with the given HostProps and children.
 func Box(props HostProps, children ...Node) *Element {
 	return &Element{
 		Kind:     KindHostBox,
@@ -151,6 +153,7 @@ func Box(props HostProps, children ...Node) *Element {
 	}
 }
 
+// Text constructs a host text element displaying content with the given HostProps.
 func Text(content string, props HostProps) *Element {
 	props.Text = content
 	return &Element{
@@ -161,6 +164,7 @@ func Text(content string, props HostProps) *Element {
 	}
 }
 
+// Canvas constructs a host canvas element rendered via draw inside its laid-out Rect.
 func Canvas(draw func(buf *term.Buffer, rect term.Rect), props HostProps) *Element {
 	props.CanvasDraw = draw
 	return &Element{
@@ -171,6 +175,7 @@ func Canvas(draw func(buf *term.Buffer, rect term.Rect), props HostProps) *Eleme
 	}
 }
 
+// Fragment groups children without introducing an extra host layout node.
 func Fragment(children ...Node) *Element {
 	return &Element{
 		Kind:     KindFragment,
@@ -180,6 +185,7 @@ func Fragment(children ...Node) *Element {
 	}
 }
 
+// Provider supplies value for key to all descendants in its subtree, including through Portals.
 func Provider[T any](key ContextKey[T], value T, children ...Node) *Element {
 	return &Element{
 		Kind:   KindContextProvider,
@@ -194,6 +200,7 @@ func Provider[T any](key ContextKey[T], value T, children ...Node) *Element {
 	}
 }
 
+// Portal renders children into a top-level z-ordered overlay layer.
 func Portal(props PortalProps, children ...Node) *Element {
 	if props.ZIndex == 0 {
 		props.ZIndex = 100
@@ -207,6 +214,7 @@ func Portal(props PortalProps, children ...Node) *Element {
 	}
 }
 
+// ErrorBoundary catches panics from descendant components and renders props.Fallback.
 func ErrorBoundary(props ErrorBoundaryProps, children ...Node) *Element {
 	return &Element{
 		Kind:     KindErrorBoundary,
@@ -217,6 +225,7 @@ func ErrorBoundary(props ErrorBoundaryProps, children ...Node) *Element {
 	}
 }
 
+// Suspense renders fallback while any descendant Resource is pending.
 func Suspense(fallback Node, children ...Node) *Element {
 	return &Element{
 		Kind:     KindSuspense,
@@ -304,21 +313,32 @@ func FuncPointer(fn any) uintptr {
 	return v.Pointer()
 }
 
-// flattenChildren strips nil nodes cleanly so conditional rendering works idiomatically.
+// flattenChildren normalizes a child list for reconciliation. A nil child renders nothing but
+// still occupies its position (exactly like `cond && <A/>` in React), so the unkeyed siblings
+// after a conditional child keep their identity - and with it their Hook state - when that
+// child appears or disappears. Typed nil *Element values are normalized to plain nil holes, and
+// trailing holes are dropped since nothing follows them.
 func flattenChildren(children []Node) []Node {
-	if len(children) == 0 {
+	n := len(children)
+	for n > 0 && isNilNode(children[n-1]) {
+		n--
+	}
+	if n == 0 {
 		return nil
 	}
-	out := make([]Node, 0, len(children))
-	for _, ch := range children {
-		if ch == nil {
-			continue
+	out := make([]Node, n)
+	for i, ch := range children[:n] {
+		if !isNilNode(ch) {
+			out[i] = ch
 		}
-		// Guard against typed nil *Element stored in Node interface.
-		if el, ok := ch.(*Element); ok && el == nil {
-			continue
-		}
-		out = append(out, ch)
 	}
 	return out
+}
+
+func isNilNode(n Node) bool {
+	if n == nil {
+		return true
+	}
+	el, ok := n.(*Element)
+	return ok && el == nil
 }

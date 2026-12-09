@@ -1,10 +1,11 @@
 package term
 
 import (
-	"hash/fnv"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
+	"math/bits"
 
 	"github.com/nickheyer/matrix/style"
 )
@@ -742,24 +743,79 @@ func (pb *PixelBuffer) sampleAreaOrBilinear(dx, dy int, scaleX, scaleY float64) 
 	return clampByte(r), clampByte(g), clampByte(b), clampByte(a)
 }
 
-// ContentHash computes a fast 64-bit FNV-1a hash of pixel contents and dimensions for diff caching.
+// ContentHash computes a fast 64-bit hash of pixel contents and dimensions for diff caching
+// (XXH64 over Pix, seeded with Width and Height). It runs at memory speed because callers
+// without a precomputed hash rehash a full-resolution source on every paint.
 func (pb *PixelBuffer) ContentHash() uint64 {
 	if pb == nil {
 		return 0
 	}
-	h := fnv.New64a()
-	var dim [8]byte
-	dim[0] = byte(pb.Width)
-	dim[1] = byte(pb.Width >> 8)
-	dim[2] = byte(pb.Width >> 16)
-	dim[3] = byte(pb.Width >> 24)
-	dim[4] = byte(pb.Height)
-	dim[5] = byte(pb.Height >> 8)
-	dim[6] = byte(pb.Height >> 16)
-	dim[7] = byte(pb.Height >> 24)
-	_, _ = h.Write(dim[:])
-	_, _ = h.Write(pb.Pix)
-	return h.Sum64()
+	return xxh64(pb.Pix, uint64(uint32(pb.Width))<<32|uint64(uint32(pb.Height)))
+}
+
+const (
+	xxPrime1 uint64 = 11400714785074694791
+	xxPrime2 uint64 = 14029467366897019727
+	xxPrime3 uint64 = 1609587929392839161
+	xxPrime4 uint64 = 9650029242287828579
+	xxPrime5 uint64 = 2870177450012600261
+)
+
+func xxRound(acc, input uint64) uint64 {
+	acc += input * xxPrime2
+	acc = bits.RotateLeft64(acc, 31)
+	return acc * xxPrime1
+}
+
+func xxMerge(acc, val uint64) uint64 {
+	acc ^= xxRound(0, val)
+	return acc*xxPrime1 + xxPrime4
+}
+
+// xxh64 is the XXH64 hash function (xxHash, Yann Collet).
+func xxh64(b []byte, seed uint64) uint64 {
+	n := len(b)
+	var h uint64
+	if n >= 32 {
+		v1 := seed + xxPrime1 + xxPrime2
+		v2 := seed + xxPrime2
+		v3 := seed
+		v4 := seed - xxPrime1
+		for len(b) >= 32 {
+			v1 = xxRound(v1, binary.LittleEndian.Uint64(b[0:8]))
+			v2 = xxRound(v2, binary.LittleEndian.Uint64(b[8:16]))
+			v3 = xxRound(v3, binary.LittleEndian.Uint64(b[16:24]))
+			v4 = xxRound(v4, binary.LittleEndian.Uint64(b[24:32]))
+			b = b[32:]
+		}
+		h = bits.RotateLeft64(v1, 1) + bits.RotateLeft64(v2, 7) + bits.RotateLeft64(v3, 12) + bits.RotateLeft64(v4, 18)
+		h = xxMerge(h, v1)
+		h = xxMerge(h, v2)
+		h = xxMerge(h, v3)
+		h = xxMerge(h, v4)
+	} else {
+		h = seed + xxPrime5
+	}
+	h += uint64(n)
+	for ; len(b) >= 8; b = b[8:] {
+		h ^= xxRound(0, binary.LittleEndian.Uint64(b[:8]))
+		h = bits.RotateLeft64(h, 27)*xxPrime1 + xxPrime4
+	}
+	if len(b) >= 4 {
+		h ^= uint64(binary.LittleEndian.Uint32(b[:4])) * xxPrime1
+		h = bits.RotateLeft64(h, 23)*xxPrime2 + xxPrime3
+		b = b[4:]
+	}
+	for _, c := range b {
+		h ^= uint64(c) * xxPrime5
+		h = bits.RotateLeft64(h, 11) * xxPrime1
+	}
+	h ^= h >> 33
+	h *= xxPrime2
+	h ^= h >> 29
+	h *= xxPrime3
+	h ^= h >> 32
+	return h
 }
 
 // --- Sub-cell Software Rasterizers ---

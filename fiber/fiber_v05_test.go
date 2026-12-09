@@ -18,24 +18,28 @@ type clockOnlyServices struct {
 	clk Clock
 }
 
-func (s *clockOnlyServices) WindowSize() term.Rect                                            { return term.Rect{W: 80, H: 24} }
-func (s *clockOnlyServices) SubscribeWindowSize(func(term.Rect)) Cleanup                      { return func() {} }
-func (s *clockOnlyServices) RegisterFocus(string, bool) (bool, func(), Cleanup)               { return false, func() {}, func() {} }
-func (s *clockOnlyServices) ActiveFocusID() string                                            { return "" }
-func (s *clockOnlyServices) SetFocus(string)                                                  {}
-func (s *clockOnlyServices) MoveFocus(FocusDirection) bool                                    { return false }
-func (s *clockOnlyServices) SubscribeKey(string, bool, func(*layout.SyntheticKeyEvent)) Cleanup { return func() {} }
-func (s *clockOnlyServices) RegisterAnimation(func(time.Duration) bool) Cleanup               { return func() {} }
-func (s *clockOnlyServices) SpawnWorker(context.Context, func(context.Context))               {}
-func (s *clockOnlyServices) Clock() Clock                                                     { return s.clk }
-func (s *clockOnlyServices) Capabilities() term.Capabilities                                  { return term.Capabilities{} }
-func (s *clockOnlyServices) CopyClipboard(string)                                             {}
-func (s *clockOnlyServices) ReadClipboard() (string, bool)                                    { return "", false }
-func (s *clockOnlyServices) SetTheme(*style.Theme)                                            {}
-func (s *clockOnlyServices) Theme() *style.Theme                                              { return &style.TokyoNight }
-func (s *clockOnlyServices) SetTitle(string)                                                  {}
-func (s *clockOnlyServices) ToggleDevTools()                                                  {}
-func (s *clockOnlyServices) Quit()                                                            {}
+func (s *clockOnlyServices) WindowSize() term.Rect                       { return term.Rect{W: 80, H: 24} }
+func (s *clockOnlyServices) SubscribeWindowSize(func(term.Rect)) Cleanup { return func() {} }
+func (s *clockOnlyServices) RegisterFocus(string, bool) (bool, func(), Cleanup) {
+	return false, func() {}, func() {}
+}
+func (s *clockOnlyServices) ActiveFocusID() string         { return "" }
+func (s *clockOnlyServices) SetFocus(string)               {}
+func (s *clockOnlyServices) MoveFocus(FocusDirection) bool { return false }
+func (s *clockOnlyServices) SubscribeKey(string, bool, func(*layout.SyntheticKeyEvent)) Cleanup {
+	return func() {}
+}
+func (s *clockOnlyServices) RegisterAnimation(func(time.Duration) bool) Cleanup { return func() {} }
+func (s *clockOnlyServices) SpawnWorker(context.Context, func(context.Context)) {}
+func (s *clockOnlyServices) Clock() Clock                                       { return s.clk }
+func (s *clockOnlyServices) Capabilities() term.Capabilities                    { return term.Capabilities{} }
+func (s *clockOnlyServices) CopyClipboard(string)                               {}
+func (s *clockOnlyServices) ReadClipboard() (string, bool)                      { return "", false }
+func (s *clockOnlyServices) SetTheme(*style.Theme)                              {}
+func (s *clockOnlyServices) Theme() *style.Theme                                { return &style.TokyoNight }
+func (s *clockOnlyServices) SetTitle(string)                                    {}
+func (s *clockOnlyServices) ToggleDevTools()                                    {}
+func (s *clockOnlyServices) Quit()                                              {}
 
 func TestActivityPreservesStateScrollAndSuspendsEffects(t *testing.T) {
 	r := NewReconciler(nil, nil)

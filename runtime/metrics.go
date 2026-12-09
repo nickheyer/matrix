@@ -12,15 +12,19 @@ import (
 
 // FrameSample records per-phase timing and cell-diff stats for a single rendered frame.
 type FrameSample struct {
-	Timestamp     time.Time
-	Total         time.Duration
-	Reconcile     time.Duration
-	Commit        time.Duration
-	Layout        time.Duration
-	Paint         time.Duration
-	Diff          time.Duration
-	CellsChanged  int
-	TotalCells    int
+	Timestamp    time.Time
+	Total        time.Duration
+	Reconcile    time.Duration
+	Commit       time.Duration
+	Layout       time.Duration
+	Paint        time.Duration
+	Diff         time.Duration
+	CellsChanged int
+	TotalCells   int
+	CellsPainted int // Cells the paint stage repainted (TotalCells for a paint from scratch)
+	// RowsScrolled is the number of rows the terminal moved itself instead of having them
+	// written again (see term.DiffRenderer.NoScrollRegions).
+	RowsScrolled  int
 	BytesWritten  int
 	LayoutVisited int
 	LayoutSkipped int

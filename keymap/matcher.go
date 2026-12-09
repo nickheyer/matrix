@@ -30,6 +30,7 @@ type Matcher struct {
 	clock           matrix.Clock
 	timeout         time.Duration
 	pending         Sequence
+	pendingGen      uint64 // bumped whenever pending is replaced or cleared; identifies its timer
 	stopTimer       matrix.Cleanup
 	onPendingChange func(pendingDisplay string)
 }
@@ -97,6 +98,7 @@ func (m *Matcher) Reset() {
 	m.mu.Lock()
 	changed := len(m.pending) > 0
 	m.pending = nil
+	m.pendingGen++
 	stop := m.stopTimer
 	m.stopTimer = nil
 	cb := m.onPendingChange
@@ -131,12 +133,6 @@ func (m *Matcher) HandleKey(ev term.KeyEvent, ctx EvalContext) MatchResult {
 	stroke := StrokeFromEvent(ev)
 
 	if hasPending {
-		// Esc cancels a pending chord without leaking to modals/views.
-		if ev.Key == term.KeyEscape {
-			m.Reset()
-			return MatchResult{Handled: true}
-		}
-
 		candidate := append(prefix, stroke)
 		exact, hasLonger := matchEntries(active, candidate)
 		if exact != nil {
@@ -147,6 +143,11 @@ func (m *Matcher) HandleKey(ev term.KeyEvent, ctx EvalContext) MatchResult {
 		if hasLonger {
 			disp := m.setPending(candidate)
 			return MatchResult{Handled: true, Pending: disp}
+		}
+		// Esc that does not continue the chord cancels it without leaking to modals/views.
+		if ev.Key == term.KeyEscape {
+			m.Reset()
+			return MatchResult{Handled: true}
 		}
 
 		// Chord failed to match: clear prefix and fall through to try stroke fresh!
@@ -186,8 +187,10 @@ func (m *Matcher) setPending(seq Sequence) string {
 	timeout := m.timeout
 	cb := m.onPendingChange
 	m.pending = cp
+	m.pendingGen++
+	gen := m.pendingGen
 	m.stopTimer = clk.AfterFunc(timeout, func() {
-		m.expirePending(cp)
+		m.expirePending(gen)
 	})
 	m.mu.Unlock()
 
@@ -200,13 +203,17 @@ func (m *Matcher) setPending(seq Sequence) string {
 	return disp
 }
 
-func (m *Matcher) expirePending(expected Sequence) {
+// expirePending clears the chord armed as generation gen. Timer stop functions cannot recall a
+// callback that already started, so a late callback must never clear a newer chord, even one with
+// identical keys.
+func (m *Matcher) expirePending(gen uint64) {
 	m.mu.Lock()
-	if !m.pending.Equal(expected) {
+	if gen != m.pendingGen || len(m.pending) == 0 {
 		m.mu.Unlock()
 		return
 	}
 	m.pending = nil
+	m.pendingGen++
 	m.stopTimer = nil
 	cb := m.onPendingChange
 	m.mu.Unlock()

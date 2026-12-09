@@ -3,6 +3,7 @@ package style
 // ColorProfile describes the terminal's supported color fidelity.
 type ColorProfile uint8
 
+// ColorProfile constants specify the terminal's supported color fidelity.
 const (
 	ProfileTrueColor ColorProfile = iota
 	ProfileANSI256
@@ -13,6 +14,7 @@ const (
 // TextAttr is a bitmask of terminal character attributes.
 type TextAttr uint16
 
+// TextAttr flags configure character text attributes and underline styles.
 const (
 	AttrNone TextAttr = 0
 	AttrBold TextAttr = 1 << iota
@@ -35,6 +37,7 @@ func (a TextAttr) Has(flag TextAttr) bool {
 // BorderKind selects the box-drawing glyph set for a container border.
 type BorderKind uint8
 
+// BorderKind constants select the box-drawing preset for container borders.
 const (
 	BorderNone BorderKind = iota
 	BorderRounded
@@ -49,6 +52,7 @@ const (
 // BorderSides controls which edges of a border are drawn (default 0 means all when Border != BorderNone).
 type BorderSides uint8
 
+// BorderSides flags control which container edges render borders.
 const (
 	BorderAll    BorderSides = 0
 	BorderTop    BorderSides = 1 << 0
@@ -101,6 +105,7 @@ func (b BorderKind) Glyphs() BorderGlyphs {
 // UnitKind defines how a Dimension is measured.
 type UnitKind uint8
 
+// UnitKind constants identify whether a [Dimension] is auto, fixed cells, or percentage.
 const (
 	UnitAuto UnitKind = iota
 	UnitCells
@@ -177,6 +182,7 @@ func (e Edges) Vertical() int { return e.Top + e.Bottom }
 // FlexDirection defines the main axis of a flex container.
 type FlexDirection uint8
 
+// FlexDirection constants define the main axis orientation of a flex container.
 const (
 	Column FlexDirection = iota
 	Row
@@ -193,6 +199,7 @@ func (d FlexDirection) IsReverse() bool { return d == RowReverse || d == ColumnR
 // FlexWrap controls whether flex items wrap onto multiple lines.
 type FlexWrap uint8
 
+// FlexWrap constants control line wrapping for flex items.
 const (
 	NoWrap FlexWrap = iota
 	Wrap
@@ -201,6 +208,7 @@ const (
 // JustifyContent aligns items along the main axis.
 type JustifyContent uint8
 
+// JustifyContent constants align items along a flex container's main axis.
 const (
 	JustifyStart JustifyContent = iota
 	JustifyCenter
@@ -213,6 +221,7 @@ const (
 // AlignItems aligns items along the cross axis.
 type AlignItems uint8
 
+// AlignItems constants align items along the cross axis (or grid cell axis).
 const (
 	AlignStretch AlignItems = iota
 	AlignStart
@@ -223,6 +232,7 @@ const (
 // Position controls normal flow, absolute overlay, or scroll-pinned sticky positioning.
 type Position uint8
 
+// Position constants select normal flow, absolute overlay, or sticky positioning.
 const (
 	PositionRelative Position = iota
 	PositionAbsolute
@@ -232,15 +242,68 @@ const (
 // Overflow controls clipping and scrolling of overflowing children.
 type Overflow uint8
 
+// Overflow constants control clipping and scroll container behavior.
 const (
 	OverflowVisible Overflow = iota
 	OverflowHidden
 	OverflowScroll
 )
 
+// MouseShape is the shape the mouse pointer takes while it is over a node, like the CSS cursor
+// property: a hand over something that can be clicked, an I-beam over text that can be edited,
+// arrows over a divider that can be dragged. Terminals that implement pointer shapes (OSC 22:
+// kitty, Ghostty, foot, xterm) show it; everywhere else it has no effect.
+type MouseShape uint8
+
+// MouseShape constants name the pointer shapes after their CSS cursor keywords.
+const (
+	// MouseShapeAuto leaves the choice to the nearest ancestor that makes one. Where no ancestor
+	// does, the terminal shows its own pointer.
+	MouseShapeAuto       MouseShape = iota
+	MouseShapeDefault               // The platform's arrow
+	MouseShapePointer               // A hand: something that can be activated
+	MouseShapeText                  // An I-beam: text that can be edited or selected
+	MouseShapeCrosshair             // Precise selection
+	MouseShapeMove                  // Something that can be moved
+	MouseShapeGrab                  // Something that can be grabbed
+	MouseShapeGrabbing              // Something that is being dragged
+	MouseShapeResizeEW              // A divider that moves left and right
+	MouseShapeResizeNS              // A divider that moves up and down
+	MouseShapeNotAllowed            // The action is not available
+	MouseShapeWait                  // The application is busy
+	MouseShapeProgress              // Busy in the background; the interface still responds
+	MouseShapeHelp                  // Help is available
+)
+
+var mouseShapeNames = [...]string{
+	MouseShapeAuto:       "auto",
+	MouseShapeDefault:    "default",
+	MouseShapePointer:    "pointer",
+	MouseShapeText:       "text",
+	MouseShapeCrosshair:  "crosshair",
+	MouseShapeMove:       "move",
+	MouseShapeGrab:       "grab",
+	MouseShapeGrabbing:   "grabbing",
+	MouseShapeResizeEW:   "ew-resize",
+	MouseShapeResizeNS:   "ns-resize",
+	MouseShapeNotAllowed: "not-allowed",
+	MouseShapeWait:       "wait",
+	MouseShapeProgress:   "progress",
+	MouseShapeHelp:       "help",
+}
+
+// String returns the CSS cursor keyword of the shape ("auto" for an unknown value).
+func (m MouseShape) String() string {
+	if int(m) < len(mouseShapeNames) {
+		return mouseShapeNames[m]
+	}
+	return mouseShapeNames[MouseShapeAuto]
+}
+
 // PointerEvents controls whether a node itself captures mouse hit-tests (children can still receive events).
 type PointerEvents uint8
 
+// PointerEvents constants control whether a node captures mouse hit tests.
 const (
 	PointerAuto PointerEvents = iota
 	PointerNone
@@ -249,6 +312,7 @@ const (
 // TextAlign controls horizontal alignment of text lines.
 type TextAlign uint8
 
+// TextAlign constants control horizontal line alignment for text and border titles.
 const (
 	TextLeft TextAlign = iota
 	TextCenter
@@ -260,6 +324,7 @@ const (
 // so text is never silently lost off the edge of a container.
 type TextWrap uint8
 
+// TextWrap constants configure line wrapping and truncation behavior for text elements.
 const (
 	WrapWord TextWrap = iota
 	WrapNone
@@ -322,7 +387,8 @@ type Style struct {
 	ZIndex        int
 	Overflow      Overflow
 	PointerEvents PointerEvents
-	Layer         bool // Promote subtree to a composited offscreen term.Buffer for fast blitting
+	MouseShape    MouseShape // Shape of the mouse pointer over this node and its descendants
+	Layer         bool       // Promote subtree to a composited offscreen term.Buffer for fast blitting
 
 	// Visuals
 	Border           BorderKind
@@ -405,6 +471,7 @@ func (s Style) Equal(o Style) bool {
 		s.ZIndex == o.ZIndex &&
 		s.Overflow == o.Overflow &&
 		s.PointerEvents == o.PointerEvents &&
+		s.MouseShape == o.MouseShape &&
 		s.Layer == o.Layer &&
 		s.Border == o.Border &&
 		s.BorderSides == o.BorderSides &&

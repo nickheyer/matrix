@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/fiber"
@@ -53,30 +52,268 @@ type visualRow struct {
 	endRune   int
 	startByte int
 	endByte   int
+	lastRow   bool   // final visual row of the logical line
 	text      string // full logical line text
+}
+
+// findState is the inline Find & Replace bar. It lives in a ref rather than component state so that
+// every key handled within one input batch (before the next render) sees the previous keys' edits.
+type findState struct {
+	mode          findMode
+	focusReplace  bool
+	query         string
+	repl          string
+	regex         bool
+	caseSensitive bool
+	wholeWord     bool
+	active        int // index of the highlighted match, or -1
+}
+
+func (f *findState) searchQuery() SearchQuery {
+	return SearchQuery{Pattern: f.query, Regex: f.regex, CaseSensitive: f.caseSensitive, WholeWord: f.wholeWord}
+}
+
+// matchCache memoizes FindAll per (document revision, query) so caret movement, scrolling and mouse
+// input with the Find bar open never rescan the whole document.
+type matchCache struct {
+	valid   bool
+	pt      *PieceTable
+	version uint64
+	length  int
+	q       SearchQuery
+	matches []Match
+	err     error
+	byLine  map[int][]int
 }
 
 type editorViewState struct {
 	lastDoc         *Document
 	lastSyncedValue string
-	dragActive      bool
-	dragAnchor      int
-	scrollDrag      bool
-	hScrollDrag     bool
-	lastClickTime   time.Time
-	lastClickX      int
-	lastClickY      int
-	clickCount      int
-	visibleRows     []visualRow
-	gutterW         int
-	textStartX      int
-	textW           int
-	hasScrollbar    bool
-	barX            int
-	viewH           int
-	hasHScrollbar   bool
-	hBarY           int
-	maxScrollX      int
+
+	// Viewport, kept in the ref so handlers composing within one batch see each other's effect:
+	// first visible logical line, first visible wrapped row of it (SoftWrap), horizontal cell offset.
+	scrollY   int
+	scrollSeg int
+	scrollX   int
+	reveal    bool // scroll the primary caret into view on the next render
+
+	find findState
+	mc   matchCache
+	wc   rowLayoutCache
+
+	dragActive    bool
+	dragAnchor    int
+	scrollDrag    bool
+	hScrollDrag   bool
+	lastClickTime time.Time
+	lastClickX    int
+	lastClickY    int
+	clickCount    int
+
+	// Geometry of the last render (used by mouse/keyboard handlers).
+	visibleRows   []visualRow
+	gutterW       int
+	textStartX    int
+	textW         int
+	tabSize       int
+	softWrap      bool
+	hasScrollbar  bool
+	barX          int
+	viewH         int
+	hasHScrollbar bool
+	hBarY         int
+	maxScrollX    int
+	maxScrollY    int
+}
+
+// matches returns the (memoized) matches of the open Find bar against doc's current revision.
+func (vs *editorViewState) matches(doc *Document) ([]Match, error) {
+	f := &vs.find
+	if f.mode == findClosed || f.query == "" {
+		return nil, nil
+	}
+	q := f.searchQuery()
+	mc := &vs.mc
+	if mc.valid && mc.pt == doc.pt && mc.version == doc.Version() && mc.length == doc.Len() && mc.q == q {
+		return mc.matches, mc.err
+	}
+	ms, err := FindAll(doc, q)
+	*mc = matchCache{valid: true, pt: doc.pt, version: doc.Version(), length: doc.Len(), q: q, matches: ms, err: err}
+	return ms, err
+}
+
+// matchesByLine indexes the cached matches by every line they cover (multi-line matches included).
+func (vs *editorViewState) matchesByLine(doc *Document) map[int][]int {
+	mc := &vs.mc
+	if mc.byLine != nil || len(mc.matches) == 0 {
+		return mc.byLine
+	}
+	mc.byLine = make(map[int][]int, len(mc.matches))
+	for mi, m := range mc.matches {
+		endLine := m.Line
+		if m.End-m.Start > 1 {
+			endLine, _ = doc.pt.PositionAt(m.End - 1)
+		}
+		for ln := m.Line; ln <= endLine; ln++ {
+			mc.byLine[ln] = append(mc.byLine[ln], mi)
+		}
+	}
+	return mc.byLine
+}
+
+const maxRowLayoutCacheEntries = 512
+
+// rowLayoutCache memoizes soft-wrap layouts per (document revision, width, tabSize)
+// so scrolling, caret motion, and re-renders reuse wrapped lines instead of re-wrapping
+// unmodified lines on every scroll tick or render.
+type rowLayoutCache struct {
+	doc     *Document
+	pt      *PieceTable
+	version uint64
+	length  int
+	rl      *rowLayout
+}
+
+func (vs *editorViewState) rowLayout(doc *Document, textW, tabSize int) *rowLayout {
+	w := max(1, textW)
+	wc := &vs.wc
+	if wc.rl != nil && wc.doc == doc && wc.pt == doc.pt &&
+		wc.version == doc.Version() && wc.length == doc.Len() &&
+		wc.rl.textW == w && wc.rl.tabSize == tabSize {
+		return wc.rl
+	}
+	rl := newRowLayout(doc, w, tabSize)
+	*wc = rowLayoutCache{doc: doc, pt: doc.pt, version: doc.Version(), length: doc.Len(), rl: rl}
+	return rl
+}
+
+// rowLayout lazily soft-wraps document lines at a fixed width, caching up to maxRowLayoutCacheEntries lines.
+type rowLayout struct {
+	doc     *Document
+	textW   int
+	tabSize int
+	cache   map[int]rowEntry
+}
+
+type rowEntry struct {
+	text string
+	segs []WrapSegment
+}
+
+func newRowLayout(doc *Document, textW, tabSize int) *rowLayout {
+	return &rowLayout{doc: doc, textW: max(1, textW), tabSize: tabSize, cache: make(map[int]rowEntry)}
+}
+
+// rows returns line's visual rows. A line whose final row fills the width exactly gets one extra
+// empty row, so a caret at its end has a cell to be drawn in.
+func (rl *rowLayout) rows(line int) rowEntry {
+	if e, ok := rl.cache[line]; ok {
+		return e
+	}
+	text := rl.doc.Line(line)
+	segs := WrapLine(line, text, rl.textW, rl.tabSize)
+	if last := segs[len(segs)-1]; text != "" && last.VisualWidth >= rl.textW {
+		segs = append(segs, WrapSegment{
+			Line: line, SegIdx: len(segs),
+			StartRune: last.EndRune, EndRune: last.EndRune,
+			StartByte: len(text), EndByte: len(text),
+		})
+	}
+	e := rowEntry{text: text, segs: segs}
+	if len(rl.cache) >= maxRowLayoutCacheEntries {
+		clear(rl.cache)
+	}
+	rl.cache[line] = e
+	return e
+}
+
+// rowOfByte returns the row that displays a caret at byteCol: a caret on a wrap boundary is drawn at
+// the start of the following row.
+func rowOfByte(segs []WrapSegment, byteCol int) int {
+	for i, s := range segs {
+		if byteCol < s.EndByte {
+			return i
+		}
+	}
+	return len(segs) - 1
+}
+
+// step moves (line,row) by delta visual rows. ok is false when the document edge was reached first.
+func (rl *rowLayout) step(line, row, delta int) (int, int, bool) {
+	lineCount := rl.doc.LineCount()
+	for ; delta > 0; delta-- {
+		if row+1 < len(rl.rows(line).segs) {
+			row++
+		} else if line+1 < lineCount {
+			line, row = line+1, 0
+		} else {
+			return line, row, false
+		}
+	}
+	for ; delta < 0; delta++ {
+		if row > 0 {
+			row--
+		} else if line > 0 {
+			line--
+			row = len(rl.rows(line).segs) - 1
+		} else {
+			return line, row, false
+		}
+	}
+	return line, row, true
+}
+
+// maxTop returns the top (line,row) that puts the document's last visual row at the bottom of a
+// viewH-row viewport.
+func (rl *rowLayout) maxTop(viewH int) (int, int) {
+	last := rl.doc.LineCount() - 1
+	l, r, _ := rl.step(last, len(rl.rows(last).segs)-1, -(viewH - 1))
+	return l, r
+}
+
+func posBefore(l1, r1, l2, r2 int) bool { return l1 < l2 || (l1 == l2 && r1 < r2) }
+
+// moveRows moves every caret delta visual rows of the soft-wrap layout rl, keeping each caret's sticky
+// visual column within its row (Up/Down/PageUp/PageDown with SoftWrap).
+func (d *Document) moveRows(delta int, extend bool, rl *rowLayout) {
+	if len(d.preferredCols) != len(d.Cursors) {
+		d.resetPreferredCols()
+	}
+	d.groupBroken = true
+	for i := range d.Cursors {
+		cur := d.Cursors[i]
+		line, byteCol := d.pt.PositionAt(cur.Active)
+		e := rl.rows(line)
+		r := rowOfByte(e.segs, byteCol)
+		pref := d.preferredCols[i]
+		if pref < 0 {
+			seg := e.segs[r]
+			pref = visualColAtByte(e.text[seg.StartByte:seg.EndByte], byteCol-seg.StartByte, rl.tabSize)
+			d.preferredCols[i] = pref
+		}
+		var next int
+		if tl, tr, ok := rl.step(line, r, delta); !ok {
+			next = 0
+			if delta > 0 {
+				next = d.pt.Len()
+			}
+		} else {
+			te := rl.rows(tl)
+			ts := te.segs[tr]
+			segText := te.text[ts.StartByte:ts.EndByte]
+			b := byteAtVisualCol(segText, pref, rl.tabSize)
+			if tr < len(te.segs)-1 && b >= len(segText) && segText != "" {
+				b = lastClusterStart(segText) // stay on this row instead of wrapping to the next
+			}
+			next = d.pt.LineOffset(tl) + ts.StartByte + b
+		}
+		if extend {
+			d.Cursors[i].Active = next
+		} else {
+			d.Cursors[i] = Selection{Anchor: next, Active: next}
+		}
+	}
+	d.normalizeCursors()
 }
 
 // CodeEditor renders a high-performance, Piece-Table-backed IDE code/text editor supporting
@@ -87,28 +324,51 @@ func CodeEditor(props Props) *matrix.Element {
 	return matrix.FC(codeEditorComponent, props)
 }
 
+// editorDims is the viewport geometry derived from the container size and the current scroll.
+type editorDims struct {
+	viewH         int
+	textW         int
+	hasScrollbar  bool
+	hasHScrollbar bool
+	maxLineW      int
+	maxScrollY    int
+}
+
 func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 	clip := matrix.UseClipboard(c)
 	onMeasure, rect := matrix.UseMeasure(c)
+	// Double/triple-click timing and typing coalescing follow the runtime Clock (a FakeClock in
+	// headless tests).
+	clockNow := time.Now
+	if svc := c.Services(); svc != nil {
+		if clk := svc.Clock(); clk != nil {
+			clockNow = clk.Now
+		}
+	}
 
 	// Maintain internal Document when caller uses controlled Value mode.
 	docRef := matrix.UseRef[*Document](c, nil)
-	vs := matrix.UseRef(c, &editorViewState{lastSyncedValue: p.Value})
+	vs := matrix.UseRef(c, &editorViewState{lastSyncedValue: p.Value, find: findState{active: -1}})
+	st := vs.Current
 
 	doc := p.Document
 	if doc == nil {
 		if docRef.Current == nil {
 			docRef.Current = NewDocument(p.Value)
-			vs.Current.lastSyncedValue = p.Value
-		} else if p.Value != vs.Current.lastSyncedValue {
+			st.lastSyncedValue = p.Value
+		} else if p.Value != st.lastSyncedValue {
 			docRef.Current.SetText(p.Value)
-			vs.Current.lastSyncedValue = p.Value
+			st.lastSyncedValue = p.Value
 		}
 		doc = docRef.Current
 	}
 	doc.ReadOnly = p.ReadOnly
+	doc.nowFn = clockNow
+	if !cursorsNormalized(doc.Cursors) {
+		doc.normalizeCursors() // Cursors was assigned directly; painting relies on sorted cursors
+	}
 	if p.TabSize > 0 {
 		doc.TabSize = p.TabSize
 	} else if doc.TabSize <= 0 {
@@ -116,47 +376,26 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	}
 	tabSize := doc.TabSize
 
-	// Revision tick triggers synchronous repaint whenever the mutable Document changes.
-	_, setRev := matrix.UseState(c, uint64(0))
-	scrollY, setScrollY := matrix.UseState(c, 0)
-	scrollX, setScrollX := matrix.UseState(c, 0)
+	// Every handler mutates the Document / view ref and then requests a render with a fresh tick.
+	_, setTick := matrix.UseStateFunc(c, uint64(0))
+	refresh := func() { setTick(func(n uint64) uint64 { return n + 1 }) }
 
-	// Inline Find & Replace bar state.
-	fMode, setFMode := matrix.UseState(c, findClosed)
-	fFocusReplace, setFFocusReplace := matrix.UseState(c, false)
-	fQuery, setFQuery := matrix.UseState(c, "")
-	fRepl, setFRepl := matrix.UseState(c, "")
-	fRegex, setFRegex := matrix.UseState(c, false)
-	fCase, setFCase := matrix.UseState(c, false)
-	fWhole, setFWhole := matrix.UseState(c, false)
-	activeMatchIdx, setActiveMatchIdx := matrix.UseState(c, -1)
-
-	// Automatically reset viewport scroll & drag state whenever the caller swaps Documents
-	// (e.g. switching files in an explorer/IDE without requiring an explicit .WithKey).
-	if vs.Current.lastDoc != nil && vs.Current.lastDoc != doc {
-		scrollY = 0
-		scrollX = 0
-		activeMatchIdx = -1
-		vs.Current.dragActive = false
-		vs.Current.scrollDrag = false
-		vs.Current.hScrollDrag = false
-	}
-	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
-		prev := vs.Current.lastDoc
-		vs.Current.lastDoc = doc
-		if prev != nil && prev != doc {
-			setScrollY(0)
-			setScrollX(0)
-			setActiveMatchIdx(-1)
+	// Swapping Documents (e.g. switching files without a .WithKey) starts at the top-left.
+	if st.lastDoc != doc {
+		if st.lastDoc != nil {
+			st.scrollY, st.scrollSeg, st.scrollX = 0, 0, 0
+			st.reveal = false
+			st.find.active = -1
+			st.dragActive, st.scrollDrag, st.hScrollDrag = false, false, false
 		}
-		return nil
-	}, doc)
+		st.lastDoc = doc
+	}
 
 	bump := func(emitChange bool) {
-		setRev(doc.Version() + 1)
+		refresh()
 		if emitChange && p.OnChange != nil {
 			txt := doc.Text()
-			vs.Current.lastSyncedValue = txt
+			st.lastSyncedValue = txt
 			p.OnChange(txt)
 		}
 		if p.OnCursor != nil {
@@ -164,22 +403,13 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			p.OnCursor(ln, col)
 		}
 	}
+	revealCaret := func() { st.reveal = true }
 
-	// Compute matches lazily when Find bar is active and pattern is non-empty.
-	var matches []Match
-	var searchErr error
-	searchQuery := SearchQuery{
-		Pattern:       fQuery,
-		Regex:         fRegex,
-		CaseSensitive: fCase,
-		WholeWord:     fWhole,
+	matches, searchErr := st.matches(doc)
+	if st.find.active >= len(matches) {
+		st.find.active = len(matches) - 1
 	}
-	if fMode != findClosed && fQuery != "" {
-		matches, searchErr = FindAll(doc, searchQuery)
-		if activeMatchIdx >= len(matches) {
-			activeMatchIdx = len(matches) - 1
-		}
-	}
+	fs := st.find
 
 	// Index diagnostics by line for O(1) rendering lookup (skip allocation when empty).
 	var diagsByLine map[int][]Diagnostic
@@ -210,28 +440,28 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	}
 
 	// Resolve final outer container style first so BorderInsets/Padding match actual rendered Canvas bounds.
-	st := p.Style
-	if !st.BG.IsSet() {
-		st.BG = th.Surface
+	outer := p.Style
+	if !outer.BG.IsSet() {
+		outer.BG = th.Surface
 	}
-	if st.Border == style.BorderNone {
-		st.Border = th.BorderPreset
+	if outer.Border == style.BorderNone {
+		outer.Border = th.BorderPreset
 	}
 	if focus.Focused {
-		st.BorderColor = th.BorderFocused
-	} else if !st.BorderColor.IsSet() {
-		st.BorderColor = th.Border
+		outer.BorderColor = th.BorderFocused
+	} else if !outer.BorderColor.IsSet() {
+		outer.BorderColor = th.Border
 	}
-	st.FlexDirection = style.Column
-	st.Overflow = style.OverflowHidden
+	outer.FlexDirection = style.Column
+	outer.Overflow = style.OverflowHidden
 
 	// Calculate viewport dimensions inside border/padding and optional Find/Diagnostic bars.
-	insetH := st.BorderInsets().Vertical() + st.Padding.Vertical()
-	insetW := st.BorderInsets().Horizontal() + st.Padding.Horizontal()
+	insetH := outer.BorderInsets().Vertical() + outer.Padding.Vertical()
+	insetW := outer.BorderInsets().Horizontal() + outer.Padding.Horizontal()
 	findBarH := 0
-	if fMode == findOnly {
+	if fs.mode == findOnly {
 		findBarH = 1
-	} else if fMode == findReplace {
+	} else if fs.mode == findReplace {
 		findBarH = 2
 	}
 	diagBarH := 0
@@ -242,11 +472,6 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	innerW := max(8, rect.W-insetW)
 	canvasH := max(1, rect.H-insetH-findBarH-diagBarH)
 	lineCount := doc.LineCount()
-	if p.SoftWrap {
-		scrollX = 0
-	} else if scrollX < 0 {
-		scrollX = 0
-	}
 
 	// Compute gutter widths (sign column + line numbers + git diff bar).
 	hasSigns := len(p.Diagnostics) > 0
@@ -276,65 +501,128 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		gutterW++ // 1-cell breathing room before code text
 	}
 
-	// Determine whether vertical & horizontal scrollbars are needed in O(visible lines).
-	rawScrollY := clampInt(scrollY, 0, max(0, lineCount-1))
-	hasScrollbar := lineCount > canvasH
-	scrollBarW := 0
-	if hasScrollbar {
-		scrollBarW = 1
+	// Viewport geometry for a given top line, in O(visible lines): the horizontal scrollbar depends
+	// on the widest visible line, which steals a row and can in turn require the vertical scrollbar.
+	// Per-render cache of visible line texts and widths (the reveal loop may re-measure).
+	type lineInfo struct {
+		text  string
+		width int
 	}
-	textW := max(4, innerW-gutterW-scrollBarW)
-
-	maxLineW := 0
-	hasHScrollbar := false
-	var preLines []string
-	if !p.SoftWrap {
-		endLn := min(lineCount, rawScrollY+canvasH)
-		if endLn > rawScrollY {
-			preLines = make([]string, endLn-rawScrollY)
-			for i := range preLines {
-				txt := doc.Line(rawScrollY + i)
-				preLines[i] = txt
-				if w := lineVisualWidth(txt, tabSize); w > maxLineW {
-					maxLineW = w
-				}
+	lineCache := make(map[int]lineInfo, canvasH)
+	lineAt := func(ln int) lineInfo {
+		li, ok := lineCache[ln]
+		if !ok {
+			li.text = doc.Line(ln)
+			li.width = visualWidth(li.text, tabSize)
+			lineCache[ln] = li
+		}
+		return li
+	}
+	dimsFor := func(scrollY, scrollX int) editorDims {
+		var d editorDims
+		if !p.SoftWrap {
+			endLn := min(lineCount, scrollY+canvasH)
+			for ln := scrollY; ln < endLn; ln++ {
+				d.maxLineW = max(d.maxLineW, lineAt(ln).width)
 			}
 		}
-		if canvasH > 1 && (maxLineW > textW || scrollX > 0) {
-			hasHScrollbar = true
+		textWFor := func(viewH int) (int, bool) {
+			sb := lineCount > viewH
+			w := innerW - gutterW
+			if sb {
+				w--
+			}
+			return max(4, w), sb
 		}
+		d.viewH = canvasH
+		d.textW, d.hasScrollbar = textWFor(d.viewH)
+		if !p.SoftWrap && canvasH > 1 && (d.maxLineW > d.textW || scrollX > 0) {
+			d.hasHScrollbar = true
+			d.viewH = canvasH - 1
+			d.textW, d.hasScrollbar = textWFor(d.viewH)
+		}
+		d.maxScrollY = max(0, lineCount-d.viewH)
+		return d
 	}
 
-	viewH := canvasH
-	if hasHScrollbar && viewH > 1 {
-		viewH--
-	}
-	hasScrollbar = lineCount > viewH
-	if hasScrollbar {
-		scrollBarW = 1
+	var dims editorDims
+	var rl *rowLayout
+	if !p.SoftWrap {
+		st.scrollSeg = 0
+		st.scrollY = clampInt(st.scrollY, 0, max(0, lineCount-1))
+		st.scrollX = max(0, st.scrollX)
+		dims = dimsFor(st.scrollY, st.scrollX)
+		for range 3 {
+			sy := clampInt(st.scrollY, 0, dims.maxScrollY)
+			if st.reveal && !rect.Empty() {
+				if primLine < sy {
+					sy = primLine
+				} else if primLine >= sy+dims.viewH {
+					sy = min(dims.maxScrollY, primLine-dims.viewH+1)
+				}
+			}
+			if sy == st.scrollY {
+				break
+			}
+			st.scrollY = sy
+			dims = dimsFor(st.scrollY, st.scrollX)
+		}
+		if st.reveal && !rect.Empty() {
+			vCol := VisualColOfRune(lineAt(primLine).text, primCol, tabSize)
+			// Scrolling sideways can add the horizontal scrollbar (taking a row), which can add the
+			// vertical one (taking a column): repeat until the caret fits the final geometry.
+			for range 3 {
+				sx, sy := st.scrollX, st.scrollY
+				if vCol < st.scrollX {
+					st.scrollX = vCol
+				} else if vCol >= st.scrollX+dims.textW {
+					st.scrollX = vCol - dims.textW + 1
+				}
+				dims = dimsFor(st.scrollY, st.scrollX)
+				if primLine >= st.scrollY+dims.viewH { // the horizontal scrollbar just took a row
+					st.scrollY = min(dims.maxScrollY, primLine-dims.viewH+1)
+					dims = dimsFor(st.scrollY, st.scrollX)
+				}
+				if st.scrollX == sx && st.scrollY == sy {
+					break
+				}
+			}
+			st.reveal = false
+		}
 	} else {
-		scrollBarW = 0
-	}
-	textW = max(4, innerW-gutterW-scrollBarW)
-	if !p.SoftWrap && !hasHScrollbar && canvasH > 1 && maxLineW > textW {
-		hasHScrollbar = true
-		viewH = canvasH - 1
-		hasScrollbar = lineCount > viewH
-		if hasScrollbar {
-			scrollBarW = 1
-		} else {
-			scrollBarW = 0
+		st.scrollX = 0
+		dims = dimsFor(0, 0)
+		rl = st.rowLayout(doc, dims.textW, tabSize)
+		st.scrollY = clampInt(st.scrollY, 0, lineCount-1)
+		st.scrollSeg = clampInt(st.scrollSeg, 0, len(rl.rows(st.scrollY).segs)-1)
+		if st.scrollY >= lineCount-dims.viewH { // only the tail of the document can over-scroll
+			if ml, mr := rl.maxTop(dims.viewH); posBefore(ml, mr, st.scrollY, st.scrollSeg) {
+				st.scrollY, st.scrollSeg = ml, mr
+			}
 		}
-		textW = max(4, innerW-gutterW-scrollBarW)
+		if st.reveal && !rect.Empty() {
+			pl, pb := doc.pt.PositionAt(doc.PrimaryCursor().Active)
+			pr := rowOfByte(rl.rows(pl).segs, pb)
+			if posBefore(pl, pr, st.scrollY, st.scrollSeg) {
+				st.scrollY, st.scrollSeg = pl, pr
+			} else {
+				// Rows between the top and the caret, stopping early once past the viewport.
+				n, l, r := 0, st.scrollY, st.scrollSeg
+				for n < dims.viewH && posBefore(l, r, pl, pr) {
+					l, r, _ = rl.step(l, r, 1)
+					n++
+				}
+				if n >= dims.viewH {
+					st.scrollY, st.scrollSeg, _ = rl.step(pl, pr, -(dims.viewH - 1))
+				}
+			}
+			st.reveal = false
+		}
 	}
-
-	maxScrollY := max(0, lineCount-viewH)
-	if scrollY > maxScrollY {
-		scrollY = maxScrollY
-	}
-	if scrollY < 0 {
-		scrollY = 0
-	}
+	viewH, textW := dims.viewH, dims.textW
+	hasScrollbar, hasHScrollbar := dims.hasScrollbar, dims.hasHScrollbar
+	maxLineW, maxScrollY := dims.maxLineW, dims.maxScrollY
+	scrollY, scrollX := st.scrollY, st.scrollX
 
 	maxScrollX := 0
 	if !p.SoftWrap {
@@ -346,25 +634,102 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		}
 	}
 
-	ensureCursorVisible := func() {
-		ln, col := doc.PrimaryLineCol()
-		if ln < scrollY {
-			setScrollY(ln)
-		} else if ln >= scrollY+viewH {
-			setScrollY(min(maxScrollY, ln-viewH+1))
-		}
-		if !p.SoftWrap {
-			vCol := VisualColOfRune(doc.Line(ln), col, tabSize)
-			if vCol < scrollX {
-				setScrollX(vCol)
-			} else if vCol >= scrollX+textW {
-				setScrollX(vCol - textW + 1)
+	// Build lazily wrapped visible rows for O(viewH) rendering and click hit-testing.
+	visRows := make([]visualRow, 0, viewH)
+	if p.SoftWrap {
+		for ln, seg := scrollY, st.scrollSeg; ln < lineCount && len(visRows) < viewH; ln, seg = ln+1, 0 {
+			e := rl.rows(ln)
+			for ; seg < len(e.segs) && len(visRows) < viewH; seg++ {
+				s := e.segs[seg]
+				visRows = append(visRows, visualRow{
+					line: ln, segIdx: s.SegIdx,
+					startRune: s.StartRune, endRune: s.EndRune,
+					startByte: s.StartByte, endByte: s.EndByte,
+					lastRow: seg == len(e.segs)-1,
+					text:    e.text,
+				})
 			}
+		}
+	} else {
+		for ln := scrollY; ln < lineCount && len(visRows) < viewH; ln++ {
+			txt := lineAt(ln).text
+			visRows = append(visRows, visualRow{
+				line: ln, endRune: -1, endByte: len(txt), lastRow: true, text: txt,
+			})
 		}
 	}
 
+	st.visibleRows = visRows
+	st.gutterW = gutterW
+	st.textStartX = gutterW
+	st.textW = textW
+	st.tabSize = tabSize
+	st.softWrap = p.SoftWrap
+	st.hasScrollbar = hasScrollbar
+	st.barX = innerW - 1
+	st.viewH = viewH
+	st.hasHScrollbar = hasHScrollbar
+	st.hBarY = viewH
+	st.maxScrollX = maxScrollX
+	st.maxScrollY = maxScrollY
+
+	// Helper converting Canvas local (x, y) -> document byte offset (always a grapheme boundary).
+	offsetFromCanvasXY := func(localX, localY int) (int, int) {
+		rows := st.visibleRows
+		if len(rows) == 0 {
+			return 0, 0
+		}
+		vr := rows[clampInt(localY, 0, len(rows)-1)]
+		relX := max(0, localX-st.textStartX)
+		ls := doc.pt.LineOffset(vr.line)
+		if st.softWrap {
+			segText := vr.text[vr.startByte:vr.endByte]
+			b := byteAtVisualCol(segText, relX, st.tabSize)
+			if !vr.lastRow && b >= len(segText) && segText != "" {
+				b = lastClusterStart(segText) // stay on the clicked row
+			}
+			return ls + vr.startByte + b, vr.line
+		}
+		return ls + byteAtVisualCol(vr.text, st.scrollX+relX, st.tabSize), vr.line
+	}
+
+	scrollRowsBy := func(delta int) {
+		if !st.softWrap {
+			st.scrollY = clampInt(st.scrollY+delta, 0, st.maxScrollY)
+			return
+		}
+		lay := st.rowLayout(doc, st.textW, st.tabSize)
+		l, r, _ := lay.step(st.scrollY, st.scrollSeg, delta)
+		// Only a top within the last viewH lines can over-scroll (every line is at least one row), so
+		// the tail of the document is wrapped only when the viewport is actually near it.
+		if delta > 0 && l >= doc.LineCount()-st.viewH {
+			if ml, mr := lay.maxTop(st.viewH); posBefore(ml, mr, l, r) {
+				l, r = ml, mr
+				if posBefore(l, r, st.scrollY, st.scrollSeg) {
+					l, r = st.scrollY, st.scrollSeg
+				}
+			}
+		}
+		st.scrollY, st.scrollSeg = l, r
+	}
+
+	// scrollToBar maps a vertical scrollbar row onto the scroll range. With soft wrap the last lines
+	// may span several rows, so the bottom of the track is the top that shows the document's last row.
+	scrollToBar := func(localY int) {
+		if st.viewH <= 1 {
+			return
+		}
+		st.scrollY = clampInt((localY*st.maxScrollY)/(st.viewH-1), 0, st.maxScrollY)
+		st.scrollSeg = 0
+		if st.softWrap && st.scrollY >= st.maxScrollY {
+			st.scrollY, st.scrollSeg = st.rowLayout(doc, st.textW, st.tabSize).maxTop(st.viewH)
+		}
+		refresh()
+	}
+
 	jumpToMatch := func(next bool) {
-		if len(matches) == 0 {
+		ms, _ := st.matches(doc)
+		if len(ms) == 0 {
 			return
 		}
 		cur := doc.PrimaryCursor()
@@ -376,154 +741,111 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			if cur.Empty() {
 				from = cur.Active
 			}
-			m, idx, ok = FindNext(matches, from)
+			m, idx, ok = FindNext(ms, from)
 		} else {
-			m, idx, ok = FindPrev(matches, cur.Start())
+			m, idx, ok = FindPrev(ms, cur.Start())
 		}
 		if !ok {
 			return
 		}
 		doc.SetSelection(m.Start, m.End)
-		setActiveMatchIdx(idx)
-		ensureCursorVisible()
+		st.find.active = idx
+		revealCaret()
 		bump(false)
 	}
 
-	// Build lazily wrapped visible rows for O(viewH) rendering and click hit-testing.
-	visRows := make([]visualRow, 0, viewH)
-	for ln := scrollY; ln < lineCount && len(visRows) < viewH; ln++ {
-		var txt string
-		if !p.SoftWrap && ln >= rawScrollY && ln-rawScrollY < len(preLines) {
-			txt = preLines[ln-rawScrollY]
+	// pasteIntoFind appends pasted text (flattened to one line) to the active Find or Replace field.
+	pasteIntoFind := func(text string) {
+		f := &st.find
+		clean := strings.ReplaceAll(normalizeLineEndings(text), "\n", "")
+		if f.mode == findReplace && f.focusReplace {
+			f.repl += clean
 		} else {
-			txt = doc.Line(ln)
-			if !p.SoftWrap {
-				if w := lineVisualWidth(txt, tabSize); w > maxLineW {
-					maxLineW = w
-					if maxLineW > textW && maxLineW-textW+1 > maxScrollX {
-						maxScrollX = maxLineW - textW + 1
-					}
-				}
-			}
+			f.query += clean
+			f.active = -1
 		}
-		if p.SoftWrap {
-			segs := WrapLine(ln, txt, textW, tabSize)
-			for _, seg := range segs {
-				if len(visRows) >= viewH {
-					break
-				}
-				visRows = append(visRows, visualRow{
-					line:      ln,
-					segIdx:    seg.SegIdx,
-					startRune: seg.StartRune,
-					endRune:   seg.EndRune,
-					startByte: seg.StartByte,
-					endByte:   seg.EndByte,
-					text:      txt,
-				})
-			}
-		} else {
-			visRows = append(visRows, visualRow{
-				line:      ln,
-				segIdx:    0,
-				startRune: 0,
-				endRune:   utf8.RuneCountInString(txt),
-				startByte: 0,
-				endByte:   len(txt),
-				text:      txt,
-			})
-		}
+		refresh()
 	}
 
-	vs.Current.visibleRows = visRows
-	vs.Current.gutterW = gutterW
-	vs.Current.textStartX = gutterW
-	vs.Current.textW = textW
-	vs.Current.hasScrollbar = hasScrollbar
-	vs.Current.barX = innerW - 1
-	vs.Current.viewH = viewH
-	vs.Current.hasHScrollbar = hasHScrollbar
-	vs.Current.hBarY = viewH
-	vs.Current.maxScrollX = maxScrollX
-
-	// Helper converting Canvas local (x, y) -> document byte offset.
-	offsetFromCanvasXY := func(localX, localY int) (int, int) {
-		rows := vs.Current.visibleRows
-		if len(rows) == 0 {
-			return 0, 0
-		}
-		ri := clampInt(localY, 0, len(rows)-1)
-		vr := rows[ri]
-		relX := max(0, localX-vs.Current.textStartX)
-		var runeCol int
-		if p.SoftWrap {
-			segText := vr.text[vr.startByte:vr.endByte]
-			runeCol = vr.startRune + RuneColAtVisualCol(segText, relX, tabSize)
-		} else {
-			runeCol = RuneColAtVisualCol(vr.text, scrollX+relX, tabSize)
-		}
-		return doc.pt.OffsetAt(vr.line, runeCol), vr.line
-	}
-
-	// Keyboard handler for Find/Replace bar when open.
+	// Keyboard handler for Find/Replace bar when open. The bar owns text entry while it is open (the
+	// document caret is hidden): typing, Space, Backspace, Delete, cut and paste edit the active field
+	// and never the document; navigation, selection, copy and undo/redo still act on the document.
 	handleFindKey := func(ev *layout.SyntheticKeyEvent) bool {
-		if fMode == findClosed {
+		f := &st.find
+		if f.mode == findClosed {
 			return false
 		}
 		if ev.Key == term.KeyEscape {
 			ev.StopPropagation()
-			setFMode(findClosed)
-			setActiveMatchIdx(-1)
+			f.mode = findClosed
+			f.active = -1
+			refresh()
 			return true
 		}
-		if ev.Matches("alt+r") {
+		toggle := func(b *bool) bool {
 			ev.StopPropagation()
-			setFRegex(!fRegex)
+			*b = !*b
+			f.active = -1
+			refresh()
 			return true
 		}
-		if ev.Matches("alt+c") {
+		switch {
+		case ev.Matches("alt+r"):
+			return toggle(&f.regex)
+		case ev.Matches("alt+c"):
+			return toggle(&f.caseSensitive)
+		case ev.Matches("alt+w"):
+			return toggle(&f.wholeWord)
+		case ev.Key == term.KeyTab && f.mode == findReplace:
 			ev.StopPropagation()
-			setFCase(!fCase)
+			f.focusReplace = !f.focusReplace // the matches are unchanged: keep the current one
+			refresh()
 			return true
-		}
-		if ev.Matches("alt+w") {
+		case ev.Matches("ctrl+f"):
 			ev.StopPropagation()
-			setFWhole(!fWhole)
+			f.mode, f.focusReplace = findOnly, false
+			refresh()
 			return true
-		}
-		if ev.Key == term.KeyTab && fMode == findReplace {
+		case ev.Matches("ctrl+h"):
 			ev.StopPropagation()
-			setFFocusReplace(!fFocusReplace)
+			f.mode, f.focusReplace = findReplace, true
+			refresh()
 			return true
-		}
-		if ev.Matches("ctrl+f") {
+		case ev.Matches("ctrl+v"):
 			ev.StopPropagation()
-			setFMode(findOnly)
-			setFFocusReplace(false)
+			if txt, ok := clip.Read(); ok && txt != "" {
+				pasteIntoFind(txt)
+			}
 			return true
-		}
-		if ev.Matches("ctrl+h") {
-			ev.StopPropagation()
-			setFMode(findReplace)
-			setFFocusReplace(true)
+		case ev.Key == term.KeyDelete, ev.Matches("ctrl+x"):
+			ev.StopPropagation() // the field has no text after its caret and no selection to remove
 			return true
 		}
 		if ev.Key == term.KeyEnter {
 			ev.StopPropagation()
-			if fMode == findReplace && fFocusReplace {
+			if f.mode == findReplace && f.focusReplace {
+				if p.ReadOnly {
+					return true
+				}
+				q := f.searchQuery()
 				if ev.Mod.Has(term.ModCtrl) || ev.Mod.Has(term.ModAlt) {
-					if cnt, err := ReplaceAll(doc, searchQuery, fRepl); err == nil && cnt > 0 {
-						ensureCursorVisible()
+					if cnt, err := ReplaceAll(doc, q, f.repl); err == nil && cnt > 0 {
+						f.active = -1
+						revealCaret()
 						bump(true)
 					}
-				} else if len(matches) > 0 {
-					idx := activeMatchIdx
-					if idx < 0 || idx >= len(matches) {
-						_, idx, _ = FindNext(matches, doc.PrimaryCursor().Start())
+				} else if ms, _ := st.matches(doc); len(ms) > 0 {
+					idx := f.active
+					if idx < 0 || idx >= len(ms) {
+						_, idx, _ = FindNext(ms, doc.PrimaryCursor().Start())
 					}
-					if idx >= 0 && idx < len(matches) {
-						_ = ReplaceMatch(doc, searchQuery, matches[idx], fRepl)
-						ensureCursorVisible()
+					if idx >= 0 && idx < len(ms) && ReplaceMatch(doc, q, ms[idx], f.repl) == nil {
+						// The next Enter replaces the first match after this replacement: make it current.
+						f.active = -1
+						if next, _ := st.matches(doc); len(next) > 0 {
+							_, f.active, _ = FindNext(next, doc.PrimaryCursor().Active)
+						}
+						revealCaret()
 						bump(true)
 					}
 				}
@@ -532,57 +854,61 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			}
 			return true
 		}
-		// Route printable edits to active Find or Replace text field.
-		curVal := fQuery
-		setCurVal := setFQuery
-		if fMode == findReplace && fFocusReplace {
-			curVal = fRepl
-			setCurVal = setFRepl
+		// Route printable edits to the active Find or Replace text field.
+		field := &f.query
+		if f.mode == findReplace && f.focusReplace {
+			field = &f.repl
+		}
+		edited := func() {
+			if field == &f.query {
+				f.active = -1 // a new query means new matches; the replacement text changes none
+			}
+			refresh()
 		}
 		switch ev.Key {
 		case term.KeyBackspace:
 			ev.StopPropagation()
-			rs := []rune(curVal)
-			if len(rs) > 0 {
-				setCurVal(string(rs[:len(rs)-1]))
+			if *field != "" {
+				*field = (*field)[:lastClusterStart(*field)]
+				edited()
 			}
 			return true
 		case term.KeySpace:
 			if ev.Mod == term.ModNone {
 				ev.StopPropagation()
-				setCurVal(curVal + " ")
+				*field += " "
+				edited()
 				return true
 			}
 		case term.KeyRune:
 			if !ev.Mod.Has(term.ModCtrl) && !ev.Mod.Has(term.ModAlt) {
 				ev.StopPropagation()
-				setCurVal(curVal + string(ev.Rune))
+				*field += string(ev.Rune)
+				edited()
 				return true
 			}
 		}
 		return false
 	}
 
+	softRows := func() *rowLayout { return st.rowLayout(doc, st.textW, st.tabSize) }
+
 	handleKey := func(ev *layout.SyntheticKeyEvent) {
 		if handleFindKey(ev) {
 			return
 		}
+		f := &st.find
 		switch {
-		case ev.Matches("ctrl+f"):
+		case ev.Matches("ctrl+f"), ev.Matches("ctrl+h"):
 			ev.StopPropagation()
 			if sel := doc.SelectedText(); sel != "" && !strings.ContainsRune(sel, '\n') {
-				setFQuery(sel)
+				f.query = sel
 			}
-			setFMode(findOnly)
-			setFFocusReplace(false)
-			return
-		case ev.Matches("ctrl+h"):
-			ev.StopPropagation()
-			if sel := doc.SelectedText(); sel != "" && !strings.ContainsRune(sel, '\n') {
-				setFQuery(sel)
+			f.mode, f.focusReplace, f.active = findOnly, false, -1
+			if ev.Matches("ctrl+h") {
+				f.mode = findReplace
 			}
-			setFMode(findReplace)
-			setFFocusReplace(false)
+			refresh()
 			return
 		case ev.Matches("ctrl+a"):
 			ev.StopPropagation()
@@ -592,7 +918,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		case ev.Matches("ctrl+d"):
 			ev.StopPropagation()
 			if doc.SelectNextOccurrence() {
-				ensureCursorVisible()
+				revealCaret()
 				bump(false)
 			}
 			return
@@ -607,7 +933,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 				if cut := doc.Cut(); cut != "" {
 					ev.StopPropagation()
 					clip.Copy(cut)
-					ensureCursorVisible()
+					revealCaret()
 					bump(true)
 				}
 			}
@@ -617,7 +943,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 				if txt, ok := clip.Read(); ok && txt != "" {
 					ev.StopPropagation()
 					doc.Paste(txt)
-					ensureCursorVisible()
+					revealCaret()
 					bump(true)
 				}
 			}
@@ -626,7 +952,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			if !p.ReadOnly {
 				ev.StopPropagation()
 				if doc.Undo() {
-					ensureCursorVisible()
+					revealCaret()
 					bump(true)
 				}
 			}
@@ -635,7 +961,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			if !p.ReadOnly {
 				ev.StopPropagation()
 				if doc.Redo() {
-					ensureCursorVisible()
+					revealCaret()
 					bump(true)
 				}
 			}
@@ -654,7 +980,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			if ev.Key == term.KeyUp {
 				ev.StopPropagation()
 				if doc.AddCursorAbove() {
-					ensureCursorVisible()
+					revealCaret()
 					bump(false)
 				}
 				return
@@ -662,7 +988,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			if ev.Key == term.KeyDown {
 				ev.StopPropagation()
 				if doc.AddCursorBelow() {
-					ensureCursorVisible()
+					revealCaret()
 					bump(false)
 				}
 				return
@@ -671,55 +997,66 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 
 		extend := ev.Mod.Has(term.ModShift)
 		byWord := ev.Mod.Has(term.ModCtrl) || ev.Mod.Has(term.ModAlt)
+		pageRows := max(1, st.viewH)
+
+		moveVert := func(rows int, dir MoveDir) {
+			if st.softWrap {
+				doc.moveRows(rows, extend, softRows())
+			} else {
+				doc.Move(dir, extend, false, pageRows)
+			}
+		}
 
 		switch ev.Key {
 		case term.KeyLeft:
 			ev.StopPropagation()
-			doc.Move(MoveLeft, extend, byWord, viewH)
-			ensureCursorVisible()
+			doc.Move(MoveLeft, extend, byWord, pageRows)
+			revealCaret()
 			bump(false)
 		case term.KeyRight:
 			ev.StopPropagation()
-			doc.Move(MoveRight, extend, byWord, viewH)
-			ensureCursorVisible()
+			doc.Move(MoveRight, extend, byWord, pageRows)
+			revealCaret()
 			bump(false)
 		case term.KeyUp:
 			ev.StopPropagation()
-			doc.Move(MoveUp, extend, false, viewH)
-			ensureCursorVisible()
+			moveVert(-1, MoveUp)
+			revealCaret()
 			bump(false)
 		case term.KeyDown:
 			ev.StopPropagation()
-			doc.Move(MoveDown, extend, false, viewH)
-			ensureCursorVisible()
+			moveVert(1, MoveDown)
+			revealCaret()
 			bump(false)
 		case term.KeyHome:
 			ev.StopPropagation()
 			if ev.Mod.Has(term.ModCtrl) {
-				doc.Move(MoveDocStart, extend, false, viewH)
+				doc.Move(MoveDocStart, extend, false, pageRows)
 			} else {
-				doc.Move(MoveHome, extend, false, viewH)
+				doc.Move(MoveHome, extend, false, pageRows)
 			}
-			ensureCursorVisible()
+			revealCaret()
 			bump(false)
 		case term.KeyEnd:
 			ev.StopPropagation()
 			if ev.Mod.Has(term.ModCtrl) {
-				doc.Move(MoveDocEnd, extend, false, viewH)
+				doc.Move(MoveDocEnd, extend, false, pageRows)
 			} else {
-				doc.Move(MoveEnd, extend, false, viewH)
+				doc.Move(MoveEnd, extend, false, pageRows)
 			}
-			ensureCursorVisible()
+			revealCaret()
 			bump(false)
 		case term.KeyPageUp:
 			ev.StopPropagation()
-			doc.Move(MovePageUp, extend, false, viewH)
-			setScrollY(max(0, scrollY-viewH))
+			moveVert(-pageRows, MovePageUp)
+			scrollRowsBy(-pageRows)
+			revealCaret()
 			bump(false)
 		case term.KeyPageDown:
 			ev.StopPropagation()
-			doc.Move(MovePageDown, extend, false, viewH)
-			setScrollY(min(maxScrollY, scrollY+viewH))
+			moveVert(pageRows, MovePageDown)
+			scrollRowsBy(pageRows)
+			revealCaret()
 			bump(false)
 		case term.KeyTab:
 			if p.TabIndents && !p.ReadOnly {
@@ -729,106 +1066,103 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 				} else {
 					doc.Indent()
 				}
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		case term.KeyBackTab:
 			if p.TabIndents && !p.ReadOnly {
 				ev.StopPropagation()
 				doc.Outdent()
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		case term.KeyEnter:
 			if !p.ReadOnly {
 				ev.StopPropagation()
 				doc.InsertNewline()
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		case term.KeyBackspace:
 			if !p.ReadOnly {
 				ev.StopPropagation()
 				doc.Backspace(byWord)
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		case term.KeyDelete:
 			if !p.ReadOnly {
 				ev.StopPropagation()
 				doc.DeleteForward(byWord)
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		case term.KeySpace:
 			if !p.ReadOnly && ev.Mod == term.ModNone {
 				ev.StopPropagation()
 				doc.Insert(" ")
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		case term.KeyRune:
 			if !p.ReadOnly && !ev.Mod.Has(term.ModCtrl) && !ev.Mod.Has(term.ModAlt) {
 				ev.StopPropagation()
 				doc.Insert(string(ev.Rune))
-				ensureCursorVisible()
+				revealCaret()
 				bump(true)
 			}
 		}
 	}
 
 	handlePaste := func(ev term.PasteEvent) {
-		if p.ReadOnly || ev.Text == "" {
+		if ev.Text == "" {
 			return
 		}
-		if fMode != findClosed {
-			clean := strings.ReplaceAll(strings.ReplaceAll(ev.Text, "\r\n", ""), "\n", "")
-			if fMode == findReplace && fFocusReplace {
-				setFRepl(fRepl + clean)
-			} else {
-				setFQuery(fQuery + clean)
-			}
+		if st.find.mode != findClosed {
+			pasteIntoFind(ev.Text) // searching is allowed in a read-only document
+			return
+		}
+		if p.ReadOnly {
 			return
 		}
 		doc.Paste(ev.Text)
-		ensureCursorVisible()
+		revealCaret()
 		bump(true)
 	}
 
 	// Primary hardware cursor placement inside the outer container's ContentRect.
 	var cursorReq matrix.CursorRequest
-	if focus.Focused && !p.ReadOnly && fMode == findClosed {
+	if focus.Focused && !p.ReadOnly && fs.mode == findClosed {
+		_, primByte := doc.pt.PositionAt(doc.PrimaryCursor().Active)
 		for vi, vr := range visRows {
 			if vr.line != primLine {
 				continue
 			}
 			if p.SoftWrap {
-				isLastSeg := vi+1 >= len(visRows) || visRows[vi+1].line != vr.line
-				if primCol >= vr.startRune && (primCol < vr.endRune || (isLastSeg && primCol <= vr.endRune)) {
-					vCol := VisualColOfRune(vr.text[vr.startByte:vr.endByte], primCol-vr.startRune, tabSize)
+				if primByte < vr.startByte {
+					break // the caret's row is scrolled above the viewport
+				}
+				if primByte < vr.endByte || vr.lastRow {
+					vCol := visualColAtByte(vr.text[vr.startByte:vr.endByte], primByte-vr.startByte, tabSize)
 					if vCol < textW {
-						cursorReq = matrix.CursorRequest{
-							Active: true,
-							X:      gutterW + vCol,
-							Y:      findBarH + vi,
-							Shape:  term.CursorBar,
-						}
+						cursorReq = matrix.CursorRequest{Active: true, X: gutterW + vCol, Y: findBarH + vi, Shape: term.CursorBar}
 					}
 					break
 				}
 			} else {
-				vCol := VisualColOfRune(vr.text, primCol, tabSize)
+				vCol := visualColAtByte(vr.text, primByte, tabSize)
 				if vCol >= scrollX && vCol < scrollX+textW {
-					cursorReq = matrix.CursorRequest{
-						Active: true,
-						X:      gutterW + (vCol - scrollX),
-						Y:      findBarH + vi,
-						Shape:  term.CursorBar,
-					}
+					cursorReq = matrix.CursorRequest{Active: true, X: gutterW + (vCol - scrollX), Y: findBarH + vi, Shape: term.CursorBar}
 				}
 				break
 			}
 		}
+	}
+
+	activeMatchIdx := fs.active
+	var matchesByLine map[int][]int
+	if len(matches) > 0 {
+		matchesByLine = st.matchesByLine(doc)
 	}
 
 	// Canvas draws the gutter, syntax tokens, selections, search highlights, diagnostics, cursors, and scrollbars.
@@ -845,16 +1179,11 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			surfaceBG = p.Style.BG
 		}
 
-		// Index matches by line only when Find bar produced active matches.
-		var matchesByLine map[int][]int
-		if len(matches) > 0 {
-			matchesByLine = make(map[int][]int)
-			for mi, m := range matches {
-				matchesByLine[m.Line] = append(matchesByLine[m.Line], mi)
-			}
-		}
-
 		var numBuf [20]byte
+		cursors := doc.Cursors
+		if dh, ok := p.Highlighter.(DocumentHighlighter); ok && doc != nil {
+			dh.PrepareDocument(doc)
+		}
 		lastHLLine := -1
 		var lastHLSpans []TokenSpan
 		lastBoundsLine := -1
@@ -902,13 +1231,9 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 						numFG = th.Accent
 					}
 					digits := strconv.AppendInt(numBuf[:0], int64(vr.line+1), 10)
-					pad := (numW - 1) - len(digits)
-					if pad < 0 {
-						pad = 0
-					}
+					pad := max(0, (numW-1)-len(digits))
 					for i, ch := range digits {
-						px := gx + pad + i
-						if px < gx+numW {
+						if px := gx + pad + i; px < gx+numW {
 							buf.SetCell(px, y, term.Cell{Rune: rune(ch), Width: 1, FG: numFG, BG: baseBG})
 						}
 					}
@@ -961,27 +1286,30 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			if matchesByLine != nil {
 				lineMatches = matchesByLine[vr.line]
 			}
+			rowEndRune := vr.endRune
 
-			// Draw only visible runes in the segment with O(N+T) monotonic token cursor.
+			// Draw the visible grapheme clusters of the row. Token spans, the line's matches and the
+			// cursors are all sorted and non-overlapping, and clusters are visited in ascending byte
+			// order, so each layer advances a forward-only index: a row costs O(cells + its spans),
+			// independent of how many matches precede it on the line or how many cursors exist.
+			rowStart := lineStartOff + vr.startByte
+			mIdx := firstMatchAt(matches, lineMatches, rowStart)
+			cIdx := firstCursorAt(cursors, rowStart)
+			it := newGraphemeIter(segText, tabSize)
+			tokIdx := firstTokenAt(tokenSpans, vr.startByte)
 			visCol := 0
-			runeIdx := vr.startRune
-			bytePosInLine := vr.startByte
-			tokIdx := 0
-			for bOff := 0; bOff < len(segText); {
-				if !p.SoftWrap && visCol-scrollX >= textW {
+			for it.next() {
+				visCol = it.col
+				if !p.SoftWrap && it.col-scrollX >= textW {
 					break
 				}
-				rn, sz := utf8.DecodeRuneInString(segText[bOff:])
-				w := RuneVisualWidth(rn, visCol, tabSize)
-
-				if !p.SoftWrap && visCol+w <= scrollX {
-					visCol += w
-					bOff += sz
-					bytePosInLine += sz
-					runeIdx++
+				w := it.width
+				if !p.SoftWrap && it.col+w <= scrollX {
+					visCol = it.nextCol
 					continue
 				}
-
+				bytePosInLine := vr.startByte + it.start
+				runeIdx := vr.startRune + it.runeIdx
 				absByte := lineStartOff + bytePosInLine
 				fg := th.TextPrimary
 				bg := baseBG
@@ -1005,28 +1333,33 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 					}
 				}
 
-				// Layer 2: Search match highlight.
-				for _, mi := range lineMatches {
-					m := matches[mi]
-					if absByte >= m.Start && absByte < m.End {
+				// Layer 2: Search match highlight (monotonic match cursor).
+				for mIdx < len(lineMatches) && matches[lineMatches[mIdx]].End <= absByte {
+					mIdx++
+				}
+				if mIdx < len(lineMatches) {
+					if mi := lineMatches[mIdx]; matches[mi].Start <= absByte {
 						if mi == activeMatchIdx {
 							bg = th.Warning
 							fg = th.TextInverse
 						} else {
 							bg = th.WarningSubtle
 						}
-						break
 					}
 				}
 
-				// Layer 3: Multi-cursor selections & secondary carets.
-				for ci, sel := range doc.Cursors {
-					if !sel.Empty() && absByte >= sel.Start() && absByte < sel.End() {
-						bg = th.SelectionBG
-						fg = th.SelectionFG
-						break
-					}
-					if focus.Focused && ci > 0 && sel.Empty() && absByte == sel.Active {
+				// Layer 3: Multi-cursor selections & secondary carets (monotonic cursor index).
+				for cIdx < len(cursors) && (cursors[cIdx].End() < absByte ||
+					(cursors[cIdx].End() == absByte && !cursors[cIdx].Empty())) {
+					cIdx++
+				}
+				if cIdx < len(cursors) {
+					if sel := cursors[cIdx]; !sel.Empty() {
+						if sel.Start() <= absByte {
+							bg = th.SelectionBG
+							fg = th.SelectionFG
+						}
+					} else if focus.Focused && cIdx > 0 && sel.Active == absByte {
 						attrs |= style.AttrReverse
 					}
 				}
@@ -1035,7 +1368,10 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 				for _, dg := range lineDiags {
 					endC := dg.EndCol
 					if endC <= dg.StartCol {
-						endC = vr.endRune
+						endC = rowEndRune
+						if endC < 0 {
+							endC = 1 << 30
+						}
 					}
 					if runeIdx >= dg.StartCol && runeIdx < endC {
 						attrs |= style.AttrCurlyUnderline
@@ -1044,34 +1380,31 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 					}
 				}
 
-				// Paint visible cells (handling tab expansion & horizontal scrollX).
-				for k := 0; k < w; k++ {
-					screenCol := visCol + k - scrollX
-					if p.SoftWrap {
-						screenCol = visCol + k
-					}
-					if screenCol < 0 || screenCol >= textW {
-						continue
-					}
-					px := r.X + gutterW + screenCol
-					if rn == '\t' {
-						buf.SetCell(px, y, term.Cell{Rune: ' ', Width: 1, FG: fg, BG: bg, Attrs: attrs, UnderlineColor: ulColor})
-					} else if k == 0 {
-						buf.SetCell(px, y, term.Cell{Rune: rn, Width: uint8(w), FG: fg, BG: bg, Attrs: attrs, UnderlineColor: ulColor})
-					}
+				// Paint the cluster (tabs expand to spaces; controls become visible placeholders).
+				screenCol := it.col
+				if !p.SoftWrap {
+					screenCol -= scrollX
 				}
-
-				visCol += w
-				bOff += sz
-				bytePosInLine += sz
-				runeIdx++
+				cl := it.text()
+				if cl == "\t" {
+					for k := 0; k < w; k++ {
+						if sc := screenCol + k; sc >= 0 && sc < textW {
+							buf.SetCell(r.X+gutterW+sc, y, term.Cell{Rune: ' ', Width: 1, FG: fg, BG: bg, Attrs: attrs, UnderlineColor: ulColor})
+						}
+					}
+				} else if screenCol >= 0 && screenCol < textW {
+					rn, g := clusterGlyph(cl)
+					buf.SetCell(r.X+gutterW+screenCol, y, term.Cell{Rune: rn, Grapheme: g, Width: uint8(w), FG: fg, BG: bg, Attrs: attrs, UnderlineColor: ulColor})
+				}
+				visCol = it.nextCol
 			}
 
-			// Draw secondary carets positioned at end-of-line.
-			if focus.Focused && len(doc.Cursors) > 1 {
+			// Draw secondary carets positioned at end-of-line. Only the last visual row of a line
+			// has an end: a caret on a soft-wrap boundary is the first cell of the next row.
+			if focus.Focused && len(cursors) > 1 && vr.lastRow {
 				eolByte := lineStartOff + vr.endByte
-				for ci, sel := range doc.Cursors {
-					if ci == 0 || !sel.Empty() || sel.Active != eolByte {
+				for ci := firstCursorAt(cursors, eolByte); ci < len(cursors) && cursors[ci].Start() <= eolByte; ci++ {
+					if sel := cursors[ci]; ci == 0 || !sel.Empty() || sel.Active != eolByte {
 						continue
 					}
 					screenCol := visCol - scrollX
@@ -1099,13 +1432,10 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		if hasScrollbar && r.W > 1 {
 			bx := r.X + r.W - 1
 			trackH := codeRows
-			thumbH := max(1, (trackH*viewH)/max(1, lineCount))
-			if thumbH > trackH {
-				thumbH = trackH
-			}
+			thumbH := min(trackH, max(1, (trackH*viewH)/max(1, lineCount)))
 			thumbY := 0
 			if maxScrollY > 0 && trackH > thumbH {
-				thumbY = (scrollY * (trackH - thumbH)) / maxScrollY
+				thumbY = (min(scrollY, maxScrollY) * (trackH - thumbH)) / maxScrollY
 			}
 			for y := 0; y < trackH; y++ {
 				ch := '│'
@@ -1129,10 +1459,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			}
 			if trackW > 0 {
 				totalW := max(textW+maxScrollX, maxLineW)
-				thumbW := max(2, (trackW*textW)/max(1, totalW))
-				if thumbW > trackW {
-					thumbW = trackW
-				}
+				thumbW := min(trackW, max(2, (trackW*textW)/max(1, totalW)))
 				thumbX := 0
 				if maxScrollX > 0 && trackW > thumbW {
 					thumbX = (scrollX * (trackW - thumbW)) / maxScrollX
@@ -1154,123 +1481,122 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			OnMouseDown: func(ev *layout.SyntheticMouseEvent) {
 				ev.StopPropagation()
 				focus.Focus()
-				if vs.Current.hasScrollbar && ev.LocalX >= vs.Current.barX && (!vs.Current.hasHScrollbar || ev.LocalY < vs.Current.hBarY) {
-					vs.Current.scrollDrag = true
-					if vs.Current.viewH > 1 {
-						setScrollY(clampInt((ev.LocalY*maxScrollY)/(vs.Current.viewH-1), 0, maxScrollY))
-					}
+				if st.hasScrollbar && ev.LocalX >= st.barX && (!st.hasHScrollbar || ev.LocalY < st.hBarY) {
+					st.scrollDrag = true
+					scrollToBar(ev.LocalY)
 					return
 				}
-				if vs.Current.hasHScrollbar && ev.LocalY >= vs.Current.hBarY {
-					if ev.LocalX >= vs.Current.textStartX && ev.LocalX < vs.Current.textStartX+vs.Current.textW {
-						vs.Current.hScrollDrag = true
-						if vs.Current.textW > 1 && vs.Current.maxScrollX > 0 {
-							rel := clampInt(ev.LocalX-vs.Current.textStartX, 0, vs.Current.textW-1)
-							setScrollX(clampInt((rel*vs.Current.maxScrollX)/(vs.Current.textW-1), 0, vs.Current.maxScrollX))
+				if st.hasHScrollbar && ev.LocalY >= st.hBarY {
+					if ev.LocalX >= st.textStartX && ev.LocalX < st.textStartX+st.textW {
+						st.hScrollDrag = true
+						if st.textW > 1 && st.maxScrollX > 0 {
+							rel := clampInt(ev.LocalX-st.textStartX, 0, st.textW-1)
+							st.scrollX = clampInt((rel*st.maxScrollX)/(st.textW-1), 0, st.maxScrollX)
+							refresh()
 						}
 					}
 					return
 				}
 				off, ln := offsetFromCanvasXY(ev.LocalX, ev.LocalY)
-				now := time.Now()
-				if now.Sub(vs.Current.lastClickTime) < 400*time.Millisecond &&
-					vs.Current.lastClickX == ev.LocalX && vs.Current.lastClickY == ev.LocalY {
-					vs.Current.clickCount++
+				now := clockNow()
+				if now.Sub(st.lastClickTime) < 400*time.Millisecond &&
+					st.lastClickX == ev.LocalX && st.lastClickY == ev.LocalY {
+					st.clickCount++
 				} else {
-					vs.Current.clickCount = 1
+					st.clickCount = 1
 				}
-				vs.Current.lastClickTime = now
-				vs.Current.lastClickX = ev.LocalX
-				vs.Current.lastClickY = ev.LocalY
+				st.lastClickTime = now
+				st.lastClickX = ev.LocalX
+				st.lastClickY = ev.LocalY
 
-				switch vs.Current.clickCount {
+				switch st.clickCount {
 				case 2:
 					doc.SelectWordAt(off)
-					vs.Current.dragActive = false
+					st.dragActive = false
 				case 3:
 					doc.SelectLineAt(ln)
-					vs.Current.dragActive = false
+					st.dragActive = false
 				default:
 					if ev.Mod.Has(term.ModAlt) {
 						doc.AddCursor(off)
-						vs.Current.dragActive = false
+						st.dragActive = false
 					} else if ev.Mod.Has(term.ModShift) {
 						doc.SetSelection(doc.PrimaryCursor().Anchor, off)
-						vs.Current.dragActive = true
-						vs.Current.dragAnchor = doc.PrimaryCursor().Anchor
+						st.dragActive = true
+						st.dragAnchor = doc.PrimaryCursor().Anchor
 					} else {
 						doc.SetCursor(off)
-						vs.Current.dragActive = true
-						vs.Current.dragAnchor = off
+						st.dragActive = true
+						st.dragAnchor = off
 					}
 				}
 				bump(false)
 			},
 			OnMouseMove: func(ev *layout.SyntheticMouseEvent) {
-				if vs.Current.scrollDrag && ev.Action == term.MouseDrag {
+				if st.scrollDrag && ev.Action == term.MouseDrag {
 					ev.StopPropagation()
-					if vs.Current.viewH > 1 {
-						setScrollY(clampInt((ev.LocalY*maxScrollY)/(vs.Current.viewH-1), 0, maxScrollY))
+					scrollToBar(ev.LocalY)
+					return
+				}
+				if st.hScrollDrag && ev.Action == term.MouseDrag {
+					ev.StopPropagation()
+					if st.textW > 1 && st.maxScrollX > 0 {
+						rel := clampInt(ev.LocalX-st.textStartX, 0, st.textW-1)
+						st.scrollX = clampInt((rel*st.maxScrollX)/(st.textW-1), 0, st.maxScrollX)
+						refresh()
 					}
 					return
 				}
-				if vs.Current.hScrollDrag && ev.Action == term.MouseDrag {
-					ev.StopPropagation()
-					if vs.Current.textW > 1 && vs.Current.maxScrollX > 0 {
-						rel := clampInt(ev.LocalX-vs.Current.textStartX, 0, vs.Current.textW-1)
-						setScrollX(clampInt((rel*vs.Current.maxScrollX)/(vs.Current.textW-1), 0, vs.Current.maxScrollX))
-					}
-					return
-				}
-				if vs.Current.dragActive && ev.Action == term.MouseDrag {
+				if st.dragActive && ev.Action == term.MouseDrag {
 					ev.StopPropagation()
 					off, _ := offsetFromCanvasXY(ev.LocalX, ev.LocalY)
-					doc.SetSelection(vs.Current.dragAnchor, off)
+					doc.SetSelection(st.dragAnchor, off)
 					bump(false)
 				}
 			},
 			OnMouseUp: func(ev *layout.SyntheticMouseEvent) {
-				vs.Current.dragActive = false
-				vs.Current.scrollDrag = false
-				vs.Current.hScrollDrag = false
+				st.dragActive = false
+				st.scrollDrag = false
+				st.hScrollDrag = false
 			},
 			OnWheel: func(ev *layout.SyntheticMouseEvent) {
 				ev.StopPropagation()
 				switch ev.Action {
 				case term.MouseWheelUp:
-					if !p.SoftWrap && ev.Mod.Has(term.ModShift) {
-						setScrollX(max(0, scrollX-6))
+					if !st.softWrap && ev.Mod.Has(term.ModShift) {
+						st.scrollX = max(0, st.scrollX-6)
 					} else {
-						setScrollY(max(0, scrollY-3))
+						scrollRowsBy(-3)
 					}
 				case term.MouseWheelDown:
-					if !p.SoftWrap && ev.Mod.Has(term.ModShift) {
-						setScrollX(min(vs.Current.maxScrollX, scrollX+6))
+					if !st.softWrap && ev.Mod.Has(term.ModShift) {
+						st.scrollX = min(st.maxScrollX, st.scrollX+6)
 					} else {
-						setScrollY(min(maxScrollY, scrollY+3))
+						scrollRowsBy(3)
 					}
 				case term.MouseWheelLeft:
-					if !p.SoftWrap {
-						setScrollX(max(0, scrollX-4))
+					if !st.softWrap {
+						st.scrollX = max(0, st.scrollX-4)
 					}
 				case term.MouseWheelRight:
-					if !p.SoftWrap {
-						setScrollX(min(vs.Current.maxScrollX, scrollX+4))
+					if !st.softWrap {
+						st.scrollX = min(st.maxScrollX, st.scrollX+4)
 					}
 				}
+				refresh()
 			},
 		},
 	})
 
 	// Assemble optional Find/Replace header bar and inline Diagnostic footer.
 	children := make([]matrix.Node, 0, 4)
-	if fMode != findClosed {
+	if fs.mode != findClosed {
 		status := ""
 		statusFG := th.TextMuted
 		if searchErr != nil {
 			status = "invalid regex"
 			statusFG = th.Danger
-		} else if fQuery != "" {
+		} else if fs.query != "" {
 			if len(matches) == 0 {
 				status = "0 matches"
 				statusFG = th.Warning
@@ -1281,33 +1607,33 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			}
 		}
 		flags := ""
-		if fCase {
+		if fs.caseSensitive {
 			flags += "[Aa]"
 		}
-		if fRegex {
+		if fs.regex {
 			flags += "[.*]"
 		}
-		if fWhole {
+		if fs.wholeWord {
 			flags += "[W]"
 		}
 		findPrefix := "Find: "
-		if fMode == findReplace && !fFocusReplace {
+		if fs.mode == findReplace && !fs.focusReplace {
 			findPrefix = "> Find: "
 		}
 		children = append(children, matrix.Row(
 			matrix.HostProps{Style: style.Style{BG: th.SurfaceElevated, Height: style.Cells(1), NoShrink: true, Gap: 1, Padding: style.PadXY(1, 0)}},
-			matrix.Text(findPrefix+fQuery, style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
+			matrix.Text(findPrefix+fs.query, style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
 			matrix.Text(flags, style.Style{FG: th.Secondary, NoShrink: true}),
 			matrix.Text(status, style.Style{FG: statusFG, NoShrink: true}),
 		))
-		if fMode == findReplace {
+		if fs.mode == findReplace {
 			replPrefix := "Repl: "
-			if fFocusReplace {
+			if fs.focusReplace {
 				replPrefix = "> Repl: "
 			}
 			children = append(children, matrix.Row(
 				matrix.HostProps{Style: style.Style{BG: th.SurfaceElevated, Height: style.Cells(1), NoShrink: true, Gap: 1, Padding: style.PadXY(1, 0)}},
-				matrix.Text(replPrefix+fRepl, style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
+				matrix.Text(replPrefix+fs.repl, style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
 				matrix.Text("Enter:replace  Ctrl+Enter:all", style.Style{FG: th.TextMuted, NoShrink: true}),
 			))
 		}
@@ -1325,7 +1651,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 
 	return matrix.Box(
 		matrix.HostProps{
-			Style:     st,
+			Style:     outer,
 			FocusID:   focus.ID,
 			Focusable: true,
 			Cursor:    cursorReq,
@@ -1353,23 +1679,64 @@ func diagnosticColor(sev DiagnosticSeverity, th *style.Theme) style.Color {
 	}
 }
 
-func lineVisualWidth(s string, tabSize int) int {
-	col := 0
-	for i := 0; i < len(s); {
-		if s[i] < utf8.RuneSelf {
-			if s[i] == '\t' {
-				col += RuneVisualWidth('\t', col, tabSize)
-			} else {
-				col++
-			}
-			i++
-			continue
-		}
-		r, sz := utf8.DecodeRuneInString(s[i:])
-		col += RuneVisualWidth(r, col, tabSize)
-		i += sz
+// cursorsNormalized reports whether cs is non-empty, sorted and free of overlaps and duplicate
+// carets, as every Document method leaves it.
+func cursorsNormalized(cs []Selection) bool {
+	if len(cs) == 0 {
+		return false
 	}
-	return col
+	for i := 1; i < len(cs); i++ {
+		prev, cur := cs[i-1], cs[i]
+		if cur.Start() < prev.End() || (cur.Start() == prev.End() && (cur.Empty() || prev.Empty())) {
+			return false
+		}
+	}
+	return true
+}
+
+// firstTokenAt returns the index in spans of the first token ending after byteOff,
+// or len(spans) if none does.
+func firstTokenAt(spans []TokenSpan, byteOff int) int {
+	lo, hi := 0, len(spans)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if spans[mid].End > byteOff {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
+// firstMatchAt returns the index in lineMatches of the first match ending after byteOff,
+// or len(lineMatches) if none does.
+func firstMatchAt(matches []Match, lineMatches []int, byteOff int) int {
+	lo, hi := 0, len(lineMatches)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if matches[lineMatches[mid]].End > byteOff {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
+// firstCursorAt returns the index in cursors of the first selection/caret whose End >= byteOff,
+// or len(cursors) if none does.
+func firstCursorAt(cursors []Selection, byteOff int) int {
+	lo, hi := 0, len(cursors)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if cursors[mid].End() >= byteOff {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
 }
 
 func clampInt(v, lo, hi int) int {

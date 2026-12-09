@@ -10,6 +10,7 @@ type Event interface {
 // ModMask is a bitmask of active keyboard/mouse modifiers.
 type ModMask uint8
 
+// ModMask flags identify active keyboard or mouse modifier keys.
 const (
 	ModNone  ModMask = 0
 	ModShift ModMask = 1 << iota
@@ -24,6 +25,7 @@ func (mm ModMask) Has(m ModMask) bool { return mm&m == m }
 // Key identifies a logical keyboard key.
 type Key uint16
 
+// Key constants enumerate logical keyboard keys emitted by [InputParser].
 const (
 	KeyUnknown Key = iota
 	KeyRune
@@ -179,6 +181,9 @@ func (k KeyEvent) Matches(pattern string) bool {
 // MouseButton identifies which mouse button was pressed or released.
 type MouseButton uint8
 
+// MouseButton constants identify physical mouse buttons in [MouseEvent]. Wheel rotation is
+// reported as a [MouseAction], not as a button: MouseButton4 and MouseButton5 are the side
+// "back" and "forward" buttons (xterm buttons 8 and 9).
 const (
 	MouseNone MouseButton = iota
 	MouseLeft
@@ -191,6 +196,7 @@ const (
 // MouseAction describes what happened with the pointer.
 type MouseAction uint8
 
+// MouseAction constants describe pointer event actions in [MouseEvent].
 const (
 	MousePress MouseAction = iota
 	MouseRelease
@@ -212,7 +218,8 @@ type MouseEvent struct {
 
 func (MouseEvent) isEvent() {}
 
-// PasteEvent carries text delivered via terminal bracketed paste mode.
+// PasteEvent carries text delivered via terminal bracketed paste mode. A very large paste (more
+// than 1 MiB) arrives as several consecutive PasteEvents whose texts join to the pasted text.
 type PasteEvent struct {
 	Text string
 }
@@ -222,6 +229,9 @@ func (PasteEvent) isEvent() {}
 // ResizeEvent is emitted whenever the terminal viewport dimensions change.
 type ResizeEvent struct {
 	Width, Height int
+	// Resumed reports that the program just got the terminal back after being suspended
+	// (SIGCONT): whatever it had drawn may be gone and the cursor is wherever the shell left it.
+	Resumed bool
 }
 
 func (ResizeEvent) isEvent() {}

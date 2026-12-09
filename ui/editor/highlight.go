@@ -18,8 +18,18 @@ type TokenSpan struct {
 
 // Highlighter is the pluggable zero-dependency syntax highlighting interface.
 // External modules (e.g. Tree-sitter or Chroma adapters) implement HighlightLine directly.
+// Implementations MUST return TokenSpans sorted in ascending Start order and non-overlapping
+// within [0, len(lineText)].
 type Highlighter interface {
 	HighlightLine(lineIdx int, lineText string) []TokenSpan
+}
+
+// DocumentHighlighter is an optional extension of Highlighter for stateful or
+// multi-line highlighters (such as Tree-sitter or Chroma) that analyze the full
+// document before HighlightLine is called for visible lines.
+type DocumentHighlighter interface {
+	Highlighter
+	PrepareDocument(doc *Document)
 }
 
 // HighlighterFunc adapts a plain function to the Highlighter interface.
@@ -36,6 +46,7 @@ func (f HighlighterFunc) HighlightLine(lineIdx int, lineText string) []TokenSpan
 // DiagnosticSeverity classifies an inline editor diagnostic.
 type DiagnosticSeverity uint8
 
+// DiagnosticSeverity constants classify severity levels for inline editor [Diagnostic] markers.
 const (
 	SeverityError DiagnosticSeverity = iota
 	SeverityWarning
@@ -56,6 +67,7 @@ type Diagnostic struct {
 // GutterDiffKind renders a thin git-diff indicator along the editor gutter edge.
 type GutterDiffKind uint8
 
+// GutterDiffKind constants identify git diff indicators rendered in the editor gutter.
 const (
 	DiffNone GutterDiffKind = iota
 	DiffAdded

@@ -107,12 +107,14 @@ func (cb *compiledBinding) orderedDisplaysForEnv(env HostEnv) string {
 // ConflictKind classifies a keymap validation problem.
 type ConflictKind uint8
 
+// ConflictKind constants classify keybinding validation failures.
 const (
 	ConflictDuplicate ConflictKind = iota + 1
 	ConflictPrefixShadow
 	ConflictDuplicateID
 )
 
+// String returns the canonical string name of the ConflictKind.
 func (k ConflictKind) String() string {
 	switch k {
 	case ConflictDuplicate:
@@ -138,6 +140,7 @@ type Conflict struct {
 	Message       string
 }
 
+// Error implements the error interface by returning the conflict diagnostic message.
 func (c Conflict) Error() string { return c.Message }
 
 // Registry is an immutable compiled collection of key bindings with startup conflict validation.
@@ -293,8 +296,9 @@ func (r *Registry) Validate() []Conflict {
 		a := &r.entries[i]
 		for j := i + 1; j < len(r.entries); j++ {
 			b := &r.entries[j]
-			if a.binding.Scope != b.binding.Scope {
-				continue
+			sameScope := a.binding.Scope == b.binding.Scope
+			if !sameScope && a.binding.Scope != "" && b.binding.Scope != "" {
+				continue // never active together
 			}
 			overlapMode, ok := overlappingMode(a.modes, b.modes)
 			if !ok {
@@ -307,6 +311,31 @@ func (r *Registry) Validate() []Conflict {
 
 			for _, sa := range a.sequences {
 				for _, sb := range b.sequences {
+					if !sameScope {
+						// A scoped binding deliberately overrides a global one with the same keys (or a
+						// global chord) inside its scope. But a global binding that is a strict prefix of a
+						// scoped chord fires first wherever the scoped binding is active (exact matches win
+						// over pending chords), so the scoped chord can never complete.
+						global, scoped, gs, ss, gi, si := a, b, sa, sb, i, j
+						if a.binding.Scope != "" {
+							global, scoped, gs, ss, gi, si = b, a, sb, sa, j, i
+						}
+						if len(gs) < len(ss) && ss.HasPrefix(gs) {
+							shortID, longID := bindingLabel(global.binding, gi), bindingLabel(scoped.binding, si)
+							conflicts = append(conflicts, Conflict{
+								Kind:          ConflictPrefixShadow,
+								FirstID:       shortID,
+								SecondID:      longID,
+								Sequence:      gs.Canonical(),
+								OtherSequence: ss.Canonical(),
+								Mode:          overlapMode,
+								Scope:         scoped.binding.Scope,
+								Message: fmt.Sprintf("keymap conflict: global %q (%s) shadows chord %q (%s) (mode=%q scope=%q)",
+									gs.Display(), shortID, ss.Display(), longID, overlapMode, scoped.binding.Scope),
+							})
+						}
+						continue
+					}
 					if sa.Equal(sb) {
 						// Allow a prioritized conditional override (one has When + distinct Priority).
 						if (a.binding.When != nil || b.binding.When != nil) && a.binding.Priority != b.binding.Priority {

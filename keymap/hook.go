@@ -2,7 +2,6 @@ package keymap
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -366,9 +365,6 @@ func helpModalComponent(c *matrix.Ctx, p HelpModalProps) matrix.Node {
 	if len(sections) == 0 {
 		sections = append(sections, matrix.Text("No active shortcuts in current context.", style.Style{FG: th.TextMuted}))
 	}
-
-	// Ensure deterministic rendering order even if categories overlap.
-	_ = slices.Clip(sections)
 
 	return ui.Modal(
 		ui.ModalProps{

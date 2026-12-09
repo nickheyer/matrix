@@ -53,9 +53,21 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 
 	open, setOpen := matrix.UseState(c, false)
 	query, setQuery := matrix.UseState(c, "")
-	idx, setIdx := matrix.UseState(c, 0)
-	scrollTop, setScrollTop := matrix.UseState(c, 0)
+	lw, setWin := matrix.UseStateFunc(c, listWindow{})
+	idx, scrollTop := lw.sel, lw.top
+	setIdx := func(i int) { setWin(func(w listWindow) listWindow { w.sel = i; return w }) }
+	setScrollTop := func(t int) { setWin(func(w listWindow) listWindow { w.top = t; return w }) }
 	onMeasure, anchor := matrix.UseMeasure(c)
+
+	// Collapse when keyboard focus leaves the combobox (Tab / programmatic focus moves), like a
+	// WAI-ARIA combobox; clicks inside the dropdown never move focus.
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		if !focus.Focused && open {
+			setOpen(false)
+			setQuery("")
+		}
+		return nil
+	}, focus.Focused)
 
 	maxVisible := p.MaxVisible
 	if maxVisible <= 0 {
@@ -91,7 +103,7 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 			out[i] = s.opt
 		}
 		return out
-	}, query, len(p.Options))
+	}, query, sliceIdentity(p.Options), len(p.Options))
 
 	visibleCount := min(maxVisible, len(filtered))
 	maxScroll := max(0, len(filtered)-maxVisible)
@@ -105,17 +117,14 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 		scrollTop = 0
 	}
 
-	moveIdx := func(next int) {
+	// Relative highlight moves compose functionally (several wheel notches / key repeats can be
+	// handled before the next render).
+	moveBy := func(delta int) {
 		if len(filtered) == 0 {
 			return
 		}
-		next = max(0, min(len(filtered)-1, next))
-		setIdx(next)
-		if next < scrollTop {
-			setScrollTop(next)
-		} else if visibleCount > 0 && next >= scrollTop+visibleCount {
-			setScrollTop(next - visibleCount + 1)
-		}
+		n := len(filtered)
+		setWin(func(w listWindow) listWindow { return w.moveBy(delta, n, visibleCount) })
 	}
 
 	toggleMulti := func(val string) {
@@ -189,21 +198,21 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 				setIdx(0)
 				setScrollTop(0)
 			} else {
-				moveIdx(idx + 1)
+				moveBy(1)
 			}
 		case ev.Key == term.KeyUp:
 			ev.StopPropagation()
 			if !open {
 				setOpen(true)
 			} else {
-				moveIdx(idx - 1)
+				moveBy(-1)
 			}
 		case ev.Key == term.KeyPageDown && open:
 			ev.StopPropagation()
-			moveIdx(idx + maxVisible)
+			moveBy(maxVisible)
 		case ev.Key == term.KeyPageUp && open:
 			ev.StopPropagation()
-			moveIdx(idx - maxVisible)
+			moveBy(-maxVisible)
 		case ev.Key == term.KeyEnter:
 			ev.StopPropagation()
 			if !open {
@@ -214,8 +223,8 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 		case ev.Key == term.KeyBackspace:
 			ev.StopPropagation()
 			if query != "" {
-				r := []rune(query)
-				setQuery(string(r[:len(r)-1]))
+				segs := segmentClusters(query)
+				setQuery(query[:segs.off[segs.count()-1]])
 				setIdx(0)
 				setScrollTop(0)
 			} else if p.Multi && len(p.Values) > 0 && p.OnChangeMulti != nil {
@@ -240,17 +249,6 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 			setScrollTop(0)
 		}
 	}
-
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
-		if !open {
-			return
-		}
-		if ev.Key == term.KeyEscape {
-			ev.StopPropagation()
-			setOpen(false)
-			setQuery("")
-		}
-	})
 
 	// Build display string for trigger box.
 	displayText := ""
@@ -314,11 +312,26 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 	st.JustifyContent = style.JustifySpaceBetween
 	st.NoShrink = true
 
+	// Show the tail of a query longer than the field (like a scrolled text input) so the caret
+	// stays inside the trigger, right after the last typed character.
+	caretX := term.StringWidth(query)
+	if query != "" && anchor.W > 0 {
+		availW := max(1, anchor.W-st.BorderInsets().Horizontal()-st.Padding.Horizontal()-1) // minus caret glyph
+		segs := segmentClusters(query)
+		n := segs.count()
+		start := 0
+		for start < n && segs.col[n]-segs.col[start] > availW-1 {
+			start++
+		}
+		displayText = query[segs.off[start]:]
+		caretX = segs.col[n] - segs.col[start]
+	}
+
 	var cursorReq matrix.CursorRequest
 	if focus.Focused && open {
 		cursorReq = matrix.CursorRequest{
 			Active: true,
-			X:      term.StringWidth(query),
+			X:      caretX,
 			Y:      0,
 			Shape:  term.CursorBar,
 		}
@@ -399,11 +412,8 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 					NoShrink:       true,
 				},
 				Handlers: matrix.EventHandlers{
-					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
-						if !opt.Disabled && idx != optIdx {
-							setIdx(optIdx)
-						}
-					},
+					// Highlight follows real pointer motion only: an enter caused by the list
+					// scrolling under a still pointer (wheel) must not fight the wheel.
 					OnMouseMove: func(_ *matrix.SyntheticMouseEvent) {
 						if !opt.Disabled && idx != optIdx {
 							setIdx(optIdx)
@@ -457,6 +467,14 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 
 	dropdown := matrix.Portal(
 		matrix.PortalProps{ZIndex: 650},
+		// Subscribed only while open so a dropdown inside another overlay gets Escape first.
+		overlayKeys(func(ev *matrix.SyntheticKeyEvent) {
+			if ev.Key == term.KeyEscape {
+				ev.StopPropagation()
+				setOpen(false)
+				setQuery("")
+			}
+		}),
 		matrix.Box(
 			matrix.HostProps{
 				Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)},
@@ -490,9 +508,9 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 							ev.StopPropagation()
 							switch ev.Action {
 							case term.MouseWheelUp:
-								moveIdx(idx - 1)
+								moveBy(-1)
 							case term.MouseWheelDown:
-								moveIdx(idx + 1)
+								moveBy(1)
 							}
 						},
 					},
@@ -507,4 +525,14 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 	)
 
 	return matrix.Fragment(trigger, dropdown)
+}
+
+// sliceIdentity returns a comparable identity for s's backing array, so memoized derivations
+// recompute whenever the caller passes a different slice (React referential-equality deps),
+// not only when its length changes.
+func sliceIdentity[T any](s []T) *T {
+	if len(s) == 0 {
+		return nil
+	}
+	return &s[0]
 }

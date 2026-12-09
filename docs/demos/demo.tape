@@ -1,7 +1,7 @@
 # Matrix Unified Showcase — VHS Demo Tape
 # Render with: vhs docs/demos/demo.tape
 
-Output docs/demos/demo.gif
+Output docs/demos/demo.webm
 
 Set Shell "bash"
 Set FontSize 14

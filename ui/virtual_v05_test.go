@@ -197,7 +197,7 @@ func TestVirtualTableProResizeReorderPinningAndInlineEdit(t *testing.T) {
 		t.Fatalf("expected region moved before name, got order %v", reordered)
 	}
 
-	// 4. Inline cell editing: move to row 1, focus 'name' column (now col idx 2: id=0, region=1, name=2), press F2, type "!", Enter!
+	// 4. Inline cell editing: move to row 1, focus 'name' column (now col idx 2: id=0, region=1, name=2), press F2, type "-pro", Enter!
 	h.SendKey(term.KeyEvent{Key: term.KeyDown})
 	// Active col was 0; press Right twice to land on 'name' (index 2).
 	h.SendKey(term.KeyEvent{Key: term.KeyRight})
@@ -211,5 +211,42 @@ func TestVirtualTableProResizeReorderPinningAndInlineEdit(t *testing.T) {
 	}
 	if !strings.Contains(h.ScreenText(), "beta-pro") {
 		t.Fatalf("expected updated inline cell text 'beta-pro':\n%s", h.ScreenText())
+	}
+}
+
+// PageUp in a variable-height list moves by the rows that fit in a viewport above the
+// selection; counting the (shorter) rows below it instead skips whole pages of tall rows.
+func TestVariableHeightVirtualListPageUpMovesOnePage(t *testing.T) {
+	sel := 0
+	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		s, setSel := matrix.UseState(c, 12)
+		sel = s
+		return ui.VirtualList(ui.VirtualListProps{
+			ItemCount: 100,
+			RowHeightAt: func(i int) int {
+				if i < 10 {
+					return 5
+				}
+				return 1
+			},
+			Selected:  s,
+			AutoFocus: true,
+			OnSelect:  setSel,
+			Style:     style.Style{Width: style.Cells(30), Height: style.Cells(10)},
+			RenderRow: func(i int, _ bool) matrix.Node { return matrix.Text(fmt.Sprintf("row %d", i)) },
+		})
+	}, 40, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	// Row 12 starts at offset 52; one viewport (10 cells) up is offset 42, inside row 8 (40..44).
+	h.Press(term.KeyPageUp)
+	if sel != 8 {
+		t.Fatalf("PageUp from row 12 over 5-cell rows in a 10-cell viewport selected row %d, want 8", sel)
+	}
+	h.Press(term.KeyPageDown) // offset 40 + 10 = 50: row 10
+	if sel != 10 {
+		t.Fatalf("PageDown from row 8 selected row %d, want 10", sel)
 	}
 }

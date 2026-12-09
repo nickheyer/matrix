@@ -47,6 +47,7 @@ func TestUIImageFitModesAndPixelCanvas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("testutil.New failed: %v", err)
 	}
+	defer h.Close()
 
 	buf := h.Engine().ScreenBuffer()
 	// Top row (y=0) of FitContain box should be letterbox BG (10,10,20), middle row (y=5) red!
@@ -92,6 +93,7 @@ func TestUIImagePortalOcclusionDemotesNativeKittyToHalfBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("testutil.New failed: %v", err)
 	}
+	defer h.Close()
 
 	// Enable Kitty Graphics capability and trigger a clean redraw.
 	caps := h.Terminal().Capabilities()
@@ -100,34 +102,68 @@ func TestUIImagePortalOcclusionDemotesNativeKittyToHalfBlock(t *testing.T) {
 	h.Terminal().ResetOutput()
 	h.Resize(60, 20)
 
-	// 1. Modal closed: image renders via native Kitty Graphics Protocol!
-	if out := h.Terminal().Output(); !strings.Contains(out, "\x1b_Ga=T,f=32") {
-		t.Fatalf("expected native Kitty Graphics placement when modal is closed, output len=%d", len(out))
+	// Mirror the stream into kitty- and Konsole-dialect terminal models: after every frame both
+	// must show exactly the placements the renderer painted.
+	sims := []*testutil.KittySim{
+		testutil.NewKittySim(testutil.KittyDialectKitty),
+		testutil.NewKittySim(testutil.KittyDialectKonsole),
+	}
+	sync := func(phase string) string {
+		t.Helper()
+		out := h.Terminal().Output()
+		h.Terminal().ResetOutput()
+		for _, sim := range sims {
+			sim.Consume(t, phase, out)
+			if err := sim.CheckPlacements(h.Engine().ScreenBuffer().Images); err != nil {
+				t.Fatalf("[%s/%s] terminal placements diverged: %v", sim.Dialect, phase, err)
+			}
+		}
+		return out
 	}
 
-	// 2. Open modal over image: native Kitty placement must be deleted & demoted to HalfBlock
-	//    so the modal backdrop + card composite cleanly on top!
-	h.Terminal().ResetOutput()
+	// 1. Modal closed: image renders via native Kitty Graphics Protocol (one upload, one placement)!
+	out := sync("closed")
+	if !strings.Contains(out, "\x1b_Ga=t,f=32") || strings.Count(out, "\x1b_Ga=p,i=") != 1 {
+		t.Fatalf("expected native Kitty Graphics upload + placement when modal is closed, output len=%d", len(out))
+	}
+
+	// 2. Open modal partially overlapping image: the full placement is replaced by cropped
+	//    backdrop-tinted sub-placements around the Modal card (non-occluded regions stay native).
 	setModal(true)
 	h.Engine().FlushSync()
 
-	out := h.Terminal().Output()
+	out = sync("open")
 	if !strings.Contains(out, "\x1b_Ga=d,d=i,") {
-		t.Fatalf("expected Kitty image to be deleted when occluded by Modal Portal")
+		t.Fatalf("expected original Kitty placement to be deleted when clipped by Modal Portal")
 	}
-	if strings.Contains(out, "\x1b_Ga=T") {
-		t.Fatalf("occluded Kitty image must not be emitted on top of Modal Portal")
+	if !strings.Contains(out, "\x1b_Ga=p,i=") || !strings.Contains(out, ",x=") {
+		t.Fatalf("expected non-occluded image sub-regions outside Modal card to remain native cropped Kitty placements")
+	}
+	if strings.Count(out, "\x1b_Ga=t,") != 1 {
+		t.Fatalf("expected exactly one upload (the shared backdrop-tinted variant), got %d", strings.Count(out, "\x1b_Ga=t,"))
 	}
 	if !strings.Contains(h.ScreenText(), "Modal on top") {
-		t.Fatalf("expected Modal text visible over demoted image:\n%s", h.ScreenText())
+		t.Fatalf("expected Modal text visible over occluded image region:\n%s", h.ScreenText())
 	}
 
-	// 3. Close modal: native Kitty placement returns automatically!
-	h.Terminal().ResetOutput()
+	// 3. Close modal: native Kitty placement returns from the terminal's image store, no re-upload!
 	setModal(false)
 	h.Engine().FlushSync()
-	if out := h.Terminal().Output(); !strings.Contains(out, "\x1b_Ga=T,f=32") {
-		t.Fatalf("expected native Kitty placement to restore after Modal closed")
+	out = sync("closed_again")
+	if !strings.Contains(out, "\x1b_Ga=p,i=") || strings.Contains(out, "\x1b_Ga=t,") {
+		t.Fatalf("expected native Kitty placement to restore after Modal closed without re-uploading")
+	}
+
+	// 4. Re-open: the tinted variant is still stored too, so the whole transition is upload-free.
+	setModal(true)
+	h.Engine().FlushSync()
+	if out = sync("reopen"); strings.Contains(out, "\x1b_Ga=t,") {
+		t.Fatalf("expected re-opening the Modal to reuse the stored tinted image")
+	}
+	for _, sim := range sims {
+		if sim.Stats.DeleteAlls != 0 {
+			t.Fatalf("[%s] unexpected delete-all in the stream", sim.Dialect)
+		}
 	}
 }
 
@@ -146,6 +182,7 @@ func TestUIImageSixelAutoSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("testutil.New failed: %v", err)
 	}
+	defer h.Close()
 	caps := term.Capabilities{
 		ColorProfile: style.ProfileTrueColor,
 		Sixel:        true,
@@ -183,6 +220,7 @@ func TestUIImageInteractiveHalfBlockDraftAndRefine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("testutil.New failed: %v", err)
 	}
+	defer h.Close()
 
 	// 1. Initial mount must render crisp full-resolution '▀' half-block cells.
 	if !strings.Contains(h.ScreenText(), "▀") {

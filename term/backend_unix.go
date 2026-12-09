@@ -3,10 +3,12 @@
 package term
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nickheyer/matrix/style"
 	"golang.org/x/sys/unix"
@@ -21,6 +23,7 @@ type UnixTerminal struct {
 	mu                 sync.Mutex
 	raw                bool
 	altScreen          bool
+	mouseEnabled       bool
 	kittyPushed        bool
 	schemeNotifyPushed bool
 	caps               Capabilities
@@ -32,7 +35,23 @@ type UnixTerminal struct {
 	wakeW              *os.File
 	readWG             sync.WaitGroup
 	closed             bool
+
+	// Output gate (see GateOutputOnSuspend). outMu serializes frame writes with the gate.
+	outMu sync.Mutex
+	gated bool // The consumer acknowledges resumes with ResumeOutput
+	held  bool // Writes are being discarded: suspended, or resumed and not yet acknowledged
+
+	// Inline rendering (no alternate screen): inline mirrors !altScreen for the write path,
+	// and inlineParked (guarded by outMu) records that a frame saved the cursor position of its
+	// block's last row, which suspend goes back to.
+	inline       atomic.Bool
+	inlineParked bool
 }
+
+// stopProcess stops the process on SIGTSTP (replaced by tests, which cannot stop themselves).
+var stopProcess atomic.Pointer[func()]
+
+var saveCursorBytes = []byte(SeqSaveCursor)
 
 // OpenDefault opens the active controlling TTY (stdin/stdout).
 func OpenDefault() (Terminal, error) {
@@ -62,6 +81,7 @@ func NewUnixTerminal(in, out *os.File) (*UnixTerminal, error) {
 func (t *UnixTerminal) SetAltScreen(enabled bool) {
 	t.mu.Lock()
 	t.altScreen = enabled
+	t.inline.Store(!enabled)
 	t.mu.Unlock()
 }
 
@@ -107,6 +127,8 @@ func (t *UnixTerminal) ApplyCapabilities(caps Capabilities) {
 	}
 }
 
+// EnterRaw switches the TTY into raw mode, configures terminal input protocols,
+// and starts signal handlers for resize and suspend/resume.
 func (t *UnixTerminal) EnterRaw() error {
 	t.mu.Lock()
 	if err := t.enterRawLocked(); err != nil {
@@ -155,8 +177,12 @@ func (t *UnixTerminal) enterRawLocked() error {
 		seq += SeqEnterAltScreen
 	}
 	seq += SeqHideCursor + SeqEnableBracketPaste + SeqEnableFocus
-	if t.caps.MouseSGR {
+	// Mouse reporting belongs to the alternate screen. An inline program does not know where
+	// on the screen its block is, so it could not map the reports to its cells - and capturing
+	// the mouse would take text selection and scrollback away from the terminal for nothing.
+	if t.caps.MouseSGR && t.altScreen {
 		seq += SeqEnableMouse
+		t.mouseEnabled = true
 	}
 	if t.caps.KittyKeyboard {
 		seq += SeqPushKittyKeyboard
@@ -177,6 +203,11 @@ func (t *UnixTerminal) restoreLocked() error {
 	t.raw = false
 
 	var seq string
+	if t.caps.SyncHold {
+		// The renderer may have left a synchronized update open ([DiffRenderer.SyncHold]); the
+		// shell must not inherit it on exit or suspend.
+		seq += SeqEndSyncOutput
+	}
 	if t.schemeNotifyPushed {
 		seq += SeqDisableColorSchemeNotify
 		t.schemeNotifyPushed = false
@@ -186,8 +217,9 @@ func (t *UnixTerminal) restoreLocked() error {
 		t.kittyPushed = false
 	}
 	seq += SeqDisableFocus + SeqDisableBracketPaste
-	if t.caps.MouseSGR {
+	if t.mouseEnabled {
 		seq += SeqDisableMouse
+		t.mouseEnabled = false
 	}
 	seq += SeqResetSGR + SeqShowCursor
 	if t.altScreen {
@@ -209,38 +241,75 @@ func (t *UnixTerminal) signalLoop() {
 		case sig := <-t.sigCh:
 			switch sig {
 			case unix.SIGWINCH:
-				t.emitCurrentSize()
+				t.emitCurrentSize(false)
 			case unix.SIGTSTP:
-				// Cleanly restore shell state before suspending process (Ctrl+Z).
-				t.mu.Lock()
-				_ = t.restoreLocked()
-				t.mu.Unlock()
-				_ = unix.Kill(os.Getpid(), unix.SIGSTOP)
+				t.suspend()
 			case unix.SIGCONT:
-				// Re-enter raw mode & trigger full redraw on shell `fg` resume.
-				t.mu.Lock()
-				_ = t.enterRawLocked()
-				t.mu.Unlock()
-				t.emitCurrentSize()
+				t.resume()
 			}
 		}
 	}
 }
 
-func (t *UnixTerminal) emitCurrentSize() {
+// suspend hands the terminal back to the shell and stops the process (SIGTSTP).
+func (t *UnixTerminal) suspend() {
+	// From here on the screen belongs to the shell: a frame that is still on its way must not
+	// land on it, neither before the process stops nor in the first moments after it
+	// continues, when the renderer does not know yet that everything it drew is gone.
+	t.outMu.Lock()
+	if t.gated {
+		t.held = true
+	}
+	parked := t.inlineParked
+	t.inlineParked = false
+	t.outMu.Unlock()
+	// Cleanly restore shell state before suspending process (Ctrl+Z).
+	t.mu.Lock()
+	if parked && !t.altScreen && t.raw {
+		// An inline frame may have left the cursor inside its block (a focused input shows it
+		// there). Every inline frame saves the block's last row; going back to it makes the
+		// shell's "Stopped" message start below the block instead of inside it.
+		_, _ = t.out.WriteString(SeqRestoreCursor)
+	}
+	_ = t.restoreLocked()
+	t.mu.Unlock()
+	if stop := stopProcess.Load(); stop != nil {
+		(*stop)()
+		return
+	}
+	_ = unix.Kill(os.Getpid(), unix.SIGSTOP)
+}
+
+// resume takes the terminal back after the shell continued the process (SIGCONT).
+func (t *UnixTerminal) resume() {
+	// Re-enter raw mode & trigger full redraw on shell `fg` resume.
+	t.mu.Lock()
+	_ = t.enterRawLocked()
+	t.mu.Unlock()
+	t.emitCurrentSize(true)
+}
+
+// GateOutputOnSuspend implements [OutputGate].
+func (t *UnixTerminal) GateOutputOnSuspend() {
+	t.outMu.Lock()
+	t.gated = true
+	t.outMu.Unlock()
+}
+
+// ResumeOutput implements [OutputGate].
+func (t *UnixTerminal) ResumeOutput() {
+	t.outMu.Lock()
+	t.held = false
+	t.outMu.Unlock()
+}
+
+func (t *UnixTerminal) emitCurrentSize(resumed bool) {
 	if w, h, err := t.Size(); err == nil {
-		select {
-		case t.resizeCh <- ResizeEvent{Width: w, Height: h}:
-		default:
-			select {
-			case <-t.resizeCh:
-			default:
-			}
-			t.resizeCh <- ResizeEvent{Width: w, Height: h}
-		}
+		sendLatestResize(t.resizeCh, ResizeEvent{Width: w, Height: h, Resumed: resumed})
 	}
 }
 
+// Restore resets terminal modes and restores the saved termios attributes.
 func (t *UnixTerminal) Restore() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -248,6 +317,7 @@ func (t *UnixTerminal) Restore() error {
 	return t.restoreLocked()
 }
 
+// Size queries the current terminal dimensions in cells and updates cell pixel metrics if available.
 func (t *UnixTerminal) Size() (int, int, error) {
 	ws, err := unix.IoctlGetWinsize(int(t.out.Fd()), unix.TIOCGWINSZ)
 	if err != nil {
@@ -269,6 +339,7 @@ func (t *UnixTerminal) Size() (int, int, error) {
 	return w, h, nil
 }
 
+// Read reads raw input bytes from the TTY until data arrives or Close interrupts polling.
 func (t *UnixTerminal) Read(p []byte) (int, error) {
 	t.mu.Lock()
 	if t.closed {
@@ -309,25 +380,40 @@ func (t *UnixTerminal) Read(p []byte) (int, error) {
 	}
 }
 
+// Write writes encoded terminal output bytes to the underlying TTY.
 func (t *UnixTerminal) Write(p []byte) (int, error) {
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
+	if t.held {
+		return len(p), nil
+	}
+	if t.inline.Load() && !t.inlineParked && bytes.Contains(p, saveCursorBytes) {
+		// The renderer saved a cursor position: from now on there is one to go back to on
+		// suspend (restoring without a save would send the cursor to the home position).
+		t.inlineParked = true
+	}
 	return t.out.Write(p)
 }
 
+// ResizeCh returns the channel receiving terminal resize events triggered by SIGWINCH or SIGCONT.
 func (t *UnixTerminal) ResizeCh() <-chan ResizeEvent {
 	return t.resizeCh
 }
 
+// ColorProfile returns the terminal's active [style.ColorProfile].
 func (t *UnixTerminal) ColorProfile() style.ColorProfile {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.caps.ColorProfile
 }
 
+// SetTitle updates the terminal window title via OSC 2.
 func (t *UnixTerminal) SetTitle(title string) error {
 	_, err := t.out.WriteString(FormatWindowTitle(title))
 	return err
 }
 
+// CopyClipboard copies text to the host clipboard via OSC 52 when supported.
 func (t *UnixTerminal) CopyClipboard(text string) error {
 	t.mu.Lock()
 	osc52 := t.caps.OSC52
@@ -339,6 +425,7 @@ func (t *UnixTerminal) CopyClipboard(text string) error {
 	return err
 }
 
+// Close shuts down the read poll loop and signal watcher and restores the TTY.
 func (t *UnixTerminal) Close() error {
 	t.mu.Lock()
 	var wakeR, wakeW *os.File

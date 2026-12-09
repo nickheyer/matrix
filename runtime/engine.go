@@ -24,14 +24,14 @@ type DevToolsServerFactory func(engine *Engine, addr string) (io.Closer, error)
 
 // Options configures the Matrix application runtime.
 type Options struct {
-	Terminal        term.Terminal
-	Clock           fiber.Clock // Optional deterministic clock (defaults to supervised real OS clock)
-	TargetFPS       int
-	TimeSlice       time.Duration
+	Terminal                term.Terminal
+	Clock                   fiber.Clock // Optional deterministic clock (defaults to supervised real OS clock)
+	TargetFPS               int
+	TimeSlice               time.Duration
 	Theme                   *style.Theme
-	AutoTheme               bool          // Automatically pick DarkTheme or LightTheme from OSC 11 / Mode 2031
-	DarkTheme               *style.Theme  // Theme used by AutoTheme on dark terminals (defaults to Theme or TokyoNight)
-	LightTheme              *style.Theme  // Theme used by AutoTheme on light terminals (defaults to GitHubLight)
+	AutoTheme               bool         // Automatically pick DarkTheme or LightTheme from OSC 11 / Mode 2031
+	DarkTheme               *style.Theme // Theme used by AutoTheme on dark terminals (defaults to Theme or TokyoNight)
+	LightTheme              *style.Theme // Theme used by AutoTheme on light terminals (defaults to GitHubLight)
 	Title                   string
 	SyncOutput              bool
 	Inline                  bool          // Render without entering the alternate screen buffer
@@ -44,7 +44,10 @@ type Options struct {
 	DevToolsSock            string // Optional Unix socket path for remote DevTools attach (defaults to $MATRIX_DEVTOOLS_SOCK)
 	DevToolsServerFactory   DevToolsServerFactory
 	DisableOverflowTooltips bool // Disable automatic hover popover revealing truncated text
-	Headless                bool
+	// DisableScrollRegions makes the renderer write scrolled rows in full instead of having the
+	// terminal move them (see term.DiffRenderer.NoScrollRegions).
+	DisableScrollRegions bool
+	Headless             bool
 }
 
 // DefaultOptions returns production-ready defaults (60fps VSync, 4ms concurrent slice, TokyoNight).
@@ -107,26 +110,38 @@ type Engine struct {
 	paintFlashing     bool
 	commitProfiling   bool
 	remoteDevTools    io.Closer
+	lastTreeSnap      *fiber.FiberSnapshot
+	treeSnapWanted    bool // FiberTreeSnapshot was called from outside the render loop (guarded by mu)
 	flashPrevCells    []term.Cell
 	flashPrevW        int
 	flashPrevH        int
 	highlightRect     *term.Rect
 	hoveredNode       *layout.Node
+	mouseShape        style.MouseShape // Pointer shape last sent to the terminal (render goroutine only)
 	capturedNode      *layout.Node
-	overflowTarget    *layout.Node // Render-goroutine owned
-	overflowPendingID uint64       // Guarded by mu
-	overflowReadyID   uint64       // Guarded by mu
+	hoverScratch      []*layout.Node // Render-goroutine owned
+	overflowTarget    *layout.Node   // Render-goroutine owned
+	overflowPendingID uint64         // Guarded by mu
+	overflowReadyID   uint64         // Guarded by mu
 	overflowStop      fiber.Cleanup
-	forceFull         bool
-	lastClipboard string
-	hasClipboard  bool
+	flushing          bool      // inside FlushSync: renders are not time-sliced (render goroutine only)
+	forceFull         bool      // the next frame repaints and rewrites the whole screen
+	needFrame         bool      // the next frame is painted although nothing was committed
+	work              frameWork // Render-goroutine owned: work done towards the next painted frame
+	gfxErrIDs         []uint32  // Terminal image ids named by graphics error replies (guarded by mu)
+	gfxHealDue        bool      // A debounced graphics heal became due (guarded by mu)
+	gfxHealArmed      bool      // Render-goroutine owned: a debounce timer is pending
+	gfxHealed         bool      // Render-goroutine owned: gfxHealAt is valid
+	gfxHealAt         time.Time // Render-goroutine owned: when the image store was last healed
+	lastClipboard     string
+	hasClipboard      bool
 
-	subSeq    atomic.Uint64
-	keySubs   []keySub
-	animSubs  []animSub
-	sizeSubs  []sizeSub
+	subSeq   atomic.Uint64
+	keySubs  []keySub
+	animSubs []animSub
+	sizeSubs []sizeSub
 
-	eventCh       chan term.Event
+	events        *eventQueue
 	wakeCh        chan struct{}
 	effectCh      chan struct{}
 	flushCh       chan []byte
@@ -138,9 +153,41 @@ type Engine struct {
 	quitOnce      sync.Once
 	quitCh        chan struct{}
 	workerWG      sync.WaitGroup
+	workerMu      sync.Mutex // Guards workersClosed and the WaitGroup's Add against shutdown's Wait
+	workersClosed bool
 	baseCtx       context.Context
 	cancel        context.CancelFunc
+
+	// loopActive is set while Run's render loop owns the Fiber and layout trees.
+	loopActive atomic.Bool
+	// runDone is closed when Run returns.
+	runDone     chan struct{}
+	runDoneOnce sync.Once
+	// abandoned is set once the emergency exit took the terminal away from a hung UI goroutine.
+	abandoned     atomic.Bool
+	emergencyOnce sync.Once
+	// Shutdown patience (see shutdown and armEmergencyExit).
+	workerGrace    time.Duration
+	unmountGrace   time.Duration
+	emergencyGrace time.Duration
+	// inputStallPatience is how long the input reader waits on a full event queue from which
+	// the render loop takes nothing before it treats the render loop as stuck (see inputLoop).
+	inputStallPatience time.Duration
 }
+
+const (
+	// defaultWorkerGrace is how long shutdown waits for background workers and the effect
+	// runner after cancelling their contexts.
+	defaultWorkerGrace = 250 * time.Millisecond
+	// defaultUnmountGrace is how long shutdown waits for effect cleanups to finish.
+	defaultUnmountGrace = time.Second
+	// defaultEmergencyGrace is how long a double Ctrl+C waits for a regular shutdown before
+	// taking the terminal back from a UI goroutine that is not responding.
+	defaultEmergencyGrace = 2 * time.Second
+	// defaultInputStallPatience is how long a full input queue may go untouched before input
+	// that does not fit is dropped instead of held back.
+	defaultInputStallPatience = 2 * time.Second
+)
 
 // NewEngine creates an Engine ready to Run (real TTY) or step deterministically (headless testing).
 func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, error) {
@@ -172,13 +219,13 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		}
 	}
 	if opts.Inline {
-		if altSetter, ok := t.(interface{ SetAltScreen(bool) }); ok {
+		if altSetter, ok := t.(term.AltScreenController); ok {
 			altSetter.SetAltScreen(false)
 		}
 	}
 
 	var initialCaps term.Capabilities
-	if capProvider, ok := t.(interface{ Capabilities() term.Capabilities }); ok {
+	if capProvider, ok := t.(term.CapabilityProvider); ok {
 		initialCaps = capProvider.Capabilities()
 	} else {
 		initialCaps = term.Capabilities{ColorProfile: t.ColorProfile()}
@@ -189,7 +236,7 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		w, h = 80, 24
 	}
 	// Re-read capabilities after Size() so Unix TIOCGWINSZ cell pixel sizes are reflected.
-	if capProvider, ok := t.(interface{ Capabilities() term.Capabilities }); ok {
+	if capProvider, ok := t.(term.CapabilityProvider); ok {
 		initialCaps = capProvider.Capabilities()
 	}
 
@@ -213,12 +260,19 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		caps:     initialCaps,
 		metrics:  &Metrics{},
 		rootFn:   rootFn,
-		eventCh:  make(chan term.Event, 512),
+		events:   newEventQueue(),
 		wakeCh:   make(chan struct{}, 1),
 		effectCh: make(chan struct{}, 1),
 		quitCh:   make(chan struct{}),
 		baseCtx:  ctx,
 		cancel:   cancel,
+		runDone:  make(chan struct{}),
+
+		workerGrace:    defaultWorkerGrace,
+		unmountGrace:   defaultUnmountGrace,
+		emergencyGrace: defaultEmergencyGrace,
+
+		inputStallPatience: defaultInputStallPatience,
 	}
 	if opts.Clock != nil {
 		e.clock = opts.Clock
@@ -227,8 +281,14 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 	}
 
 	e.renderer = term.NewDiffRenderer(w, h, initialCaps.ColorProfile)
+	e.renderer.Inline = opts.Inline
+	e.renderer.NoScrollRegions = opts.DisableScrollRegions
 	e.renderer.SyncOutput = opts.SyncOutput && initialCaps.SyncOutput
+	e.renderer.SyncHold = initialCaps.SyncHold
+	e.renderer.Now = e.clock.Now
 
+	// Components using UseFocus subscribe to focus changes and re-render on their own. The
+	// root refresh keeps code that reads ActiveFocusID during render up to date as well.
 	e.focus = NewFocusManager(func() {
 		e.scheduleRootRefresh(fiber.SyncLane)
 	})
@@ -244,7 +304,7 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 		e.wake()
 	}
 	e.reconciler.ShouldYield = func() bool {
-		return len(e.eventCh) > 0
+		return e.events.pending() > 0
 	}
 
 	// Mount root wrapper (provides ThemeContext + ErrorBoundary + optional DevTools Portal).
@@ -276,8 +336,41 @@ func rootShellComponent(c *fiber.Ctx, e *Engine) vdom.Node {
 	return vdom.Provider(fiber.ThemeContext, th, children...)
 }
 
+// RunContext starts the multi-goroutine terminal application and blocks until Quit
+// or until ctx is cancelled.
+func (e *Engine) RunContext(ctx context.Context) error {
+	if ctx == nil {
+		return e.Run()
+	}
+	if err := ctx.Err(); err != nil {
+		e.Quit()
+		_ = e.term.Close()
+		return err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			e.Quit()
+		case <-done:
+		}
+	}()
+	err := e.Run()
+	if err == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 // Run starts the full multi-goroutine terminal application and blocks until Quit.
 func (e *Engine) Run() error {
+	defer e.runDoneOnce.Do(func() { close(e.runDone) })
+	e.loopActive.Store(true)
+	defer e.loopActive.Store(false)
+	if gate, ok := e.term.(term.OutputGate); ok && !e.opts.Headless {
+		gate.GateOutputOnSuspend()
+	}
 	if !e.opts.Headless {
 		if err := e.term.EnterRaw(); err != nil {
 			return err
@@ -335,11 +428,7 @@ func (e *Engine) Run() error {
 
 	// Replay any user input received during the brief startup probe window.
 	if len(earlyEvents) > 0 {
-		e.reconciler.RunWithUrgentLane(func() {
-			for _, ev := range earlyEvents {
-				e.handleEvent(ev)
-			}
-		})
+		e.processEvents(earlyEvents)
 		e.Step(0)
 	}
 
@@ -377,6 +466,11 @@ func (e *Engine) Run() error {
 		}
 	}
 
+	// backgroundCommitted is set once the loop has committed low-priority work ahead of the
+	// frame tick, and cleared by the next tick or input: background commits are paced to the
+	// frame rate just like everything else that paints.
+	backgroundCommitted := false
+
 	for {
 		active := e.hasPendingActivity()
 		if active {
@@ -386,6 +480,25 @@ func (e *Engine) Run() error {
 			stopTicker()
 		}
 
+		// Work ahead: a concurrent render that ran out of its time slice, or transition / idle /
+		// hidden-Activity work that is waiting, uses the time until the next frame tick instead
+		// of sleeping through it. Each slice still yields the moment input arrives, and a due
+		// tick, queued input or shutdown always goes first.
+		if e.canWorkAhead(backgroundCommitted) && len(tickCh) == 0 {
+			select {
+			case <-e.quitCh:
+				e.shutdown()
+				return nil
+			default:
+			}
+			if flushed, flushDur := e.stepFrame(0); flushed {
+				lastFrameDone = time.Now()
+				lastFlushDur = flushDur
+				backgroundCommitted = true
+			}
+			continue
+		}
+
 		select {
 		case <-e.quitCh:
 			e.shutdown()
@@ -393,7 +506,7 @@ func (e *Engine) Run() error {
 
 		case <-e.flushDoneCh:
 			// PTY finished draining the in-flight frame; immediately paint any coalesced pending work!
-			e.drainAllQueuedEvents()
+			e.processQueuedEvents(frameInterval)
 			if e.hasPendingActivity() {
 				now := time.Now()
 				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
@@ -404,8 +517,9 @@ func (e *Engine) Run() error {
 				lastTick = now
 			}
 
-		case ev := <-e.eventCh:
-			urgent := e.processEventBurst(ev)
+		case <-e.events.ready:
+			backgroundCommitted = false
+			urgent := e.processQueuedEvents(frameInterval)
 			// Discrete input (keys, clicks, releases, wheels, resizes) renders immediately for
 			// 0ms input-to-photon latency. Pure continuous motion (MouseMove/MouseDrag) waits
 			// while a PTY write is in flight or inside frameInterval, coalescing cleanly.
@@ -432,12 +546,13 @@ func (e *Engine) Run() error {
 			}
 
 		case now := <-tickCh:
+			backgroundCommitted = false
 			if e.flushInFlight.Load() > 0 {
 				continue
 			}
 			dt := now.Sub(lastTick)
 			lastTick = now
-			e.drainAllQueuedEvents()
+			e.processQueuedEvents(frameInterval)
 			if flushed, flushDur := e.stepFrame(dt); flushed {
 				lastFrameDone = time.Now()
 				lastFlushDur = flushDur
@@ -447,6 +562,18 @@ func (e *Engine) Run() error {
 			}
 		}
 	}
+}
+
+// canWorkAhead reports whether the render loop should keep reconciling right now instead of
+// waiting for the next frame tick.
+func (e *Engine) canWorkAhead(backgroundCommitted bool) bool {
+	if e.flushInFlight.Load() > 0 || e.events.pending() > 0 {
+		return false
+	}
+	if e.reconciler.HasYieldedWork() {
+		return true
+	}
+	return !backgroundCommitted && e.reconciler.HasOnlyBackgroundWork()
 }
 
 func (e *Engine) startFlusher() {
@@ -460,9 +587,11 @@ func (e *Engine) startFlusher() {
 	go func() {
 		defer e.flushWG.Done()
 		for b := range e.flushCh {
-			e.termWriteMu.Lock()
-			_, _ = e.term.Write(b)
-			e.termWriteMu.Unlock()
+			if !e.abandoned.Load() {
+				e.termWriteMu.Lock()
+				_, _ = e.term.Write(b)
+				e.termWriteMu.Unlock()
+			}
 
 			if cap(b) <= 2<<20 {
 				select {
@@ -494,15 +623,68 @@ func (e *Engine) shutdown() {
 		e.flushWG.Wait()
 		e.flushCh = nil
 	}
-	if !e.opts.Headless {
+	if !e.opts.Headless && !e.abandoned.Load() {
+		e.setMouseShape(style.MouseShapeAuto) // the shell gets the terminal's own pointer back
 		e.termWriteMu.Lock()
 		_ = e.renderer.ClearGraphics(e.term)
 		e.termWriteMu.Unlock()
 	}
 	e.cancel()
-	e.reconciler.Unmount()
+	// The user gets the terminal back before any more user code runs: modes reset, alternate
+	// screen left. The transport itself stays open until the cleanups below have run, so that
+	// a cleanup can still put the window title back or set the clipboard - also over SSH or a
+	// WebSocket, where closing the terminal ends the session.
+	if !e.opts.Headless && !e.abandoned.Load() {
+		_ = e.term.Restore()
+	}
+
+	// From here on only user code is left: background workers and the effect runner (their
+	// contexts are cancelled), then effect cleanups. All of it gets a fair chance to finish,
+	// but none of it may keep the application from exiting - a task that ignores its context
+	// or a cleanup that blocks is abandoned once its grace period is over.
+	e.workerMu.Lock()
+	e.workersClosed = true
+	e.workerMu.Unlock()
+	waitBounded(e.workerGrace, e.workerWG.Wait)
+	waitBounded(e.unmountGrace, e.reconciler.Unmount)
 	_ = e.term.Close()
-	e.workerWG.Wait()
+}
+
+// waitBounded runs fn and returns when it finishes or after grace, whichever comes first.
+func waitBounded(grace time.Duration, fn func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+// armEmergencyExit backs the double Ctrl+C escape hatch. Quit only helps while the UI goroutine
+// still reaches its event loop; if it is stuck inside user code it never will. So once the
+// regular shutdown has had its chance, the terminal is closed and restored from here: the
+// user gets a working terminal back (and, on a local TTY, Ctrl+C that interrupts the process
+// again) no matter what the application is doing.
+func (e *Engine) armEmergencyExit() {
+	e.emergencyOnce.Do(func() {
+		go func() {
+			timer := time.NewTimer(e.emergencyGrace)
+			defer timer.Stop()
+			select {
+			case <-e.runDone:
+				return
+			case <-timer.C:
+			}
+			e.abandoned.Store(true)
+			_ = e.term.Close()
+			_ = e.term.Restore()
+		}()
+	})
 }
 
 // Step advances one deterministic frame cycle: animations -> fiber reconcile -> layout -> paint -> diff flush.
@@ -511,8 +693,124 @@ func (e *Engine) Step(dt time.Duration) {
 	_, _ = e.stepFrame(dt)
 }
 
+// frameWork accumulates the reconcile and layout work done towards the next painted frame.
+// A frame usually consists of one reconcile and one layout pass, but state set while laying out
+// and discrete input events that arrive together each add a commit of their own before
+// anything is painted.
+type frameWork struct {
+	committed bool
+	rec       fiber.RenderStats
+	layout    layout.Stats
+	layoutDur time.Duration
+}
+
+// reconcile runs one reconciliation step and folds its result into the frame being prepared.
+func (e *Engine) reconcile() bool {
+	e.ensureTreeSnapshot()
+	slice := e.opts.TimeSlice
+	if e.flushing {
+		slice = 0 // render to completion, however long the machine takes
+	}
+	committed, _ := e.reconciler.PerformWork(slice)
+	st := e.reconciler.LastStats()
+	w := &e.work
+	if !w.committed {
+		// Nothing committed for this frame yet: these are the stats to report so far.
+		w.rec = st
+	} else if committed {
+		w.rec.RenderDuration += st.RenderDuration
+		w.rec.CommitDuration += st.CommitDuration
+		w.rec.UnitsProcessed += st.UnitsProcessed
+		w.rec.FibersBailed += st.FibersBailed
+		w.rec.Lanes |= st.Lanes
+		w.rec.SlowComponents = append(w.rec.SlowComponents, st.SlowComponents...)
+	}
+	w.committed = w.committed || committed
+	if committed && e.focus.needsRepair() {
+		e.focus.repair(e.reconciler.Container(), e.reconciler.Portals())
+	}
+	return committed
+}
+
+// layoutFrame brings layout up to date with the committed tree (with O(1) dirty-subtree cache!).
+//
+// A measurement reported while laying out (HostProps.OnLayout, UseMeasure) belongs to THIS
+// frame: state it sets is committed and laid out again before anything is painted, so a
+// component that positions itself from its measured size never shows one frame of its
+// unmeasured layout first. The pass count is bounded; a layout that keeps changing its own
+// measurements simply continues on the next frame.
+func (e *Engine) layoutFrame() {
+	layoutStart := time.Now()
+	e.mu.Lock()
+	w, h := e.width, e.height
+	e.mu.Unlock()
+	container := e.reconciler.Container()
+	runLayout := func() {
+		container.Style.Width = style.Cells(w)
+		container.Style.Height = style.Cells(h)
+		ls := layout.ComputeLayout(container, w, h)
+		e.work.layout.NodesVisited += ls.NodesVisited
+		e.work.layout.NodesSkipped += ls.NodesSkipped
+		overlayH := h
+		if e.opts.Inline {
+			overlayH = e.fitInlineBlock(container, h)
+		}
+		for _, p := range e.reconciler.Portals() {
+			ps := layout.ComputePortalLayout(p, w, overlayH)
+			e.work.layout.NodesVisited += ps.NodesVisited
+			e.work.layout.NodesSkipped += ps.NodesSkipped
+		}
+	}
+	e.reconciler.RunWithUrgentLane(runLayout)
+	for pass := 0; pass < maxLayoutPasses && e.reconciler.HasPendingUrgentWork(); pass++ {
+		if !e.reconcile() {
+			break
+		}
+		e.reconciler.RunWithUrgentLane(runLayout)
+	}
+	e.work.layoutDur += time.Since(layoutStart)
+}
+
+// fitInlineBlock sizes the inline block to the content that was just laid out: it is as tall
+// as the application's root content (at least one row, at most the terminal), so an inline
+// program occupies only the lines it needs below the prompt and grows or shrinks with its
+// content. It returns the block height, which is also the viewport overlays are laid out in.
+func (e *Engine) fitInlineBlock(container *layout.Node, maxRows int) int {
+	rows := 0
+	for _, ch := range container.Children {
+		if bottom := ch.Rect.Y + ch.Rect.H; bottom > rows {
+			rows = bottom
+		}
+	}
+	rows = max(1, min(rows, maxRows))
+	e.renderer.SetInlineHeight(rows)
+	return rows
+}
+
+// flushDiscreteUpdates commits the urgent updates of the input event that was just dispatched
+// and lays the result out, without painting. Input events that arrive together (fast typing,
+// key repeat during a slow frame, a paste on a terminal without bracketed paste) are still
+// handled one at a time: every handler runs against the state, the event handlers and the
+// geometry its predecessor left behind, never against a render from before it. The frame is
+// painted once, after the whole batch.
+func (e *Engine) flushDiscreteUpdates() {
+	if !e.reconciler.HasPendingUrgentWork() {
+		return
+	}
+	if e.reconcile() {
+		e.layoutFrame()
+		if e.opts.Headless {
+			e.reconciler.FlushPassiveEffects()
+		}
+	}
+}
+
 func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration) {
 	frameStart := time.Now()
+
+	// Act on graphics error replies before painting: a lost terminal image store is re-uploaded
+	// by this very frame.
+	e.healGraphics()
 
 	// Step active animations (UseSpring, etc.).
 	if dt > 0 {
@@ -520,36 +818,33 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 	}
 
 	// Reconcile Fiber tree (synchronous for urgent lanes, time-sliced for transitions).
-	committed, _ := e.reconciler.PerformWork(e.opts.TimeSlice)
-	recStats := e.reconciler.LastStats()
+	e.reconcile()
 
 	e.mu.Lock()
 	forceFull := e.forceFull
-	e.forceFull = false
-	w, h := e.width, e.height
+	needFrame := e.needFrame
+	e.forceFull, e.needFrame = false, false
 	th := e.theme
 	hl := e.highlightRect
 	paintFlashing := e.paintFlashing
-	recordCommit := committed && (e.devToolsOpen || e.commitProfiling || e.remoteDevTools != nil)
+	captureSnap := e.devToolsOpen || e.commitProfiling || e.remoteDevTools != nil
 	e.mu.Unlock()
 
-	if !committed && !forceFull {
+	if !e.work.committed && !forceFull && !needFrame {
 		return false, 0
 	}
 
-	// Layout pass (with O(1) dirty-subtree cache!).
-	layoutStart := time.Now()
+	e.layoutFrame()
+
+	work := e.work
+	e.work = frameWork{}
+	committed := work.committed
+	recStats := work.rec
+	layoutStats := work.layout
+	layoutDur := work.layoutDur
+	recordCommit := committed && captureSnap
 	container := e.reconciler.Container()
-	container.Style.Width = style.Cells(w)
-	container.Style.Height = style.Cells(h)
-	layoutStats := layout.ComputeLayout(container, w, h)
 	portals := e.reconciler.Portals()
-	for _, p := range portals {
-		ps := layout.ComputePortalLayout(p, w, h)
-		layoutStats.NodesVisited += ps.NodesVisited
-		layoutStats.NodesSkipped += ps.NodesSkipped
-	}
-	layoutDur := time.Since(layoutStart)
 
 	// Paint pass into back CellBuffer (exposing active Caps for unified Canvas graphics).
 	paintStart := time.Now()
@@ -557,8 +852,11 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 		e.renderer.Back.ExternalDirty = true
 	}
 	e.renderer.Back.Caps = e.Capabilities()
+	// A full-screen application paints the theme's canvas behind everything. An inline block
+	// sits in the user's own terminal, between their other output: it keeps the terminal's
+	// background unless the application gives its content one.
 	baseBG := style.Default
-	if th != nil && th.Canvas.IsSet() {
+	if th != nil && th.Canvas.IsSet() && !e.opts.Inline {
 		baseBG = th.Canvas
 	}
 	paintRes := layout.Paint(container, portals, e.renderer.Back, baseBG, hl)
@@ -569,8 +867,9 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 		if readyID != 0 && e.overflowTarget != nil && e.overflowTarget.ID == readyID {
 			if e.overflowTarget.Truncated && e.overflowTarget.Text != "" && !e.overflowTarget.Rect.Empty() &&
 				isNodeMounted(container, portals, e.overflowTarget) {
-				layout.PaintOverflowTooltip(e.renderer.Back, e.overflowTarget.Rect, e.overflowTarget.Text, th)
-				e.renderer.Back.ExternalDirty = true
+				// The tooltip is drawn over the finished frame; it tells the buffer which cells
+				// it covers, and the next frame repaints those.
+				layout.PaintOverflowTooltip(e.renderer.Back, e.overflowTarget.Rect, e.overflowTarget.DisplayText(), th)
 			} else {
 				e.clearOverflowTooltip()
 			}
@@ -618,6 +917,8 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 		Diff:          diffStats.DiffDuration,
 		CellsChanged:  diffStats.CellsChanged,
 		TotalCells:    diffStats.TotalCells,
+		CellsPainted:  paintRes.CellsPainted,
+		RowsScrolled:  diffStats.RowsScrolled,
 		BytesWritten:  diffStats.BytesWritten,
 		LayoutVisited: layoutStats.NodesVisited,
 		LayoutSkipped: layoutStats.NodesSkipped,
@@ -626,19 +927,30 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 		Interrupted:   recStats.Interrupted,
 	}, recStats.SlowComponents)
 
-	if recordCommit {
-		if flameRoot, appRendered := BuildFlameTree(e.reconciler.Snapshot()); flameRoot != nil && appRendered {
-			e.metrics.RecordCommit(CommitRecord{
-				Timestamp:    frameStart,
-				Total:        int64(totalDur),
-				Reconcile:    flameRoot.TreeTime,
-				Commit:       int64(recStats.CommitDuration),
-				Lanes:        uint32(recStats.Lanes),
-				UnitsWorked:  recStats.UnitsProcessed,
-				FibersBailed: recStats.FibersBailed,
-				Root:         flameRoot,
-			})
+	if captureSnap {
+		treeSnap := e.reconciler.Snapshot()
+		e.mu.Lock()
+		e.lastTreeSnap = treeSnap
+		e.mu.Unlock()
+		if recordCommit {
+			if flameRoot, appRendered := BuildFlameTree(treeSnap); flameRoot != nil && appRendered {
+				e.metrics.RecordCommit(CommitRecord{
+					Timestamp:    frameStart,
+					Total:        int64(totalDur),
+					Reconcile:    flameRoot.TreeTime,
+					Commit:       int64(recStats.CommitDuration),
+					Lanes:        uint32(recStats.Lanes),
+					UnitsWorked:  recStats.UnitsProcessed,
+					FibersBailed: recStats.FibersBailed,
+					Root:         flameRoot,
+				})
+			}
 		}
+	} else if !e.loopActive.Load() {
+		// (Under Run a snapshot is only ever taken on request, and is kept for the next one.)
+		e.mu.Lock()
+		e.lastTreeSnap = nil
+		e.mu.Unlock()
 	}
 
 	// Trigger post-paint passive effects (UseEffect).
@@ -653,15 +965,91 @@ func (e *Engine) stepFrame(dt time.Duration) (flushed bool, flushDur time.Durati
 	return true, diffStats.DiffDuration
 }
 
+// maxLayoutPasses bounds how often one frame re-renders for state set by its own layout pass.
+const maxLayoutPasses = 4
+
+const (
+	// graphicsHealDebounce is the minimum interval between two reply-driven re-uploads of the
+	// terminal's image store.
+	graphicsHealDebounce = 250 * time.Millisecond
+	// maxQueuedGraphicsErrors bounds the error replies remembered between two frames.
+	maxQueuedGraphicsErrors = 1024
+)
+
+// queueGraphicsReply records a Kitty graphics reply to one of the renderer's own commands. Such
+// replies are protocol traffic, never user input: they are consumed here and only ever reach
+// the renderer. Safe to call from any goroutine.
+func (e *Engine) queueGraphicsReply(ev term.KittyGraphicsEvent) {
+	if ev.OK || ev.ID <= 0 {
+		return
+	}
+	e.mu.Lock()
+	if len(e.gfxErrIDs) < maxQueuedGraphicsErrors {
+		e.gfxErrIDs = append(e.gfxErrIDs, uint32(ev.ID))
+	}
+	e.mu.Unlock()
+	e.wake()
+}
+
+// healGraphics hands queued graphics error replies to the renderer and, when they show that the
+// terminal no longer stores an image the renderer relies on (the user cleared the terminal's
+// scrollback, a storage quota evicted it, ...), invalidates the renderer's view of the terminal
+// image store and forces a redraw so this frame uploads everything again. Heals are debounced,
+// and the renderer itself stops retrying an image the terminal keeps refusing, so a
+// misbehaving terminal can never cause a redraw loop. Runs on the render goroutine.
+func (e *Engine) healGraphics() {
+	e.mu.Lock()
+	ids := e.gfxErrIDs
+	e.gfxErrIDs = nil
+	e.gfxHealDue = false
+	e.mu.Unlock()
+
+	for _, id := range ids {
+		e.renderer.ReportGraphicsError(id)
+	}
+	if !e.renderer.GraphicsLossPending() {
+		return
+	}
+
+	now := e.clock.Now()
+	if e.gfxHealed {
+		if wait := graphicsHealDebounce - now.Sub(e.gfxHealAt); wait > 0 {
+			if !e.gfxHealArmed {
+				e.gfxHealArmed = true
+				e.clock.AfterFunc(wait, func() {
+					e.mu.Lock()
+					e.gfxHealDue = true
+					e.mu.Unlock()
+					e.wake()
+				})
+			}
+			return
+		}
+	}
+	e.gfxHealed, e.gfxHealAt, e.gfxHealArmed = true, now, false
+	e.renderer.InvalidateGraphics()
+	e.mu.Lock()
+	e.forceFull = true
+	e.mu.Unlock()
+}
+
 // InjectEvent synchronously delivers an event on UrgentLane (used by headless test harness).
 func (e *Engine) InjectEvent(ev term.Event) {
 	e.reconciler.RunWithUrgentLane(func() {
+		// Like live input: the event sees the state every earlier event left behind, even when
+		// no frame was stepped in between.
+		e.flushDiscreteUpdates()
 		e.handleEvent(ev)
 	})
 }
 
 // FlushSync runs reconciliation, layout, paint, and passive effects until quiescent (for headless tests).
+// Renders that would normally be spread over several frames in time slices are finished in
+// one, so what is on screen afterwards does not depend on how fast the machine is. The loop
+// is for updates that effects and layout callbacks schedule in turn.
 func (e *Engine) FlushSync() {
+	e.flushing = true
+	defer func() { e.flushing = false }()
 	for i := 0; i < 16; i++ {
 		e.Step(0)
 		if !e.reconciler.HasPendingWork() {
@@ -735,6 +1123,7 @@ func (e *Engine) inputLoop() {
 
 	// Raw reader goroutine
 	go func() {
+		defer close(readCh)
 		buf := make([]byte, 4096)
 		for {
 			select {
@@ -761,31 +1150,41 @@ func (e *Engine) inputLoop() {
 	var escTimer *time.Timer
 	var escCh <-chan time.Time
 	var lastCtrlC time.Time
+	stalled := false // The render loop stopped taking input (see push)
 
 	push := func(ev term.Event) {
+		// Replies to the renderer's own Kitty graphics commands are consumed right at the input
+		// boundary: a burst of them (one per failed placement) must neither crowd real input
+		// out of the event queue nor ever be mistaken for keys.
+		if ge, ok := ev.(term.KittyGraphicsEvent); ok && ge.ID > 0 && term.IsKittyStoreImageID(uint32(ge.ID)) {
+			e.queueGraphicsReply(ge)
+			return
+		}
 		// Emergency double Ctrl+C escape hatch right at the input boundary:
 		// guarantees a buggy user component can NEVER trap the terminal!
 		if ke, ok := ev.(term.KeyEvent); ok && ke.Matches("ctrl+c") {
 			now := time.Now()
 			if now.Sub(lastCtrlC) < 400*time.Millisecond {
 				e.Quit()
+				e.armEmergencyExit()
 				return
 			}
 			lastCtrlC = now
 		}
-		select {
-		case e.eventCh <- ev:
-		default:
-			// Drop oldest mouse-move if channel full under extreme burst
-			select {
-			case <-e.eventCh:
-			default:
-			}
-			select {
-			case e.eventCh <- ev:
-			default:
-			}
+		if _, ok := ev.(term.ResizeEvent); ok {
+			e.events.push(ev) // folds into a queued resize; never worth holding the reader up
+			return
 		}
+		// Queue the event, waiting while the render loop is behind: the reader then stops
+		// reading the terminal and the sender is slowed down by the transport. A render loop
+		// that takes nothing at all for inputStallPatience is not slow but stuck (in user
+		// code); from then on input that does not fit is dropped until it comes back, so this
+		// goroutine keeps reading and can still see the emergency double Ctrl+C above.
+		patience := e.inputStallPatience
+		if stalled {
+			patience = 0
+		}
+		stalled = !e.events.offer(ev, e.quitCh, patience)
 	}
 
 	for {
@@ -799,10 +1198,19 @@ func (e *Engine) inputLoop() {
 		case rs := <-e.term.ResizeCh():
 			push(rs)
 
-		case chunk := <-readCh:
+		case chunk, ok := <-readCh:
 			if escTimer != nil {
 				escTimer.Stop()
 				escCh = nil
+			}
+			if !ok {
+				if parser.HasPendingEscape() {
+					for _, ev := range parser.Feed(nil, true) {
+						push(ev)
+					}
+				}
+				e.Quit()
+				return
 			}
 			events := parser.Feed(chunk, false)
 			for _, ev := range events {
@@ -823,68 +1231,88 @@ func (e *Engine) inputLoop() {
 	}
 }
 
-func (e *Engine) drainAllQueuedEvents() {
-	select {
-	case ev := <-e.eventCh:
-		e.processEventBurst(ev)
-	default:
+// processQueuedEvents dispatches queued events in arrival order and reports whether any of them
+// was discrete (non-motion) input, which should be painted immediately. With a budget, it stops
+// once that much time has been spent and leaves the rest queued (the queue stays signalled):
+// under a flood of input - a huge paste on a terminal without bracketed paste, a file piped
+// into stdin, a fast remote peer - the screen keeps being painted between slices instead of
+// freezing until all of it has been handled.
+func (e *Engine) processQueuedEvents(budget time.Duration) (urgent bool) {
+	if e.events.pending() == 0 {
+		return false
 	}
+	var deadline time.Time
+	if budget > 0 {
+		deadline = time.Now().Add(budget)
+	}
+	e.reconciler.RunWithUrgentLane(func() {
+		for {
+			ev, ok := e.events.pop()
+			if !ok {
+				return
+			}
+			if !isMotion(ev) {
+				urgent = true
+			}
+			// Whatever earlier input changed is committed before this event is dispatched,
+			// including input from a previous slice whose frame is still waiting to be painted.
+			e.flushDiscreteUpdates()
+			e.handleEvent(ev)
+			if budget > 0 && e.events.pending() > 0 && !time.Now().Before(deadline) {
+				e.events.signal()
+				return
+			}
+		}
+	})
+	return urgent
 }
 
-// processEventBurst drains all immediately available events and coalesces floods
-// (consecutive MouseMoves, MouseDrags, and ResizeEvents collapse into the latest value!).
-// Returns true if any event in the burst is discrete/urgent (non-motion) and should paint immediately.
-func (e *Engine) processEventBurst(first term.Event) bool {
-	batch := []term.Event{first}
-	for {
-		select {
-		case ev := <-e.eventCh:
-			batch = append(batch, ev)
-		default:
-			goto done
-		}
+// processEvents dispatches a batch of queued events (floods of pointer motion and resizes were
+// already collapsed into their latest value when they were queued).
+// Returns true if any event in the batch is discrete/urgent (non-motion) and should paint immediately.
+func (e *Engine) processEvents(batch []term.Event) bool {
+	if len(batch) == 0 {
+		return false
 	}
-done:
-	// Coalesce consecutive MouseMove, MouseDrag (matching button/mod), and Resize events.
 	urgent := false
-	coalesced := make([]term.Event, 0, len(batch))
 	for _, ev := range batch {
-		if mm, ok := ev.(term.MouseEvent); !ok || (mm.Action != term.MouseMove && mm.Action != term.MouseDrag) {
+		if !isMotion(ev) {
 			urgent = true
+			break
 		}
-		if n := len(coalesced); n > 0 {
-			if mm, ok := ev.(term.MouseEvent); ok {
-				if prev, ok2 := coalesced[n-1].(term.MouseEvent); ok2 {
-					if mm.Action == term.MouseMove && prev.Action == term.MouseMove {
-						coalesced[n-1] = mm
-						continue
-					}
-					if mm.Action == term.MouseDrag && prev.Action == term.MouseDrag &&
-						mm.Button == prev.Button && mm.Mod == prev.Mod {
-						coalesced[n-1] = mm
-						continue
-					}
-				}
-			}
-			if rs, ok := ev.(term.ResizeEvent); ok {
-				if _, ok2 := coalesced[n-1].(term.ResizeEvent); ok2 {
-					coalesced[n-1] = rs
-					continue
-				}
-			}
-		}
-		coalesced = append(coalesced, ev)
 	}
-
 	e.reconciler.RunWithUrgentLane(func() {
-		for _, ev := range coalesced {
+		for _, ev := range batch {
+			// Whatever earlier input changed is committed before this event is dispatched,
+			// including input from a previous batch whose frame is still waiting to be painted.
+			e.flushDiscreteUpdates()
 			e.handleEvent(ev)
 		}
 	})
 	return urgent
 }
 
+// acknowledgeResume reopens a terminal that holds output back across a suspend (term.OutputGate).
+// It is called once the renderer has been told that the screen it drew is gone, so the next
+// frame is a full one; frames encoded before that are still discarded by the terminal, which is
+// why the flusher is given a moment to get rid of the one it may be holding.
+func (e *Engine) acknowledgeResume() {
+	gate, ok := e.term.(term.OutputGate)
+	if !ok {
+		return
+	}
+	for deadline := time.Now().Add(100 * time.Millisecond); e.flushInFlight.Load() > 0 && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Microsecond)
+	}
+	gate.ResumeOutput()
+}
+
 func (e *Engine) handleEvent(ev term.Event) {
+	if ge, ok := ev.(term.KittyGraphicsEvent); ok && ge.ID > 0 && term.IsKittyStoreImageID(uint32(ge.ID)) {
+		// A reply to one of the renderer's image commands, not a capability probe answer.
+		e.queueGraphicsReply(ge)
+		return
+	}
 	switch ev := ev.(type) {
 	case term.ResizeEvent:
 		e.clearOverflowTooltip()
@@ -899,7 +1327,18 @@ func (e *Engine) handleEvent(ev term.Event) {
 		copy(subs, e.sizeSubs)
 		e.mu.Unlock()
 
-		e.renderer.Resize(ev.Width, ev.Height)
+		if e.opts.Inline {
+			// The block keeps its own height; the next layout refits it to the new width.
+			if ev.Resumed {
+				e.renderer.ResetInline()
+			}
+			e.renderer.Resize(ev.Width, e.renderer.Back.Height)
+		} else {
+			e.renderer.Resize(ev.Width, ev.Height)
+		}
+		if ev.Resumed {
+			e.acknowledgeResume()
+		}
 		e.reconciler.Container().MarkDirty()
 		r := term.Rect{W: ev.Width, H: ev.Height}
 		for _, s := range subs {
@@ -996,9 +1435,17 @@ func (e *Engine) handleEvent(ev term.Event) {
 
 		// Pointer capture: while dragging with a captured node (e.g. Scrollbar thumb or SplitPane
 		// divider), route drag/release events directly to the captured node even when cursor drifts
-		// off its narrow 1-cell column!
+		// off its narrow 1-cell column! Guard against nodes unmounted mid-drag.
 		e.mu.Lock()
 		captured := e.capturedNode
+		e.mu.Unlock()
+		if captured != nil && !isNodeMounted(e.reconciler.Container(), e.reconciler.Portals(), captured) {
+			captured = nil
+			e.mu.Lock()
+			e.capturedNode = nil
+			e.mu.Unlock()
+		}
+		e.mu.Lock()
 		prevHover := e.hoveredNode
 		if captured == nil {
 			e.hoveredNode = hitTarget
@@ -1006,18 +1453,13 @@ func (e *Engine) handleEvent(ev term.Event) {
 		e.mu.Unlock()
 
 		if captured == nil && prevHover != hitTarget {
-			if prevHover != nil {
-				leaveEv := &layout.SyntheticMouseEvent{MouseEvent: ev, Target: prevHover}
-				layout.DispatchMouseEvent(prevHover, leaveEv, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
-					return h.OnMouseLeave
-				})
-			}
-			if hitTarget != nil {
-				enterEv := &layout.SyntheticMouseEvent{MouseEvent: ev, Target: hitTarget}
-				layout.DispatchMouseEvent(hitTarget, enterEv, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
-					return h.OnMouseEnter
-				})
-			}
+			e.dispatchHoverChange(prevHover, hitTarget, ev)
+		}
+		// The pointer takes the shape of what it is over; during a drag, of what is dragged.
+		if captured != nil {
+			e.showMouseShape(captured)
+		} else {
+			e.showMouseShape(hitTarget)
 		}
 
 		target := hitTarget
@@ -1093,6 +1535,95 @@ func (e *Engine) handleEvent(ev term.Event) {
 	}
 }
 
+// showMouseShape gives the mouse pointer the shape that n asks for: the Style.MouseShape of n
+// or of its nearest ancestor that sets one, the terminal's own pointer otherwise. Nothing is
+// written unless the shape changes, and nothing at all on a terminal without pointer shapes.
+func (e *Engine) showMouseShape(n *layout.Node) {
+	shape := style.MouseShapeAuto
+	for cur := n; cur != nil; cur = cur.Parent {
+		if cur.Style.MouseShape != style.MouseShapeAuto {
+			shape = cur.Style.MouseShape
+			break
+		}
+	}
+	e.setMouseShape(shape)
+}
+
+func (e *Engine) setMouseShape(shape style.MouseShape) {
+	if shape == e.mouseShape {
+		return
+	}
+	caps := e.Capabilities()
+	if !caps.MouseShapes {
+		return
+	}
+	e.mouseShape = shape
+	e.termWriteMu.Lock()
+	_, _ = io.WriteString(e.term, term.FormatMouseShape(shape, caps.MouseShapeX11Names()))
+	e.termWriteMu.Unlock()
+}
+
+// dispatchHoverChange delivers OnMouseLeave / OnMouseEnter for a pointer that moved from prev
+// to next, with the semantics of DOM mouseleave / mouseenter: the events do not bubble, and an
+// element that contains both the old and the new target is neither left nor entered - the
+// pointer never crossed its boundary. Leave runs from the old target outwards, enter from the
+// outermost newly entered element inwards.
+func (e *Engine) dispatchHoverChange(prev, next *layout.Node, ev term.MouseEvent) {
+	common := commonAncestor(prev, next)
+	for n := prev; n != nil && n != common; n = n.Parent {
+		if fn := n.Handlers.OnMouseLeave; fn != nil {
+			fn(hoverEvent(ev, n))
+		}
+	}
+	e.hoverScratch = e.hoverScratch[:0]
+	for n := next; n != nil && n != common; n = n.Parent {
+		e.hoverScratch = append(e.hoverScratch, n)
+	}
+	for i := len(e.hoverScratch) - 1; i >= 0; i-- {
+		n := e.hoverScratch[i]
+		if fn := n.Handlers.OnMouseEnter; fn != nil {
+			fn(hoverEvent(ev, n))
+		}
+	}
+	clear(e.hoverScratch)
+}
+
+func hoverEvent(ev term.MouseEvent, n *layout.Node) *layout.SyntheticMouseEvent {
+	return &layout.SyntheticMouseEvent{
+		MouseEvent:    ev,
+		Target:        n,
+		CurrentTarget: n,
+		LocalX:        ev.X - n.ContentRect.X,
+		LocalY:        ev.Y - n.ContentRect.Y,
+	}
+}
+
+// commonAncestor returns the deepest node that contains both a and b (possibly one of them),
+// or nil when they share none.
+func commonAncestor(a, b *layout.Node) *layout.Node {
+	if a == nil || b == nil {
+		return nil
+	}
+	depth := func(n *layout.Node) int {
+		d := 0
+		for ; n != nil; n = n.Parent {
+			d++
+		}
+		return d
+	}
+	da, db := depth(a), depth(b)
+	for ; da > db; da-- {
+		a = a.Parent
+	}
+	for ; db > da; db-- {
+		b = b.Parent
+	}
+	for a != b {
+		a, b = a.Parent, b.Parent
+	}
+	return a
+}
+
 func (e *Engine) runActiveProbe() []term.Event {
 	base := e.Capabilities()
 	seq := term.ProbeSequence(base)
@@ -1120,12 +1651,21 @@ func (e *Engine) runActiveProbe() []term.Event {
 		case <-timer.C:
 			e.applyProbedCapabilities(e.probeState.Finalize(), false)
 			return deferred
-		case ev := <-e.eventCh:
-			consumed, done := e.probeState.ApplyEvent(ev)
-			if !consumed {
-				deferred = append(deferred, ev)
+		case <-e.events.ready:
+			finished := false
+			for _, ev := range e.events.drain() {
+				if finished {
+					// Input that arrived behind the last probe reply is replayed, in order.
+					deferred = append(deferred, ev)
+					continue
+				}
+				consumed, done := e.probeState.ApplyEvent(ev)
+				if !consumed {
+					deferred = append(deferred, ev)
+				}
+				finished = done
 			}
-			if done {
+			if finished {
 				e.applyProbedCapabilities(e.probeState.Finalize(), false)
 				return deferred
 			}
@@ -1154,11 +1694,14 @@ func (e *Engine) applyProbedCapabilities(caps term.Capabilities, scheduleRefresh
 	curTheme := e.theme
 	e.mu.Unlock()
 
-	if applier, ok := e.term.(interface{ ApplyCapabilities(term.Capabilities) }); ok {
+	if applier, ok := e.term.(term.CapabilityApplier); ok {
+		e.termWriteMu.Lock()
 		applier.ApplyCapabilities(caps)
+		e.termWriteMu.Unlock()
 	}
 
 	e.renderer.SyncOutput = e.opts.SyncOutput && caps.SyncOutput
+	e.renderer.SyncHold = caps.SyncHold
 	profileChanged := e.renderer.Profile != caps.ColorProfile
 	if profileChanged {
 		e.renderer.Profile = caps.ColorProfile
@@ -1213,7 +1756,7 @@ func (e *Engine) updateOverflowHover(trunc *layout.Node) {
 			return
 		}
 		e.overflowReadyID = id
-		e.forceFull = true
+		e.needFrame = true
 		e.mu.Unlock()
 		e.wake()
 	})
@@ -1229,7 +1772,7 @@ func (e *Engine) clearOverflowTooltip() {
 	stop := e.overflowStop
 	e.overflowStop = nil
 	if wasVisible {
-		e.forceFull = true
+		e.needFrame = true
 	}
 	e.mu.Unlock()
 	if stop != nil {
@@ -1273,12 +1816,12 @@ func isNodeMounted(root *layout.Node, portals []*layout.Node, target *layout.Nod
 }
 
 func (e *Engine) hasPendingActivity() bool {
-	if e.reconciler.HasPendingWork() || len(e.eventCh) > 0 {
+	if e.reconciler.HasPendingWork() || e.events.pending() > 0 || e.work.committed {
 		return true
 	}
 	e.mu.Lock()
 	hasAnim := len(e.animSubs) > 0
-	force := e.forceFull
+	force := e.forceFull || e.needFrame || len(e.gfxErrIDs) > 0 || e.gfxHealDue || e.treeSnapWanted
 	e.mu.Unlock()
 	return hasAnim || force
 }
@@ -1340,6 +1883,10 @@ func (e *Engine) SetTheme(th *style.Theme) {
 		return
 	}
 	e.mu.Lock()
+	if e.theme != nil && *e.theme == *th && e.manualTheme {
+		e.mu.Unlock()
+		return
+	}
 	e.theme = th
 	e.manualTheme = true
 	e.forceFull = true
@@ -1360,6 +1907,9 @@ func (e *Engine) ToggleDevTools() {
 	e.devToolsOpen = !e.devToolsOpen
 	if !e.devToolsOpen {
 		e.highlightRect = nil
+		if !e.commitProfiling && e.remoteDevTools == nil {
+			e.lastTreeSnap = nil
+		}
 	}
 	e.forceFull = true
 	e.mu.Unlock()
@@ -1400,7 +1950,14 @@ func (e *Engine) PaintFlashing() bool {
 func (e *Engine) SetCommitProfiling(enabled bool) {
 	e.mu.Lock()
 	e.commitProfiling = enabled
+	needSnap := enabled && e.lastTreeSnap == nil
+	if needSnap {
+		e.forceFull = true
+	}
 	e.mu.Unlock()
+	if needSnap {
+		e.wake()
+	}
 }
 
 func (e *Engine) applyPaintFlashing(back *term.Buffer) {
@@ -1441,7 +1998,7 @@ func (e *Engine) SetHighlightRect(r *term.Rect) {
 		cp := *r
 		e.highlightRect = &cp
 	}
-	e.forceFull = true
+	e.needFrame = true
 	e.mu.Unlock()
 	e.wake()
 }
@@ -1451,9 +2008,49 @@ func (e *Engine) MetricsSnapshot() MetricsSnapshot {
 	return e.metrics.Snapshot()
 }
 
-// FiberTreeSnapshot returns a read-only snapshot of the mounted Fiber tree for DevTools.
+// FiberTreeSnapshot returns a read-only snapshot of the mounted Fiber tree for DevTools. It is
+// safe to call from any goroutine.
+//
+// While Run is active, the Fiber tree, the layout tree and the state held in hooks belong to
+// the render goroutine, and only that goroutine walks them: the snapshot returned is the one it
+// captured last (at the end of every frame while DevTools or commit profiling is on, otherwise
+// when a call asks for one), and it is nil until the first capture exists - a call that finds
+// none requests it, so a later call gets it. Without a running render loop (Headless stepping,
+// tests) the caller drives the engine itself and gets the tree as it is now.
 func (e *Engine) FiberTreeSnapshot() *fiber.FiberSnapshot {
-	return e.reconciler.Snapshot()
+	e.mu.Lock()
+	snap := e.lastTreeSnap
+	capturing := e.devToolsOpen || e.commitProfiling || e.remoteDevTools != nil
+	e.mu.Unlock()
+	if capturing && snap != nil {
+		return snap
+	}
+	if !e.loopActive.Load() {
+		return e.reconciler.Snapshot()
+	}
+	e.mu.Lock()
+	e.treeSnapWanted = true
+	e.mu.Unlock()
+	e.wake()
+	return snap
+}
+
+// ensureTreeSnapshot captures the Fiber tree when someone is waiting for a snapshot that does
+// not exist yet: a FiberTreeSnapshot call from another goroutine, DevTools that was just
+// opened, a remote client that just attached. Render goroutine only.
+func (e *Engine) ensureTreeSnapshot() {
+	e.mu.Lock()
+	need := e.treeSnapWanted ||
+		((e.devToolsOpen || e.commitProfiling || e.remoteDevTools != nil) && e.lastTreeSnap == nil)
+	e.treeSnapWanted = false
+	e.mu.Unlock()
+	if !need {
+		return
+	}
+	snap := e.reconciler.Snapshot()
+	e.mu.Lock()
+	e.lastTreeSnap = snap
+	e.mu.Unlock()
 }
 
 // ScreenBuffer returns the current front CellBuffer (used by testutil).
@@ -1461,19 +2058,22 @@ func (e *Engine) ScreenBuffer() *term.Buffer {
 	return e.renderer.Front
 }
 
-// FocusManager exposes focus ring operations.
+// Focus returns the runtime's FocusManager for managing focus rings and spatial focus.
 func (e *Engine) Focus() *FocusManager {
 	return e.focus
 }
 
 // --- fiber.RuntimeServices implementation ---
 
+// WindowSize returns the current terminal viewport rectangle.
 func (e *Engine) WindowSize() term.Rect {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return term.Rect{W: e.width, H: e.height}
 }
 
+// SubscribeWindowSize registers fn to be invoked on terminal viewport size changes
+// and returns an unsubscribe cleanup function.
 func (e *Engine) SubscribeWindowSize(fn func(term.Rect)) fiber.Cleanup {
 	id := e.subSeq.Add(1)
 	e.mu.Lock()
@@ -1491,6 +2091,8 @@ func (e *Engine) SubscribeWindowSize(fn func(term.Rect)) fiber.Cleanup {
 	}
 }
 
+// RegisterFocus registers focus target id with the focus manager, returning whether
+// it is currently focused, a callback to request focus, and an unregister cleanup.
 func (e *Engine) RegisterFocus(id string, autoFocus bool) (bool, func(), fiber.Cleanup) {
 	focused := e.focus.Register(id, autoFocus)
 	focusFn := func() { e.focus.SetFocus(id) }
@@ -1498,10 +2100,18 @@ func (e *Engine) RegisterFocus(id string, autoFocus bool) (bool, func(), fiber.C
 	return focused, focusFn, unreg
 }
 
+// SubscribeFocus registers fn to be invoked with the new active focus ID whenever keyboard
+// focus moves, and returns an unsubscribe cleanup function (implements [fiber.FocusSubscriber]).
+func (e *Engine) SubscribeFocus(fn func(activeID string)) fiber.Cleanup {
+	return e.focus.Subscribe(fn)
+}
+
+// ActiveFocusID returns the ID of the currently focused element, if any.
 func (e *Engine) ActiveFocusID() string {
 	return e.focus.Active()
 }
 
+// SetFocus moves keyboard focus to the element identified by id.
 func (e *Engine) SetFocus(id string) {
 	e.focus.SetFocus(id)
 }
@@ -1511,6 +2121,8 @@ func (e *Engine) MoveFocus(dir fiber.FocusDirection) bool {
 	return e.focus.MoveSpatial(e.reconciler.Container(), e.reconciler.Portals(), dir)
 }
 
+// SubscribeKey registers a global or focus-scoped keyboard event listener and returns
+// an unsubscribe cleanup function.
 func (e *Engine) SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) fiber.Cleanup {
 	id := e.subSeq.Add(1)
 	e.mu.Lock()
@@ -1528,6 +2140,8 @@ func (e *Engine) SubscribeKey(scopeID string, global bool, fn func(*layout.Synth
 	}
 }
 
+// RegisterAnimation registers a frame-driven animation callback and returns a cleanup
+// function to stop it.
 func (e *Engine) RegisterAnimation(fn func(dt time.Duration) bool) fiber.Cleanup {
 	id := e.subSeq.Add(1)
 	e.mu.Lock()
@@ -1546,34 +2160,44 @@ func (e *Engine) RegisterAnimation(fn func(dt time.Duration) bool) fiber.Cleanup
 	}
 }
 
+// SpawnWorker executes fn inside a supervised background goroutine canceled on ctx
+// cancellation or engine shutdown.
 func (e *Engine) SpawnWorker(ctx context.Context, fn func(context.Context)) {
-	e.workerWG.Add(1)
+	// A WaitGroup must not be added to while it is being waited on from zero, and workers are
+	// started from any goroutine at any time - including while shutdown waits for the ones it
+	// has. From that point on a new worker still runs (its context is already cancelled, so it
+	// returns at once), but shutdown no longer waits for it.
+	e.workerMu.Lock()
+	tracked := !e.workersClosed
+	if tracked {
+		e.workerWG.Add(1)
+	}
+	e.workerMu.Unlock()
 	go func() {
-		defer e.workerWG.Done()
+		if tracked {
+			defer e.workerWG.Done()
+		}
 		defer func() {
 			_ = recover()
 		}()
 		merged, cancel := context.WithCancel(e.baseCtx)
 		defer cancel()
 		if ctx != nil {
-			go func() {
-				select {
-				case <-ctx.Done():
-					cancel()
-				case <-merged.Done():
-				}
-			}()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
 		}
 		fn(merged)
 	}()
 }
 
+// Clock returns the active [fiber.Clock] used by timers and time-based hooks.
 func (e *Engine) Clock() fiber.Clock {
 	return e.clock
 }
 
+// Capabilities returns the negotiated or simulated [term.Capabilities].
 func (e *Engine) Capabilities() term.Capabilities {
-	if cp, ok := e.term.(interface{ Capabilities() term.Capabilities }); ok {
+	if cp, ok := e.term.(term.CapabilityProvider); ok {
 		return cp.Capabilities()
 	}
 	e.mu.Lock()
@@ -1581,12 +2205,14 @@ func (e *Engine) Capabilities() term.Capabilities {
 	return e.caps
 }
 
+// SetTitle updates the host terminal window title.
 func (e *Engine) SetTitle(title string) {
 	e.termWriteMu.Lock()
 	_ = e.term.SetTitle(title)
 	e.termWriteMu.Unlock()
 }
 
+// CopyClipboard writes text to the terminal clipboard and caches it as a local fallback.
 func (e *Engine) CopyClipboard(text string) {
 	e.mu.Lock()
 	e.lastClipboard = text
@@ -1597,8 +2223,9 @@ func (e *Engine) CopyClipboard(text string) {
 	e.termWriteMu.Unlock()
 }
 
+// ReadClipboard retrieves the clipboard contents from the terminal backend or fallback cache.
 func (e *Engine) ReadClipboard() (string, bool) {
-	if r, ok := e.term.(interface{ ReadClipboard() (string, error) }); ok {
+	if r, ok := e.term.(term.ClipboardReader); ok {
 		if txt, err := r.ReadClipboard(); err == nil {
 			return txt, true
 		}
@@ -1614,6 +2241,7 @@ func (e *Engine) ReadClipboard() (string, bool) {
 	return e.lastClipboard, e.hasClipboard
 }
 
+// Quit initiates a clean, idempotent shutdown of the engine event loop.
 func (e *Engine) Quit() {
 	e.quitOnce.Do(func() {
 		close(e.quitCh)
@@ -1626,8 +2254,10 @@ type engineRealClock struct {
 	engine *Engine
 }
 
+// Now returns the current OS wall-clock time.
 func (c *engineRealClock) Now() time.Time { return time.Now() }
 
+// AfterFunc schedules fn to run once after duration d unless stopped or engine shuts down.
 func (c *engineRealClock) AfterFunc(d time.Duration, fn func()) fiber.Cleanup {
 	if fn == nil {
 		return func() {}
@@ -1649,6 +2279,7 @@ func (c *engineRealClock) AfterFunc(d time.Duration, fn func()) fiber.Cleanup {
 	}
 }
 
+// Every schedules fn to run repeatedly every duration d in a supervised worker.
 func (c *engineRealClock) Every(d time.Duration, fn func()) fiber.Cleanup {
 	if fn == nil || d <= 0 {
 		return func() {}

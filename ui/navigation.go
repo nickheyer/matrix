@@ -117,18 +117,24 @@ func TreeView(props TreeViewProps) matrix.Node {
 func treeViewComponent(c *matrix.Ctx, p TreeViewProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
-	expanded, setExpanded := matrix.UseState(c, map[string]bool{})
+	expanded, setExpanded := matrix.UseStateFunc(c, map[string]bool{})
 
-	// Auto-expand top level on initial mount if nothing expanded yet.
+	// Auto-expand the top level on initial mount (merged with any ancestors already expanded to
+	// reveal the initial SelectedID).
 	matrix.UseEffect(c, func() matrix.Cleanup {
-		if len(expanded) == 0 && len(p.Items) > 0 {
-			m := make(map[string]bool, len(p.Items))
-			for _, it := range p.Items {
-				if len(it.Children) > 0 {
-					m[it.ID] = true
+		if len(p.Items) > 0 {
+			setExpanded(func(prev map[string]bool) map[string]bool {
+				m := make(map[string]bool, len(p.Items)+len(prev))
+				for k, v := range prev {
+					m[k] = v
 				}
-			}
-			setExpanded(m)
+				for _, it := range p.Items {
+					if len(it.Children) > 0 {
+						m[it.ID] = true
+					}
+				}
+				return m
+			})
 		}
 		return nil
 	}, matrix.OnMount)
@@ -147,21 +153,49 @@ func treeViewComponent(c *matrix.Ctx, p TreeViewProps) matrix.Node {
 	}
 	walk(p.Items, 0)
 
+	// No SelectedID puts the cursor on the first row; a SelectedID that is not a visible row
+	// selects nothing (-1) instead of silently highlighting and activating row 0.
 	selIdx := 0
-	for i, r := range flat {
-		if r.item.ID == p.SelectedID {
-			selIdx = i
-			break
+	if p.SelectedID != "" {
+		selIdx = -1
+		for i, r := range flat {
+			if r.item.ID == p.SelectedID {
+				selIdx = i
+				break
+			}
 		}
 	}
 
-	toggleExpand := func(id string) {
-		next := make(map[string]bool, len(expanded)+1)
-		for k, v := range expanded {
-			next[k] = v
+	// A controlled selection that lands inside collapsed nodes reveals it by expanding its
+	// ancestors (only when SelectedID changes, so user collapses are never fought).
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		if p.SelectedID == "" || selIdx >= 0 {
+			return nil
 		}
-		next[id] = !next[id]
-		setExpanded(next)
+		if path, ok := treePathTo(p.Items, p.SelectedID, nil); ok && len(path) > 0 {
+			setExpanded(func(prev map[string]bool) map[string]bool {
+				next := make(map[string]bool, len(prev)+len(path))
+				for k, v := range prev {
+					next[k] = v
+				}
+				for _, id := range path {
+					next[id] = true
+				}
+				return next
+			})
+		}
+		return nil
+	}, p.SelectedID)
+
+	toggleExpand := func(id string) {
+		setExpanded(func(prev map[string]bool) map[string]bool {
+			next := make(map[string]bool, len(prev)+1)
+			for k, v := range prev {
+				next[k] = v
+			}
+			next[id] = !next[id]
+			return next
+		})
 	}
 
 	return VirtualList(VirtualListProps{
@@ -233,6 +267,69 @@ func treeViewComponent(c *matrix.Ctx, p TreeViewProps) matrix.Node {
 	})
 }
 
+// listWindow is the highlighted index and first visible row of a scrolled option list, kept in
+// ONE state value so relative moves (wheel notches, key repeats) compose functionally even when
+// several are handled before the next render.
+type listWindow struct{ sel, top int }
+
+func (w listWindow) clamp(n, visible int) listWindow {
+	if n <= 0 {
+		return listWindow{}
+	}
+	visible = max(1, visible)
+	w.sel = max(0, min(n-1, w.sel))
+	w.top = max(0, min(max(0, n-visible), w.top))
+	return w
+}
+
+// moveTo highlights sel, scrolling minimally to keep it visible.
+func (w listWindow) moveTo(sel, n, visible int) listWindow {
+	w.sel = sel
+	w = w.clamp(n, visible)
+	visible = max(1, visible)
+	if w.sel < w.top {
+		w.top = w.sel
+	} else if w.sel >= w.top+visible {
+		w.top = w.sel - visible + 1
+	}
+	return w
+}
+
+func (w listWindow) moveBy(delta, n, visible int) listWindow {
+	return w.moveTo(w.clamp(n, visible).sel+delta, n, visible)
+}
+
+// scrollTo scrolls the window to top, dragging the highlight along to stay inside it.
+func (w listWindow) scrollTo(top, n, visible int) listWindow {
+	w = w.clamp(n, visible)
+	if n <= 0 {
+		return w
+	}
+	visible = max(1, visible)
+	w.top = max(0, min(max(0, n-visible), top))
+	if w.sel < w.top {
+		w.sel = w.top
+	} else if w.sel >= w.top+visible {
+		w.sel = min(n-1, w.top+visible-1)
+	}
+	return w
+}
+
+// treePathTo returns the IDs of the ancestors of id (root first).
+func treePathTo(items []TreeItem, id string, path []string) ([]string, bool) {
+	for _, it := range items {
+		if it.ID == id {
+			return path, true
+		}
+		if len(it.Children) > 0 {
+			if p, ok := treePathTo(it.Children, id, append(path, it.ID)); ok {
+				return p, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // SplitPaneProps configures a mouse-draggable horizontal or vertical split container.
 type SplitPaneProps struct {
 	Direction     style.FlexDirection // style.Row (left/right) or style.Column (top/bottom)
@@ -274,14 +371,23 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 		cell   int
 	}
 	lastPosRef := matrix.UseRef(c, splitDragPos{extent: -1, cell: -1})
-	rectRef := matrix.UseRef(c, term.Rect{})
-	onMeasure := func(r term.Rect) {
-		rectRef.Current = r
-	}
+	// The split axis is measured from the two panes themselves: it runs from the start of the
+	// first to the end of the second, whatever border and padding the container has.
+	firstRectRef := matrix.UseRef(c, term.Rect{})
+	secondRectRef := matrix.UseRef(c, term.Rect{})
+	onFirstLayout := matrix.UseCallback(c, func(r term.Rect) { firstRectRef.Current = r }, matrix.OnMount)
+	onSecondLayout := matrix.UseCallback(c, func(r term.Rect) { secondRectRef.Current = r }, matrix.OnMount)
 
 	isRow := p.Direction == style.Row || p.Direction == style.RowReverse
 	if !isRow && p.Direction != style.Column && p.Direction != style.ColumnReverse {
 		isRow = true
+	}
+	splitAxis := func() (origin, extent int) {
+		f, sec := firstRectRef.Current, secondRectRef.Current
+		if isRow {
+			return f.X, sec.X + sec.W - f.X
+		}
+		return f.Y, sec.Y + sec.H - f.Y
 	}
 
 	curRatio := ratio
@@ -290,19 +396,19 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 	}
 
 	updateFromPos := func(mx, my int) {
-		rect := rectRef.Current
-		var extent, rel int
-		if isRow && rect.W > 2 {
-			extent = rect.W
-			rel = mx - rect.X
-		} else if !isRow && rect.H > 2 {
-			extent = rect.H
-			rel = my - rect.Y
-		} else {
+		origin, extent := splitAxis()
+		if extent <= 2 {
 			return
 		}
-		r := max(minR, min(maxR, float64(rel)/float64(extent)))
-		cell := int(r*float64(extent) + 0.5)
+		rel := mx - origin
+		if !isRow {
+			rel = my - origin
+		}
+		// The first pane is floor(ratio * extent) cells, and the divider sits right after it.
+		// Aiming at the middle of the pointer's cell puts the divider under the pointer however
+		// the multiplication rounds.
+		r := max(minR, min(maxR, (float64(rel)+0.5)/float64(extent)))
+		cell := int(r * float64(extent))
 		if lastPosRef.Current.extent == extent && lastPosRef.Current.cell == cell {
 			return
 		}
@@ -319,12 +425,12 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 	if isRow {
 		firstStyle = style.Style{Width: style.Pct(firstPct), NoShrink: true, Overflow: style.OverflowHidden}
 		secondStyle = style.Style{FlexGrow: 1, FlexBasis: style.Cells(0), Overflow: style.OverflowHidden}
-		divStyle = style.Style{Width: style.Cells(1), NoShrink: true}
+		divStyle = style.Style{Width: style.Cells(1), NoShrink: true, MouseShape: style.MouseShapeResizeEW}
 	} else {
 		divChar = '─'
 		firstStyle = style.Style{Height: style.Pct(firstPct), NoShrink: true, Overflow: style.OverflowHidden}
 		secondStyle = style.Style{FlexGrow: 1, FlexBasis: style.Cells(0), Overflow: style.OverflowHidden}
-		divStyle = style.Style{Height: style.Cells(1), NoShrink: true}
+		divStyle = style.Style{Height: style.Cells(1), NoShrink: true, MouseShape: style.MouseShapeResizeNS}
 	}
 
 	divColor := th.Border
@@ -345,12 +451,8 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 			OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
 				ev.StopPropagation()
 				draggingRef.Current = true
-				rect := rectRef.Current
-				extent := rect.H
-				if isRow {
-					extent = rect.W
-				}
-				lastPosRef.Current = splitDragPos{extent: extent, cell: int(curRatio*float64(extent) + 0.5)}
+				_, extent := splitAxis()
+				lastPosRef.Current = splitDragPos{extent: extent, cell: int(curRatio * float64(extent))}
 				setDragging(true)
 			},
 			OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
@@ -376,8 +478,7 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 
 	return matrix.Box(
 		matrix.HostProps{
-			Style:    st,
-			OnLayout: onMeasure,
+			Style: st,
 			Handlers: matrix.EventHandlers{
 				OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
 					if draggingRef.Current && ev.Action == term.MouseDrag {
@@ -392,9 +493,9 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 				},
 			},
 		},
-		matrix.Box(matrix.HostProps{Style: firstStyle}, p.First),
+		matrix.Box(matrix.HostProps{Style: firstStyle, OnLayout: onFirstLayout}, p.First),
 		divider,
-		matrix.Box(matrix.HostProps{Style: secondStyle}, p.Second),
+		matrix.Box(matrix.HostProps{Style: secondStyle, OnLayout: onSecondLayout}, p.Second),
 	)
 }
 
@@ -418,7 +519,7 @@ func scrollViewComponent(c *matrix.Ctx, sp scrollViewComponentProps) matrix.Node
 	p := sp.props
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
-	scrollY, setScrollY := matrix.UseState(c, 0)
+	scrollY, setScrollYFn := matrix.UseStateFunc(c, 0)
 	onViewMeasure, viewRect := matrix.UseMeasure(c)
 	onContentMeasure, contentRect := matrix.UseMeasure(c)
 
@@ -429,6 +530,12 @@ func scrollViewComponent(c *matrix.Ctx, sp scrollViewComponentProps) matrix.Node
 	if scrollY > maxScroll {
 		scrollY = maxScroll
 	}
+	// Relative scrolls compose functionally so several wheel notches or key repeats handled
+	// in one input burst all apply.
+	scrollBy := func(delta int) {
+		setScrollYFn(func(prev int) int { return max(0, min(maxScroll, min(maxScroll, prev)+delta)) })
+	}
+	setScrollY := func(v int) { setScrollYFn(func(int) int { return v }) }
 
 	st := p.Style
 	st.FlexDirection = style.Row
@@ -459,25 +566,25 @@ func scrollViewComponent(c *matrix.Ctx, sp scrollViewComponentProps) matrix.Node
 					ev.StopPropagation()
 					switch ev.Action {
 					case term.MouseWheelUp:
-						setScrollY(max(0, scrollY-3))
+						scrollBy(-3)
 					case term.MouseWheelDown:
-						setScrollY(min(maxScroll, scrollY+3))
+						scrollBy(3)
 					}
 				},
 				OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
 					switch ev.Key {
 					case term.KeyUp:
 						ev.StopPropagation()
-						setScrollY(max(0, scrollY-1))
+						scrollBy(-1)
 					case term.KeyDown:
 						ev.StopPropagation()
-						setScrollY(min(maxScroll, scrollY+1))
+						scrollBy(1)
 					case term.KeyPageUp:
 						ev.StopPropagation()
-						setScrollY(max(0, scrollY-viewH))
+						scrollBy(-viewH)
 					case term.KeyPageDown:
 						ev.StopPropagation()
-						setScrollY(min(maxScroll, scrollY+viewH))
+						scrollBy(viewH)
 					case term.KeyHome:
 						ev.StopPropagation()
 						setScrollY(0)
@@ -531,8 +638,16 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
 	open, setOpen := matrix.UseState(c, false)
-	idx, setIdx := matrix.UseState(c, 0)
-	scrollTop, setScrollTop := matrix.UseState(c, 0)
+	win, setWin := matrix.UseStateFunc(c, listWindow{})
+
+	// Close the popup when keyboard focus leaves the Select (e.g. Tab), like a native select.
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		if !focus.Focused && open {
+			setOpen(false)
+		}
+		return nil
+	}, focus.Focused)
+	idx, scrollTop := win.sel, win.top
 
 	const maxVisible = 10
 
@@ -558,31 +673,23 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 		scrollTop = 0
 	}
 
-	syncScrollForIdx := func(nextIdx int) {
-		if nextIdx < scrollTop {
-			setScrollTop(nextIdx)
-		} else if visibleCount > 0 && nextIdx >= scrollTop+visibleCount {
-			setScrollTop(nextIdx - visibleCount + 1)
-		}
+	nOpts := len(p.Options)
+	setIdx := func(i int) { setWin(func(w listWindow) listWindow { w.sel = i; return w }) }
+	setScrollTop := func(t int) { setWin(func(w listWindow) listWindow { w.top = t; return w }) }
+	moveBy := func(delta int) {
+		setWin(func(w listWindow) listWindow { return w.moveBy(delta, nOpts, maxVisible) })
 	}
-
-	moveIdx := func(next int) {
-		if len(p.Options) == 0 {
-			return
-		}
-		next = max(0, min(len(p.Options)-1, next))
-		setIdx(next)
-		syncScrollForIdx(next)
+	moveTo := func(i int) {
+		setWin(func(w listWindow) listWindow { return w.moveTo(i, nOpts, maxVisible) })
 	}
 
 	openMenu := func() {
 		startIdx := selectedOptionIdx
-		setIdx(startIdx)
+		top := 0
 		if startIdx >= maxVisible {
-			setScrollTop(min(maxScroll, startIdx-maxVisible+1))
-		} else {
-			setScrollTop(0)
+			top = min(maxScroll, startIdx-maxVisible+1)
 		}
+		setWin(func(listWindow) listWindow { return listWindow{sel: startIdx, top: top} })
 		setOpen(true)
 	}
 
@@ -594,38 +701,37 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 	}
 
 	// Capture navigation keys globally while the dropdown Portal is open so keyboard + wheel
-	// selection + Enter work seamlessly regardless of how the dropdown was opened.
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
-		if !open {
-			return
-		}
+	// selection + Enter work seamlessly regardless of how the dropdown was opened. The handler
+	// is subscribed only while open (see overlayKeys) so it takes precedence over enclosing
+	// overlays such as a Modal.
+	popupKeys := func(ev *matrix.SyntheticKeyEvent) {
 		switch ev.Key {
 		case term.KeyEscape:
 			ev.StopPropagation()
 			setOpen(false)
 		case term.KeyUp:
 			ev.StopPropagation()
-			moveIdx(idx - 1)
+			moveBy(-1)
 		case term.KeyDown:
 			ev.StopPropagation()
-			moveIdx(idx + 1)
+			moveBy(1)
 		case term.KeyPageUp:
 			ev.StopPropagation()
-			moveIdx(idx - maxVisible)
+			moveBy(-maxVisible)
 		case term.KeyPageDown:
 			ev.StopPropagation()
-			moveIdx(idx + maxVisible)
+			moveBy(maxVisible)
 		case term.KeyHome:
 			ev.StopPropagation()
-			moveIdx(0)
+			moveTo(0)
 		case term.KeyEnd:
 			ev.StopPropagation()
-			moveIdx(len(p.Options) - 1)
+			moveTo(nOpts - 1)
 		case term.KeyEnter, term.KeySpace:
 			ev.StopPropagation()
 			commitIdx(idx)
 		}
-	})
+	}
 
 	var popup matrix.Node
 	if open {
@@ -654,11 +760,8 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 				matrix.HostProps{
 					Style: style.Style{BG: bg, Height: style.Cells(1), Padding: style.PadXY(1, 0), NoShrink: true},
 					Handlers: matrix.EventHandlers{
-						OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
-							if idx != optIdx {
-								setIdx(optIdx)
-							}
-						},
+						// Highlight follows real pointer motion only: an enter caused by the list
+						// scrolling under a still pointer (wheel) must not fight the wheel.
 						OnMouseMove: func(_ *matrix.SyntheticMouseEvent) {
 							if idx != optIdx {
 								setIdx(optIdx)
@@ -690,7 +793,10 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 			})
 		}
 		popup = matrix.Portal(
-			matrix.PortalProps{ZIndex: 400, FocusTrap: true},
+			// Above Modal (500), Popover (600) and the Combobox dropdown (650), so a Select
+			// inside any of them opens on top of it instead of underneath.
+			matrix.PortalProps{ZIndex: 700, FocusTrap: true},
+			overlayKeys(popupKeys),
 			matrix.Box(
 				matrix.HostProps{
 					Style: style.Style{
@@ -706,9 +812,9 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 							ev.StopPropagation()
 							switch ev.Action {
 							case term.MouseWheelUp:
-								moveIdx(idx - 1)
+								moveBy(-1)
 							case term.MouseWheelDown:
-								moveIdx(idx + 1)
+								moveBy(1)
 							}
 						},
 					},
@@ -732,9 +838,9 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 								ev.StopPropagation()
 								switch ev.Action {
 								case term.MouseWheelUp:
-									moveIdx(idx - 1)
+									moveBy(-1)
 								case term.MouseWheelDown:
-									moveIdx(idx + 1)
+									moveBy(1)
 								}
 							},
 						},

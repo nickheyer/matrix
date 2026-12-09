@@ -22,6 +22,7 @@ type WindowsTerminal struct {
 	mu                 sync.Mutex
 	raw                bool
 	altScreen          bool
+	mouseEnabled       bool
 	kittyPushed        bool
 	schemeNotifyPushed bool
 	caps               Capabilities
@@ -85,6 +86,7 @@ func (t *WindowsTerminal) ApplyCapabilities(caps Capabilities) {
 	}
 }
 
+// EnterRaw switches the Windows console into Virtual Terminal raw mode and starts resize watching.
 func (t *WindowsTerminal) EnterRaw() error {
 	t.mu.Lock()
 	if t.raw {
@@ -106,7 +108,13 @@ func (t *WindowsTerminal) EnterRaw() error {
 	if t.altScreen {
 		seq += SeqEnterAltScreen
 	}
-	seq += SeqHideCursor + SeqEnableMouse + SeqEnableBracketPaste
+	seq += SeqHideCursor
+	// Mouse reporting belongs to the alternate screen (see UnixTerminal.enterRawLocked).
+	if t.altScreen {
+		seq += SeqEnableMouse
+		t.mouseEnabled = true
+	}
+	seq += SeqEnableBracketPaste
 	if t.caps.KittyKeyboard {
 		seq += SeqPushKittyKeyboard
 		t.kittyPushed = true
@@ -136,15 +144,13 @@ func (t *WindowsTerminal) watchResize() {
 			w, h, err := t.Size()
 			if err == nil && (w != lastW || h != lastH) {
 				lastW, lastH = w, h
-				select {
-				case t.resizeCh <- ResizeEvent{Width: w, Height: h}:
-				default:
-				}
+				sendLatestResize(t.resizeCh, ResizeEvent{Width: w, Height: h})
 			}
 		}
 	}
 }
 
+// Restore resets VT modes and restores the saved Windows console input/output modes.
 func (t *WindowsTerminal) Restore() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -161,7 +167,12 @@ func (t *WindowsTerminal) Restore() error {
 		seq += SeqPopKittyKeyboard
 		t.kittyPushed = false
 	}
-	seq += SeqDisableBracketPaste + SeqDisableMouse + SeqResetSGR + SeqShowCursor
+	seq += SeqDisableBracketPaste
+	if t.mouseEnabled {
+		seq += SeqDisableMouse
+		t.mouseEnabled = false
+	}
+	seq += SeqResetSGR + SeqShowCursor
 	if t.altScreen {
 		seq += SeqExitAltScreen
 	}
@@ -171,6 +182,7 @@ func (t *WindowsTerminal) Restore() error {
 	return nil
 }
 
+// Size returns the current Windows console window width and height in cells.
 func (t *WindowsTerminal) Size() (int, int, error) {
 	var info windows.ConsoleScreenBufferInfo
 	if err := windows.GetConsoleScreenBufferInfo(windows.Handle(t.out.Fd()), &info); err != nil {
@@ -181,6 +193,7 @@ func (t *WindowsTerminal) Size() (int, int, error) {
 	return w, h, nil
 }
 
+// Read waits for console input availability and reads raw VT bytes until Close is called.
 func (t *WindowsTerminal) Read(p []byte) (int, error) {
 	inH := windows.Handle(t.in.Fd())
 	for {
@@ -204,21 +217,33 @@ func (t *WindowsTerminal) Read(p []byte) (int, error) {
 		return t.in.Read(p)
 	}
 }
-func (t *WindowsTerminal) Write(p []byte) (int, error)      { return t.out.Write(p) }
-func (t *WindowsTerminal) ResizeCh() <-chan ResizeEvent     { return t.resizeCh }
+
+// Write writes encoded terminal output bytes to the console output handle.
+func (t *WindowsTerminal) Write(p []byte) (int, error) { return t.out.Write(p) }
+
+// ResizeCh returns the channel receiving console window resize events.
+func (t *WindowsTerminal) ResizeCh() <-chan ResizeEvent { return t.resizeCh }
+
+// ColorProfile returns the terminal's active [style.ColorProfile].
 func (t *WindowsTerminal) ColorProfile() style.ColorProfile {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.caps.ColorProfile
 }
+
+// SetTitle updates the console window title via OSC 2.
 func (t *WindowsTerminal) SetTitle(title string) error {
 	_, err := t.out.WriteString(FormatWindowTitle(title))
 	return err
 }
+
+// CopyClipboard copies text to the host clipboard via OSC 52.
 func (t *WindowsTerminal) CopyClipboard(text string) error {
 	_, err := t.out.WriteString(FormatOSC52Clipboard(text))
 	return err
 }
+
+// Close stops the console resize watcher and restores console modes.
 func (t *WindowsTerminal) Close() error {
 	t.mu.Lock()
 	if !t.closed {

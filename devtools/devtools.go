@@ -387,6 +387,10 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 	if lf.TotalCells > 0 {
 		diffPct = float64(lf.CellsChanged) * 100.0 / float64(lf.TotalCells)
 	}
+	paintPct := 0.0
+	if lf.TotalCells > 0 {
+		paintPct = float64(lf.CellsPainted) * 100.0 / float64(lf.TotalCells)
+	}
 	cachePct := 0.0
 	if lf.LayoutVisited+lf.LayoutSkipped > 0 {
 		cachePct = float64(lf.LayoutSkipped) * 100.0 / float64(lf.LayoutVisited+lf.LayoutSkipped)
@@ -434,6 +438,7 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 				matrix.Text(fmt.Sprintf("Heap %5.1fMB", float64(metrics.HeapAllocBytes)/(1024*1024)), style.Style{FG: th.TextSecondary, NoShrink: true}),
 				matrix.Text(fmt.Sprintf("Yields %3d", metrics.InterruptCount), style.Style{FG: th.TextSecondary, NoShrink: true}),
 				matrix.Text(fmt.Sprintf("Bailed %3d", lf.FibersBailed), style.Style{FG: th.Success, NoShrink: true}),
+				matrix.Text(fmt.Sprintf("Painted %3.0f%%", paintPct), style.Style{FG: th.Success, NoShrink: true}),
 			),
 			matrix.Text("Frame Time History (µs):", style.Style{FG: th.TextMuted, Attrs: style.AttrDim}),
 			ui.Sparkline(ui.SparklineProps{

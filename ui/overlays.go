@@ -37,18 +37,10 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 	p := mp.props
 	th := matrix.UseTheme(c)
 	win := matrix.UseWindowSize(c)
-	scrollY, setScrollY := matrix.UseState(c, 0)
+	scrollY, setScrollY := matrix.UseStateFunc(c, 0)
 	onBodyMeasure, bodyRect := matrix.UseMeasure(c)
 	onContentMeasure, contentRect := matrix.UseMeasure(c)
-
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
-		if ev.Key == term.KeyEscape {
-			ev.StopPropagation()
-			if p.OnClose != nil {
-				p.OnClose()
-			}
-		}
-	})
+	dialogFocus := useOverlayFocus(c, true, true, false)
 
 	w := p.Width
 	if w.IsAuto() {
@@ -57,7 +49,9 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 	maxW := max(20, win.W-4)
 	maxH := max(8, win.H-4)
 
-	maxScroll := max(0, contentRect.H-max(1, bodyRect.H))
+	bodyPad := style.PadXY(0, 1)
+	// The scrollable viewport is the body's inner height (its rect minus vertical padding).
+	maxScroll := max(0, contentRect.H-max(1, bodyRect.H-bodyPad.Vertical()))
 	if scrollY > maxScroll {
 		scrollY = maxScroll
 	}
@@ -82,19 +76,20 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 		matrix.HostProps{
 			ScrollY:  scrollY,
 			OnLayout: onBodyMeasure,
-			Style:    style.Style{FlexGrow: 1, Overflow: style.OverflowScroll, Padding: style.PadXY(0, 1)},
+			Style:    style.Style{FlexGrow: 1, Overflow: style.OverflowScroll, Padding: bodyPad},
 			Handlers: matrix.EventHandlers{
 				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 					if maxScroll <= 0 {
 						return
 					}
 					ev.StopPropagation()
-					switch ev.Action {
-					case term.MouseWheelUp:
-						setScrollY(max(0, scrollY-2))
-					case term.MouseWheelDown:
-						setScrollY(min(maxScroll, scrollY+2))
+					step := 2
+					if ev.Action == term.MouseWheelUp {
+						step = -2
+					} else if ev.Action != term.MouseWheelDown {
+						return
 					}
+					setScrollY(func(prev int) int { return max(0, min(maxScroll, min(maxScroll, prev)+step)) })
 				},
 			},
 		},
@@ -116,6 +111,15 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 
 	return matrix.Portal(
 		matrix.PortalProps{ZIndex: 500, FocusTrap: true},
+		dialogFocus.Tracker,
+		overlayKeys(func(ev *matrix.SyntheticKeyEvent) {
+			if ev.Key == term.KeyEscape {
+				ev.StopPropagation()
+				if p.OnClose != nil {
+					p.OnClose()
+				}
+			}
+		}),
 		matrix.Box(
 			matrix.HostProps{
 				Style: style.Style{
@@ -131,10 +135,16 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 							p.OnClose()
 						}
 					},
+					OnMouseDown: dialogFocus.NotePress,
 				},
 			},
 			matrix.Box(
 				matrix.HostProps{
+					// The dialog itself takes focus when nothing inside does, so keys never
+					// reach widgets behind the backdrop and Tab stays trapped even when the
+					// content has no controls.
+					FocusID:   dialogFocus.ID,
+					Focusable: dialogFocus.TabStop,
 					Style: style.Style{
 						Width:       w,
 						MaxWidth:    maxW,
@@ -190,8 +200,10 @@ type scoredCmd struct {
 func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	query, setQuery := matrix.UseState(c, "")
-	sel, setSel := matrix.UseState(c, 0)
-	scrollTop, setScrollTop := matrix.UseState(c, 0)
+	win, setWin := matrix.UseStateFunc(c, listWindow{})
+	sel, scrollTop := win.sel, win.top
+	setSel := func(i int) { setWin(func(w listWindow) listWindow { w.sel = i; return w }) }
+	paletteFocus := useOverlayFocus(c, true, false, false) // the auto-focused query input takes focus
 
 	const maxVisible = 10
 
@@ -215,7 +227,7 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 			out[i] = s.cmd
 		}
 		return out
-	}, query, len(p.Commands))
+	}, query, sliceIdentity(p.Commands), len(p.Commands))
 
 	visibleCount := min(maxVisible, len(filtered))
 	maxScroll := max(0, len(filtered)-maxVisible)
@@ -234,31 +246,22 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 		scrollTop = sel - visibleCount + 1
 	}
 
-	moveSel := func(next int) {
-		if len(filtered) == 0 {
-			return
-		}
-		next = max(0, min(len(filtered)-1, next))
-		setSel(next)
-		if next < scrollTop {
-			setScrollTop(next)
-		} else if next >= scrollTop+maxVisible {
-			setScrollTop(next - maxVisible + 1)
-		}
+	// Selection and scroll live in one functional state value so relative moves (key repeats,
+	// wheel notches) handled before the next render all apply.
+	nCmds := len(filtered)
+	moveBy := func(delta int) {
+		setWin(func(w listWindow) listWindow { return w.moveBy(delta, nCmds, maxVisible) })
 	}
-
+	moveTo := func(i int) {
+		setWin(func(w listWindow) listWindow { return w.moveTo(i, nCmds, maxVisible) })
+	}
+	// scrollBy scrolls the displayed window (which always contains the highlight) and keeps the
+	// highlight bounded within it.
 	scrollBy := func(delta int) {
-		if len(filtered) == 0 {
-			return
-		}
-		nextTop := max(0, min(maxScroll, scrollTop+delta))
-		setScrollTop(nextTop)
-		// Keep highlight bounded within the visible scrolled viewport.
-		if sel < nextTop {
-			setSel(nextTop)
-		} else if sel >= nextTop+maxVisible {
-			setSel(min(len(filtered)-1, nextTop+maxVisible-1))
-		}
+		setWin(func(w listWindow) listWindow {
+			shown := w.moveTo(w.clamp(nCmds, maxVisible).sel, nCmds, maxVisible)
+			return shown.scrollTo(shown.top+delta, nCmds, maxVisible)
+		})
 	}
 
 	execute := func(idx int) {
@@ -273,7 +276,7 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 		}
 	}
 
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
+	paletteKeys := func(ev *matrix.SyntheticKeyEvent) {
 		switch ev.Key {
 		case term.KeyEscape:
 			ev.StopPropagation()
@@ -282,27 +285,27 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 			}
 		case term.KeyUp:
 			ev.StopPropagation()
-			moveSel(sel - 1)
+			moveBy(-1)
 		case term.KeyDown:
 			ev.StopPropagation()
-			moveSel(sel + 1)
+			moveBy(1)
 		case term.KeyPageUp:
 			ev.StopPropagation()
-			moveSel(sel - maxVisible)
+			moveBy(-maxVisible)
 		case term.KeyPageDown:
 			ev.StopPropagation()
-			moveSel(sel + maxVisible)
+			moveBy(maxVisible)
 		case term.KeyHome:
 			ev.StopPropagation()
-			moveSel(0)
+			moveTo(0)
 		case term.KeyEnd:
 			ev.StopPropagation()
-			moveSel(len(filtered) - 1)
+			moveTo(nCmds - 1)
 		case term.KeyEnter:
 			ev.StopPropagation()
 			execute(sel)
 		}
-	})
+	}
 
 	endIdx := min(len(filtered), scrollTop+maxVisible)
 	rows := make([]matrix.Node, 0, max(0, endIdx-scrollTop))
@@ -326,11 +329,8 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 					NoShrink:       true,
 				},
 				Handlers: matrix.EventHandlers{
-					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
-						if sel != idx {
-							setSel(idx)
-						}
-					},
+					// Highlight follows real pointer motion only: an enter caused by the list
+					// scrolling under a still pointer (wheel) must not fight the wheel.
 					OnMouseMove: func(_ *matrix.SyntheticMouseEvent) {
 						if sel != idx {
 							setSel(idx)
@@ -371,18 +371,15 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 			Total:   len(filtered),
 			Focused: true,
 			OnScroll: func(nextTop int) {
-				setScrollTop(nextTop)
-				if sel < nextTop {
-					setSel(nextTop)
-				} else if sel >= nextTop+maxVisible {
-					setSel(min(len(filtered)-1, nextTop+maxVisible-1))
-				}
+				setWin(func(w listWindow) listWindow { return w.scrollTo(nextTop, nCmds, maxVisible) })
 			},
 		})
 	}
 
 	return matrix.Portal(
 		matrix.PortalProps{ZIndex: 800, FocusTrap: true},
+		paletteFocus.Tracker,
+		overlayKeys(paletteKeys),
 		matrix.Box(
 			matrix.HostProps{
 				Style: style.Style{
@@ -399,6 +396,7 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 							p.OnClose()
 						}
 					},
+					OnMouseDown: paletteFocus.NotePress,
 				},
 			},
 			matrix.Box(
@@ -435,8 +433,7 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 					AutoFocus:   true,
 					OnChange: func(v string) {
 						setQuery(v)
-						setSel(0)
-						setScrollTop(0)
+						setWin(func(listWindow) listWindow { return listWindow{} })
 					},
 					OnSubmit: func(_ string) { execute(sel) },
 				}),
@@ -448,6 +445,158 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 			),
 		),
 	)
+}
+
+// overlayFocus is the focus wiring useOverlayFocus hands to an overlay.
+type overlayFocus struct {
+	// ID goes on the overlay's container host (FocusID). TabStop is that host's Focusable: the
+	// container is a Tab stop only while it holds focus itself, so it traps Tab when nothing
+	// inside can take focus but never sits between the dialog's own controls, and clicking
+	// non-interactive dialog content never blurs the focused control.
+	ID      string
+	TabStop bool
+	// Tracker must be the first child of the overlay's Portal (nil when not active).
+	Tracker matrix.Node
+	// NotePress goes on the Portal's outermost host as OnMouseDown (nil when not active). A
+	// non-modal overlay does not need it.
+	NotePress func(*matrix.SyntheticMouseEvent)
+}
+
+// overlayFocusState is shared by useOverlayFocus and the tracker mounted inside the overlay.
+type overlayFocusState struct {
+	svc      matrix.RuntimeServices
+	id       string
+	nonModal bool   // focus may rest outside the overlay while it is open
+	shown    bool   // the tracker is mounted: the overlay's content is on screen
+	prev     string // focus just before the overlay's content mounted, restored on close
+	settled  string // focus after the overlay's latest commit
+	pressed  string // focus right after the latest mouse press inside the overlay
+	closing  string // non-modal: focus when the content unmounted, judged by useOverlayFocus
+}
+
+// useOverlayFocus implements WAI-ARIA dialog focus management for an overlay. When the
+// overlay's content mounts it remembers the focused element and, if takeFocus is set and no
+// control inside auto-focused itself, moves focus onto the overlay's container. When the
+// overlay closes or unmounts while focus is still inside it, focus returns to the remembered
+// element instead of falling back to an arbitrary registered widget; a focus move made by the
+// action that closed the overlay (a command focusing a field, an auto-focused inline editor)
+// is kept. A nonModal overlay (no backdrop holding presses, Tab may leave it) can be closed
+// while focus rests outside it, on a widget the user moved to; that focus is kept as well.
+func useOverlayFocus(c *matrix.Ctx, active, takeFocus, nonModal bool) overlayFocus {
+	id := "overlay-" + matrix.UseId(c)
+	svc := c.Services()
+	stRef := matrix.UseRef[*overlayFocusState](c, nil)
+	if stRef.Current == nil {
+		stRef.Current = &overlayFocusState{}
+	}
+	st := stRef.Current
+	st.svc, st.id, st.nonModal = svc, id, nonModal
+	// A non-modal overlay decides once the controls inside have unregistered: a commit runs the
+	// unmount cleanups of the overlay's content (children first) before this effect's cleanup
+	// and callback, also when the owner unmounts with it. Focus that was on one of those
+	// controls has been moved by the focus manager; focus outside the overlay has not.
+	settleClose := func() {
+		if closing := st.closing; closing != "" && svc != nil {
+			st.closing = ""
+			if svc.ActiveFocusID() != closing {
+				svc.SetFocus(st.prev)
+			}
+		}
+	}
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		settleClose()
+		return settleClose
+	}, active)
+	// Re-render when focus enters or leaves the container (only while active: a closed
+	// ContextMenu stays mounted and must not listen to every focus move).
+	subscribe := subscribeFocus(svc)
+	if !active {
+		subscribe = func(func()) matrix.Cleanup { return nil }
+	}
+	onContainer := matrix.UseSyncExternalStore(c, subscribe, func() bool {
+		return active && svc != nil && svc.ActiveFocusID() == id
+	}, active)
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		// Runs after the tracker recorded the previous focus and after every control inside
+		// the overlay registered (auto-focus included).
+		if !active || svc == nil || !st.shown {
+			return nil
+		}
+		if takeFocus && svc.ActiveFocusID() == st.prev {
+			svc.SetFocus(id)
+		}
+		st.settled = svc.ActiveFocusID()
+		return nil
+	}, active)
+	of := overlayFocus{ID: id, TabStop: onContainer}
+	if active && svc != nil {
+		of.Tracker = matrix.FC(overlayFocusTrackerComponent, st)
+		of.NotePress = func(*matrix.SyntheticMouseEvent) { st.pressed = svc.ActiveFocusID() }
+	}
+	return of
+}
+
+// overlayFocusTrackerComponent records where focus stands while an overlay is shown. Mounted
+// as the first child of the overlay's Portal, its layout effect runs before the controls inside
+// register (so it sees the focus from before the overlay) and its cleanup runs before they
+// unregister (so it still sees which of them holds focus). It re-renders on every focus move
+// and records the focus after each commit; a move made in the same event that closes the
+// overlay therefore never becomes "settled" and is respected.
+func overlayFocusTrackerComponent(c *matrix.Ctx, st *overlayFocusState) matrix.Node {
+	svc := st.svc
+	now := matrix.UseSyncExternalStore(c, subscribeFocus(svc), svc.ActiveFocusID)
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		st.prev = svc.ActiveFocusID()
+		st.settled, st.pressed, st.closing, st.shown = st.prev, "", "", true
+		return func() {
+			st.shown = false
+			switch cur := svc.ActiveFocusID(); {
+			case cur == "" || cur == st.id:
+				svc.SetFocus(st.prev)
+			case st.nonModal:
+				st.closing = cur
+			case cur == st.settled || cur == st.pressed:
+				svc.SetFocus(st.prev)
+			}
+		}
+	}, matrix.OnMount)
+	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
+		st.settled, st.pressed = svc.ActiveFocusID(), ""
+		return nil
+	}, now)
+	return nil
+}
+
+type focusSubscriber interface {
+	SubscribeFocus(fn func(activeID string)) matrix.Cleanup
+}
+
+// subscribeFocus adapts the runtime's focus-change notifications for UseSyncExternalStore.
+func subscribeFocus(svc matrix.RuntimeServices) func(func()) matrix.Cleanup {
+	return func(onChange func()) matrix.Cleanup {
+		if fs, ok := svc.(focusSubscriber); ok {
+			return fs.SubscribeFocus(func(string) { onChange() })
+		}
+		return nil
+	}
+}
+
+type keyCaptureProps struct {
+	fn func(*matrix.SyntheticKeyEvent)
+}
+
+func keyCaptureComponent(c *matrix.Ctx, p keyCaptureProps) matrix.Node {
+	matrix.UseKey(c, p.fn)
+	return nil
+}
+
+// overlayKeys subscribes fn to global keys for as long as the returned node is mounted. Mount
+// it only while an overlay is open, inside the overlay's Portal and before its content: global
+// handlers run newest-first, and effects of one commit run children-first in tree order, so an
+// overlay inside another one (a Select dropdown inside a Modal) handles Escape before its
+// container, whether it opened later or in the same commit.
+func overlayKeys(fn func(*matrix.SyntheticKeyEvent)) matrix.Node {
+	return matrix.FC(keyCaptureComponent, keyCaptureProps{fn: fn})
 }
 
 func fuzzyScore(hay, needle string) (int, bool) {

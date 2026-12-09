@@ -2,6 +2,7 @@ package devtools
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nickheyer/matrix"
@@ -173,7 +175,7 @@ func (s *RemoteServer) handleConn(conn net.Conn) {
 		case "snapshot":
 			snap := &RemoteSnapshot{
 				Metrics:       s.eng.MetricsSnapshot(),
-				Tree:          remoteFiberFromSnapshot(s.eng.FiberTreeSnapshot()),
+				Tree:          remoteFiberFromSnapshot(s.treeSnapshot()),
 				PaintFlashing: s.eng.PaintFlashing(),
 				WindowSize:    s.eng.WindowSize(),
 			}
@@ -191,6 +193,27 @@ func (s *RemoteServer) handleConn(conn net.Conn) {
 			_ = enc.Encode(rpcResponse{OK: false, Error: "unknown cmd: " + req.Cmd})
 		}
 	}
+	// A request the scanner gave up on (longer than its 4 MiB limit) ends the connection; the
+	// client is told why instead of just being hung up on.
+	if err := sc.Err(); err != nil {
+		_ = enc.Encode(rpcResponse{OK: false, Error: err.Error()})
+	}
+}
+
+// treeSnapshot returns the application's Fiber tree as its render goroutine last captured it.
+// Right after attaching there may be no capture yet (the engine takes one with its next
+// frame), so the first request waits a moment for it instead of answering without a tree.
+func (s *RemoteServer) treeSnapshot() *fiber.FiberSnapshot {
+	tree := s.eng.FiberTreeSnapshot()
+	for i := 0; tree == nil && i < 50; i++ {
+		select {
+		case <-s.closeCh:
+			return nil
+		case <-time.After(5 * time.Millisecond):
+		}
+		tree = s.eng.FiberTreeSnapshot()
+	}
+	return tree
 }
 
 func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
@@ -198,7 +221,10 @@ func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
 		return nil
 	}
 	var rect *term.Rect
-	if s.Rect != nil {
+	if s.HasBounds {
+		r := s.Bounds
+		rect = &r
+	} else if s.Rect != nil {
 		r := s.Rect.Rect
 		rect = &r
 	}
@@ -248,12 +274,20 @@ func inspectFromRemote(r *RemoteFiberNode) *inspectNode {
 	return n
 }
 
+// remoteCallTimeout bounds one request/response exchange with the target application.
+const remoteCallTimeout = 2 * time.Second
+
+var errRemoteBroken = errors.New("devtools: remote connection is broken")
+
 // RemoteClient connects to a running Matrix app's DevTools Unix domain socket.
+// It is safe for concurrent use.
 type RemoteClient struct {
-	mu   sync.Mutex
-	conn net.Conn
-	sc   *bufio.Scanner
-	enc  *json.Encoder
+	mu       sync.Mutex // Serializes request/response exchanges
+	conn     net.Conn
+	sc       *bufio.Scanner
+	enc      *json.Encoder
+	broken   atomic.Bool
+	sockPath string // Where the client was dialed, so a session can replace it once it is broken
 }
 
 // ConnectUnix dials a Matrix DevTools Unix domain socket at sockPath.
@@ -265,37 +299,48 @@ func ConnectUnix(sockPath string) (*RemoteClient, error) {
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	return &RemoteClient{
-		conn: conn,
-		sc:   sc,
-		enc:  json.NewEncoder(conn),
+		conn:     conn,
+		sc:       sc,
+		enc:      json.NewEncoder(conn),
+		sockPath: sockPath,
 	}, nil
 }
 
-// Close closes the remote DevTools socket connection.
+// Close closes the remote DevTools socket connection. A call in progress on another goroutine
+// is interrupted and returns an error.
 func (c *RemoteClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != nil {
-		return c.conn.Close()
-	}
-	return nil
+	c.broken.Store(true)
+	return c.conn.Close()
 }
 
+// call performs one exchange. The target may stop answering at any time (paused in a debugger,
+// deadlocked, suspended), so every exchange has a deadline; after a failed or timed-out
+// exchange the stream may hold half a response, so the connection is closed and every later
+// call fails at once - the caller reconnects.
 func (c *RemoteClient) call(req rpcRequest) (rpcResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.enc.Encode(req); err != nil {
+	if c.broken.Load() {
+		return rpcResponse{}, errRemoteBroken
+	}
+	fail := func(err error) (rpcResponse, error) {
+		c.broken.Store(true)
+		_ = c.conn.Close()
 		return rpcResponse{}, err
+	}
+	_ = c.conn.SetDeadline(time.Now().Add(remoteCallTimeout))
+	if err := c.enc.Encode(req); err != nil {
+		return fail(err)
 	}
 	if !c.sc.Scan() {
 		if err := c.sc.Err(); err != nil {
-			return rpcResponse{}, err
+			return fail(err)
 		}
-		return rpcResponse{}, errors.New("devtools: remote closed connection")
+		return fail(errors.New("devtools: remote closed connection"))
 	}
 	var resp rpcResponse
 	if err := json.Unmarshal(c.sc.Bytes(), &resp); err != nil {
-		return rpcResponse{}, err
+		return fail(err)
 	}
 	if !resp.OK {
 		return resp, errors.New(resp.Error)
@@ -351,56 +396,108 @@ type remoteAppProps struct {
 	sockPath string
 }
 
+// remoteSession owns the connection of a standalone DevTools app to its target. The app polls
+// from a timer goroutine, issues commands in response to input, and is torn down from yet
+// another goroutine, so which client is current is guarded by a mutex; the exchanges themselves
+// run outside it, on the client.
+type remoteSession struct {
+	mu       sync.Mutex
+	client   *RemoteClient
+	owns     bool // The session dialed the client itself and closes it
+	sockPath string
+	closed   bool
+	hlSeq    atomic.Uint64 // Latest highlight request; older ones still queued are skipped
+}
+
+// get returns the current client, dialing sockPath when there is none.
+func (s *remoteSession) get() (*RemoteClient, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errRemoteBroken
+	}
+	if s.client != nil {
+		return s.client, nil
+	}
+	if s.sockPath == "" {
+		return nil, errors.New("no socket path")
+	}
+	cl, err := ConnectUnix(s.sockPath)
+	if err != nil {
+		return nil, err
+	}
+	s.client, s.owns = cl, true
+	return cl, nil
+}
+
+// drop forgets cl after it failed, unless another goroutine already replaced it.
+func (s *remoteSession) drop(cl *RemoteClient) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != cl {
+		return
+	}
+	if s.owns {
+		_ = cl.Close()
+	}
+	if s.sockPath == "" && cl.broken.Load() {
+		// A client handed in without a socket path is as broken as any other after a failed or
+		// timed-out exchange (it never answers again): replace it by dialing where it came from.
+		s.sockPath = cl.sockPath
+	}
+	if s.sockPath != "" {
+		s.client = nil
+	}
+}
+
+// open makes the session usable (again). The effect that closes the session on unmount can run
+// more than once for the same component (StrictMode, a hidden Activity shown again), and each
+// run starts from an open session.
+func (s *remoteSession) open() {
+	s.mu.Lock()
+	s.closed = false
+	s.mu.Unlock()
+}
+
+func (s *remoteSession) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	if s.client != nil && s.owns {
+		_ = s.client.Close()
+		s.client = nil
+	}
+}
+
 func remoteDevToolsComponent(c *matrix.Ctx, p remoteAppProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	app := matrix.UseApp(c)
-	clientRef := matrix.UseRef(c, p.client)
-	ownsClientRef := matrix.UseRef(c, p.client == nil)
+	services := c.Services()
+	sessRef := matrix.UseRef(c, (*remoteSession)(nil))
+	if sessRef.Current == nil {
+		sessRef.Current = &remoteSession{client: p.client, owns: p.client == nil, sockPath: p.sockPath}
+	}
+	sess := sessRef.Current
 	snap, setSnap := matrix.UseState(c, (*RemoteSnapshot)(nil))
 	connErr, setConnErr := matrix.UseState(c, "waiting for app...")
 
-	getClient := func() (*RemoteClient, error) {
-		if clientRef.Current != nil {
-			return clientRef.Current, nil
-		}
-		if p.sockPath == "" {
-			return nil, errors.New("no socket path")
-		}
-		cl, err := ConnectUnix(p.sockPath)
-		if err != nil {
-			return nil, err
-		}
-		clientRef.Current = cl
-		ownsClientRef.Current = true
-		return cl, nil
-	}
-
-	dropClient := func() {
-		if clientRef.Current != nil && ownsClientRef.Current {
-			_ = clientRef.Current.Close()
-		}
-		if p.sockPath != "" {
-			clientRef.Current = nil
-		}
-	}
-
 	poll := func() {
-		cl, err := getClient()
+		cl, err := sess.get()
 		if err != nil {
 			setConnErr("waiting for " + p.sockPath + "...")
 			return
 		}
 		s, err := cl.Snapshot()
 		if err != nil {
-			dropClient()
+			sess.drop(cl)
 			// Retry once immediately in case a new child demo just rebound the socket.
-			if cl2, err2 := getClient(); err2 == nil {
+			if cl2, err2 := sess.get(); err2 == nil {
 				if s2, err3 := cl2.Snapshot(); err3 == nil {
 					setConnErr("")
 					setSnap(s2)
 					return
 				}
-				dropClient()
+				sess.drop(cl2)
 			}
 			setConnErr("reconnecting...")
 			return
@@ -408,15 +505,20 @@ func remoteDevToolsComponent(c *matrix.Ctx, p remoteAppProps) matrix.Node {
 		setConnErr("")
 		setSnap(s)
 	}
+	// Commands answer input, and the target may take a while (or forever) to answer: they run
+	// off the UI goroutine so the DevTools window itself always stays responsive.
+	background := func(fn func()) {
+		if services != nil {
+			services.SpawnWorker(context.Background(), func(context.Context) { fn() })
+		} else {
+			go fn()
+		}
+	}
 
 	matrix.UseEffect(c, func() matrix.Cleanup {
+		sess.open()
 		poll()
-		return func() {
-			if clientRef.Current != nil && ownsClientRef.Current {
-				_ = clientRef.Current.Close()
-				clientRef.Current = nil
-			}
-		}
+		return sess.close
 	}, matrix.OnMount)
 
 	matrix.UseInterval(c, 100*time.Millisecond, poll)
@@ -425,20 +527,34 @@ func remoteDevToolsComponent(c *matrix.Ctx, p remoteAppProps) matrix.Node {
 	data.title = "Matrix DevTools Pro (Remote: " + p.sockPath + ")"
 	data.onClose = app.Quit
 	data.setFlash = func(v bool) {
-		if cl, err := getClient(); err == nil {
+		background(func() {
+			cl, err := sess.get()
+			if err != nil {
+				return
+			}
 			if err := cl.SetPaintFlashing(v); err != nil {
-				dropClient()
+				sess.drop(cl)
 				return
 			}
 			poll()
-		}
+		})
 	}
 	data.setHighlight = func(r *term.Rect) {
-		if cl, err := getClient(); err == nil {
-			if err := cl.SetHighlightRect(r); err != nil {
-				dropClient()
-			}
+		var rect *term.Rect
+		if r != nil {
+			cp := *r
+			rect = &cp
 		}
+		seq := sess.hlSeq.Add(1)
+		background(func() {
+			cl, err := sess.get()
+			if err != nil || sess.hlSeq.Load() != seq {
+				return
+			}
+			if err := cl.SetHighlightRect(rect); err != nil {
+				sess.drop(cl)
+			}
+		})
 	}
 	if snap != nil {
 		data.metrics = snap.Metrics

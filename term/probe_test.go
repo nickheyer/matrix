@@ -43,20 +43,20 @@ func TestParseOSC11Color(t *testing.T) {
 
 func TestInputParserTerminalResponses(t *testing.T) {
 	stream := strings.Join([]string{
-		"\x1b[?2026;2$y",                       // DECRPM sync output supported (reset)
-		"\x1b[?2031;1$y",                       // DECRPM color scheme notify supported (set)
-		"\x1b[?997;2n",                         // Mode 2031 light scheme
-		"\x1b]11;rgb:f6f6/f8f8/fafa\x1b\\",     // OSC 11 (ST terminated)
-		"\x1b]11;rgb:1616/1616/1e1e\x07",       // OSC 11 (BEL terminated)
-		"\x1b]52;c;ignored\x07",                // Unknown/other OSC silently swallowed
-		"\x1b[?1u",                             // Kitty keyboard query response
-		"\x1b[6;20;10t",                        // XTWINOPS cell size (h=20, w=10)
-		"\x1bP>|ghostty 1.1.0\x1b\\",           // XTVERSION DCS
-		"\x1bPother-dcs\x1b\\",                 // Unknown DCS swallowed
-		"\x1b_Gi=31;OK\x1b\\",                  // Kitty graphics OK APC
-		"\x1b_Gi=99;EINVAL:bad\x1b\\",          // Kitty graphics error APC
-		"\x1b_other-apc\x1b\\",                 // Unknown APC swallowed
-		"\x1b[?62;1;2;4;6;9;15;22c",            // DA1 with Sixel (4)
+		"\x1b[?2026;2$y",                   // DECRPM sync output supported (reset)
+		"\x1b[?2031;1$y",                   // DECRPM color scheme notify supported (set)
+		"\x1b[?997;2n",                     // Mode 2031 light scheme
+		"\x1b]11;rgb:f6f6/f8f8/fafa\x1b\\", // OSC 11 (ST terminated)
+		"\x1b]11;rgb:1616/1616/1e1e\x07",   // OSC 11 (BEL terminated)
+		"\x1b]52;c;ignored\x07",            // Unknown/other OSC silently swallowed
+		"\x1b[?1u",                         // Kitty keyboard query response
+		"\x1b[6;20;10t",                    // XTWINOPS cell size (h=20, w=10)
+		"\x1bP>|ghostty 1.1.0\x1b\\",       // XTVERSION DCS
+		"\x1bPother-dcs\x1b\\",             // Unknown DCS swallowed
+		"\x1b_Gi=31;OK\x1b\\",              // Kitty graphics OK APC
+		"\x1b_Gi=99;EINVAL:bad\x1b\\",      // Kitty graphics error APC
+		"\x1b_other-apc\x1b\\",             // Unknown APC swallowed
+		"\x1b[?62;1;2;4;6;9;15;22c",        // DA1 with Sixel (4)
 	}, "")
 
 	// Feed 1 byte at a time to stress chunk boundaries across every sequence type!
@@ -202,7 +202,7 @@ func TestProbeStateResolutionAndNegativeEvidence(t *testing.T) {
 
 	ps.ApplyEvent(DECRPMEvent{Mode: 2026, Status: 2})
 	ps.ApplyEvent(DECRPMEvent{Mode: 2031, Status: 2})
-	ps.ApplyEvent(ColorSchemeEvent{Dark: false}) // OS reports light
+	ps.ApplyEvent(ColorSchemeEvent{Dark: false})                            // OS reports light
 	ps.ApplyEvent(BackgroundColorEvent{Color: style.RGB(0x16, 0x16, 0x1e)}) // Terminal bg is dark -> wins!
 	ps.ApplyEvent(KittyKeyboardEvent{Flags: 1})
 	ps.ApplyEvent(CellSizeEvent{WidthPx: 9, HeightPx: 18})

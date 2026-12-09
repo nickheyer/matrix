@@ -171,6 +171,13 @@ func ParseStroke(token string) (Stroke, error) {
 	if extraShift {
 		hasShift = true
 	}
+	// term.KeyEvent.String() folds Shift into the typed character for every text key other than
+	// a-z when no Ctrl/Alt/Super is held ("?" never arrives as "shift+/" or "shift+?"), so such a
+	// stroke could never match. Reject it instead of compiling a binding that silently never fires.
+	if hasShift && !hasCtrl && !hasAlt && !hasSuper && utf8.RuneCountInString(canonKey) == 1 &&
+		(canonKey[0] < 'a' || canonKey[0] > 'z') {
+		return Stroke{}, fmt.Errorf("%q can never match: Shift is folded into the typed character, bind that character instead (e.g. \"?\" rather than \"shift+/\")", token)
+	}
 
 	// Build canonical string in exact term.KeyEvent.String() order: ctrl, alt, super, shift, key.
 	var canonParts []string

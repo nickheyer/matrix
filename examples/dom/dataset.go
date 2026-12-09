@@ -182,7 +182,7 @@ func (ds *dataset) rowAt(idx int) rowSnapshot {
 
 func (ds *dataset) mutateRow(idx int, epoch uint8) {
 	v := atomic.LoadUint64(&ds.metrics[idx])
-	st, cpu, mem, lat, req, _ := unpackMetrics(v)
+	_, cpu, mem, lat, req, _ := unpackMetrics(v)
 	r := nextXor64(ds.rngState ^ uint64(idx+1))
 	ds.rngState = r
 
@@ -194,14 +194,14 @@ func (ds *dataset) mutateRow(idx int, epoch uint8) {
 	lat = max(5, min(4800, lat+deltaLat))
 	req = max(50, min(250000, req+deltaReq))
 
-	if cpu >= 850 || lat >= 1100 {
+	var st uint8
+	switch {
+	case cpu >= 850 || lat >= 1100:
 		st = 3
-	} else if cpu >= 580 || lat >= 380 {
+	case cpu >= 580 || lat >= 380:
 		st = 2
-	} else if req >= 18000 {
+	case req >= 18000:
 		st = 1
-	} else {
-		st = 0
 	}
 
 	atomic.StoreUint64(&ds.metrics[idx], packMetrics(st, cpu, mem, lat, req, epoch))

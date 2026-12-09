@@ -13,6 +13,7 @@ import (
 // Placement controls how a Popover or Tooltip aligns relative to its anchor Rect.
 type Placement uint8
 
+// Placement constants choose how a [Popover] or [Tooltip] aligns relative to its anchor.
 const (
 	PlacementBottomStart Placement = iota
 	PlacementBottomCenter
@@ -141,18 +142,9 @@ func popoverComponent(c *matrix.Ctx, pp popoverComponentProps) matrix.Node {
 	win := matrix.UseWindowSize(c)
 	onTriggerMeasure, triggerRect := matrix.UseMeasure(c)
 	onPopMeasure, popRect := matrix.UseMeasure(c)
-
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
-		if !p.Open {
-			return
-		}
-		if ev.Key == term.KeyEscape {
-			ev.StopPropagation()
-			if p.OnClose != nil {
-				p.OnClose()
-			}
-		}
-	})
+	// A trapping popover holds focus while open; any popover hands focus that was inside it
+	// back to the widget that had it before, instead of an arbitrary one.
+	popFocus := useOverlayFocus(c, p.Open, p.FocusTrap, true)
 
 	var triggerNode matrix.Node
 	if p.Trigger != nil {
@@ -198,8 +190,10 @@ func popoverComponent(c *matrix.Ctx, pp popoverComponentProps) matrix.Node {
 
 	card := matrix.Box(
 		matrix.HostProps{
-			TestID:   p.TestID,
-			OnLayout: onPopMeasure,
+			FocusID:   popFocus.ID,
+			Focusable: popFocus.TabStop,
+			TestID:    p.TestID,
+			OnLayout:  onPopMeasure,
 			Style: style.Style{
 				Position:    style.PositionAbsolute,
 				Left:        style.IntPtr(x),
@@ -236,6 +230,16 @@ func popoverComponent(c *matrix.Ctx, pp popoverComponentProps) matrix.Node {
 
 	portal := matrix.Portal(
 		matrix.PortalProps{ZIndex: z, FocusTrap: p.FocusTrap},
+		popFocus.Tracker,
+		// Subscribed only while open so a popover inside another overlay gets Escape first.
+		overlayKeys(func(ev *matrix.SyntheticKeyEvent) {
+			if ev.Key == term.KeyEscape {
+				ev.StopPropagation()
+				if p.OnClose != nil {
+					p.OnClose()
+				}
+			}
+		}),
 		matrix.Box(
 			matrix.HostProps{
 				Style: backdropStyle,
@@ -281,6 +285,7 @@ func tooltipComponent(c *matrix.Ctx, tp tooltipComponentProps) matrix.Node {
 	win := matrix.UseWindowSize(c)
 	visible, setVisible := matrix.UseState(c, false)
 	onMeasure, anchor := matrix.UseMeasure(c)
+	onTipMeasure, tipRect := matrix.UseMeasure(c)
 	timerStopRef := matrix.UseRef[matrix.Cleanup](c, nil)
 
 	cancelTimer := func() {
@@ -318,9 +323,9 @@ func tooltipComponent(c *matrix.Ctx, tp tooltipComponentProps) matrix.Node {
 	}
 	onLeave := func(_ *matrix.SyntheticMouseEvent) {
 		cancelTimer()
-		if visible {
-			setVisible(false)
-		}
+		// Unconditionally: the delay timer may already have shown the tooltip in an update
+		// this render has not seen yet.
+		setVisible(false)
 	}
 
 	wrapped := matrix.Box(
@@ -368,6 +373,12 @@ func tooltipComponent(c *matrix.Ctx, tp tooltipComponentProps) matrix.Node {
 		body = matrix.Text(p.Text, style.Style{FG: th.TextPrimary, TextWrap: style.WrapWord})
 	}
 
+	if tipRect.H > 0 {
+		// Place by the rendered size (rich Content can be any height); the estimate above is
+		// only used for the first layout pass of the frame.
+		popH = tipRect.H
+	}
+
 	placement := p.Placement
 	if placement == PlacementBottomStart && p.Placement == 0 {
 		// Default tooltip placement: above target, flipping below if near top edge.
@@ -379,7 +390,8 @@ func tooltipComponent(c *matrix.Ctx, tp tooltipComponentProps) matrix.Node {
 		matrix.PortalProps{ZIndex: 950},
 		matrix.Box(
 			matrix.HostProps{
-				TestID: p.TestID,
+				TestID:   p.TestID,
+				OnLayout: onTipMeasure,
 				Style: style.Style{
 					Position:      style.PositionAbsolute,
 					Left:          style.IntPtr(x),
@@ -440,7 +452,6 @@ func contextMenuComponent(c *matrix.Ctx, cp contextMenuComponentProps) matrix.No
 	p := cp.props
 	th := matrix.UseTheme(c)
 	win := matrix.UseWindowSize(c)
-	menuFocus := matrix.UseFocus(c, matrix.FocusOpts{})
 
 	localOpen, setLocalOpen := matrix.UseState(c, false)
 	localPos, setLocalPos := matrix.UseState(c, struct{ x, y int }{})
@@ -453,13 +464,9 @@ func contextMenuComponent(c *matrix.Ctx, cp contextMenuComponentProps) matrix.No
 	}
 
 	// Move keyboard focus into the floating menu while open so focused background widgets
-	// (e.g. VirtualList or CodeEditor) cannot swallow Up/Down/Enter/Escape before the menu sees them.
-	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
-		if isOpen {
-			menuFocus.Focus()
-		}
-		return nil
-	}, isOpen)
+	// (e.g. VirtualList or CodeEditor) cannot swallow Up/Down/Enter/Escape before the menu sees
+	// them, and hand it back to the previously focused widget once the menu closes.
+	menuFocus := useOverlayFocus(c, isOpen, true, false)
 
 	closeMenu := func() {
 		if localOpen {
@@ -503,10 +510,7 @@ func contextMenuComponent(c *matrix.Ctx, cp contextMenuComponentProps) matrix.No
 		}
 	}
 
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
-		if !isOpen {
-			return
-		}
+	menuKeys := func(ev *matrix.SyntheticKeyEvent) {
 		switch ev.Key {
 		case term.KeyEscape:
 			ev.StopPropagation()
@@ -527,7 +531,7 @@ func contextMenuComponent(c *matrix.Ctx, cp contextMenuComponentProps) matrix.No
 			ev.StopPropagation()
 			invoke(sel)
 		}
-	})
+	}
 
 	var trigger matrix.Node
 	if len(cp.children) > 0 {
@@ -631,11 +635,7 @@ func contextMenuComponent(c *matrix.Ctx, cp contextMenuComponentProps) matrix.No
 					NoShrink:       true,
 				},
 				Handlers: matrix.EventHandlers{
-					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
-						if !item.Disabled && sel != idx {
-							setSel(idx)
-						}
-					},
+					// Highlight follows real pointer motion only (see Select).
 					OnMouseMove: func(_ *matrix.SyntheticMouseEvent) {
 						if !item.Disabled && sel != idx {
 							setSel(idx)
@@ -661,6 +661,8 @@ func contextMenuComponent(c *matrix.Ctx, cp contextMenuComponentProps) matrix.No
 
 	portal := matrix.Portal(
 		matrix.PortalProps{ZIndex: 850, FocusTrap: true},
+		menuFocus.Tracker,
+		overlayKeys(menuKeys),
 		matrix.Box(
 			matrix.HostProps{
 				Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)},

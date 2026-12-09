@@ -139,32 +139,60 @@ func randomUTF8Offset(rng *rand.Rand, s string) int {
 	return offs[rng.Intn(len(offs))]
 }
 
-func TestPieceTable10MBPerformance(t *testing.T) {
-	// Build a ~10MB document (~200k lines).
+// Edits and line reads cost the same on a 10MB document as on a 160KB one: each operation works
+// on O(log pieces) of the tree, never on the document. The cost is measured with
+// testing.AllocsPerRun (so background runtime allocations cannot pollute the check), and the tree
+// stays balanced with a piece count bounded by the number of edits.
+func TestPieceTableEditCostDoesNotGrowWithDocumentSize(t *testing.T) {
 	line := "func processEvent(id int, payload string) error { return nil }\n"
-	const targetLines = 160_000
-	var sb strings.Builder
-	sb.Grow(len(line) * targetLines)
-	for i := 0; i < targetLines; i++ {
-		sb.WriteString(line)
-	}
-	pt := NewPieceTable(sb.String())
-	if pt.Len() < 9_500_000 || pt.LineCount() != targetLines+1 {
-		t.Fatalf("unexpected 10MB setup: bytes=%d lines=%d", pt.Len(), pt.LineCount())
-	}
+	const edits = 500
+	run := func(lines int) float64 {
+		src := strings.Repeat(line, lines)
+		pt := NewPieceTable(src)
+		if pt.Len() != len(line)*lines || pt.LineCount() != lines+1 {
+			t.Fatalf("setup: bytes=%d lines=%d", pt.Len(), pt.LineCount())
+		}
+		for i := 0; i < edits; i++ {
+			ln := (i * 317) % lines
+			off := pt.LineOffset(ln)
+			pt.Insert(off, "// edit\n")
+			_ = pt.Line(ln)
+			pt.Delete(off, 3)
+		}
+		verifyRBInvariants(t, pt)
+		if n := countPieces(pt); n > 1+3*edits {
+			t.Fatalf("%d pieces after %d edits: the tree fragments beyond the edits made", n, edits)
+		}
 
-	start := time.Now()
-	for i := 0; i < 500; i++ {
-		off := pt.LineOffset((i * 317) % targetLines)
-		pt.Insert(off, "// edit\n")
-		_ = pt.Line((i * 317) % targetLines)
-		pt.Delete(off, 3)
+		ptBench := NewPieceTable(src)
+		step := 0
+		allocs := testing.AllocsPerRun(100, func() {
+			ln := (step * 317) % lines
+			step++
+			off := ptBench.LineOffset(ln)
+			ptBench.Insert(off, "// edit\n")
+			_ = ptBench.Line(ln)
+			ptBench.Delete(off, 3)
+		})
+		verifyRBInvariants(t, ptBench)
+		return allocs
 	}
-	elapsed := time.Since(start)
-	if elapsed > 2*time.Second {
-		t.Fatalf("500 edits + line queries on 10MB PieceTable took too long: %v", elapsed)
+	small, big := run(2_500), run(160_000) // about 160KB and 10MB
+	if big > 2*small+2 {
+		t.Fatalf("edit+read allocated %.1f times/op on a 10MB document vs %.1f on a 160KB one: edits scale with the document", big, small)
 	}
-	verifyRBInvariants(t, pt)
+}
+
+// countPieces returns the number of pieces (tree nodes) of pt.
+func countPieces(pt *PieceTable) int {
+	var count func(n *rbNode) int
+	count = func(n *rbNode) int {
+		if n == pt.sentinel {
+			return 0
+		}
+		return 1 + count(n.left) + count(n.right)
+	}
+	return count(pt.root)
 }
 
 func TestDocumentMultiCursorSelectionAndUndoRedo(t *testing.T) {
@@ -355,5 +383,84 @@ func BenchmarkPieceTableViewportRead10MB(b *testing.B) {
 		for row := 0; row < 40; row++ {
 			_ = pt.Line(start + row)
 		}
+	}
+}
+
+// Smart Home goes to the first non-blank grapheme cluster. A combining mark right after the indent
+// belongs to the last indent space, so the caret must stop before that space, never between the
+// space and its mark (typing there would split the cluster).
+func TestSmartHomeStopsOnClusterBoundary(t *testing.T) {
+	doc := NewDocument("x\n    ́y")
+	doc.SetCursor(doc.Len())
+	doc.Move(MoveHome, false, false, 10)
+	if got, want := doc.PrimaryCursor().Active, len("x\n   "); got != want {
+		t.Fatalf("Smart Home -> byte %d, want %d (start of the space carrying U+0301)", got, want)
+	}
+	doc.Move(MoveHome, false, false, 10)
+	if got, want := doc.PrimaryCursor().Active, len("x\n"); got != want {
+		t.Fatalf("second Smart Home -> byte %d, want line start %d", got, want)
+	}
+}
+
+func TestFirstMatchAtAndFirstCursorAt(t *testing.T) {
+	matches := []Match{
+		{Start: 2, End: 5},
+		{Start: 10, End: 14},
+		{Start: 20, End: 25},
+		{Start: 30, End: 32},
+	}
+	lineMatches := []int{0, 2, 3}
+	matchCases := []struct {
+		off  int
+		want int
+	}{
+		{0, 0},
+		{2, 0},
+		{4, 0},
+		{5, 1},  // End is exclusive: match 0 ended at 5, so skip to lineMatches[1] (match 2)
+		{19, 1},
+		{24, 1},
+		{25, 2}, // skip match 2, go to lineMatches[2] (match 3)
+		{31, 2},
+		{32, 3}, // past all matches
+		{99, 3},
+	}
+	for _, tc := range matchCases {
+		if got := firstMatchAt(matches, lineMatches, tc.off); got != tc.want {
+			t.Errorf("firstMatchAt(off=%d) = %d, want %d", tc.off, got, tc.want)
+		}
+	}
+	if got := firstMatchAt(matches, nil, 0); got != 0 {
+		t.Errorf("firstMatchAt(empty) = %d, want 0", got)
+	}
+
+	cursors := []Selection{
+		{Anchor: 3, Active: 3},   // caret at 3
+		{Anchor: 12, Active: 8},  // reversed selection [8, 12)
+		{Anchor: 15, Active: 15}, // caret at 15
+		{Anchor: 20, Active: 24}, // selection [20, 24)
+	}
+	cursorCases := []struct {
+		off  int
+		want int
+	}{
+		{0, 0},
+		{3, 0},  // End() >= 3 matches caret at 3
+		{4, 1},  // past caret at 3 -> reversed selection
+		{8, 1},
+		{12, 1}, // End() == 12 >= 12
+		{13, 2},
+		{15, 2},
+		{16, 3},
+		{24, 3},
+		{25, 4},
+	}
+	for _, tc := range cursorCases {
+		if got := firstCursorAt(cursors, tc.off); got != tc.want {
+			t.Errorf("firstCursorAt(off=%d) = %d, want %d", tc.off, got, tc.want)
+		}
+	}
+	if got := firstCursorAt(nil, 10); got != 0 {
+		t.Errorf("firstCursorAt(empty) = %d, want 0", got)
 	}
 }

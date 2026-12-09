@@ -1,6 +1,7 @@
 package layout
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -14,84 +15,215 @@ type PaintResult struct {
 	Cursor        term.CursorState
 	LayerHits     int
 	LayerRepaints int
+	// Incremental reports that the frame was produced by repainting the damaged regions of the
+	// previous frame instead of painting from scratch.
+	Incremental bool
+	// CellsPainted is the number of cells the frame repainted: every cell of the buffer for a
+	// paint from scratch, the area of the damaged regions for an incremental one (0 when nothing
+	// on screen changed).
+	CellsPainted int
+
+	cursorRequests int // nodes that asked for the hardware cursor where it can be seen
 }
 
 // Paint renders the root layout tree and all Portal overlay trees into buf, respecting z-index,
 // overflow clipping, alpha compositing, offscreen layer surfaces, borders, drop shadows, and gradients.
+//
+// buf is left holding the complete frame. When the same root is painted into the same buffer
+// again and nobody has cleared, resized or (ExternalDirty) scribbled all over it in between,
+// Paint repaints only the cells that can have changed and marks only their rows dirty; see
+// damage.go. Rectangles that were drawn over the frame and declared with
+// [term.Buffer.Invalidate] count as changed. The frame it produces is always the one a paint
+// from scratch would produce.
 func Paint(root *Node, portals []*Node, buf *term.Buffer, baseBG style.Color, highlight *term.Rect) PaintResult {
 	var res PaintResult
+	var hl term.Rect
+	if highlight != nil {
+		hl = *highlight
+	}
+	if root == nil {
+		buf.Clear(baseBG)
+		paintOverlays(nil, orderOverlays(nil, portals), buf, &res)
+		paintHighlight(buf, hl)
+		return res
+	}
 
-	rootUsedDamage := false
-	if root != nil {
-		// Automatically composite the primary root tree via its offscreen layer when floating
-		// Portal overlays are present (or when Style.Layer is opted in), so dragging or updating
-		// a floating window only restores/blits the damaged overlay region without touching clean rows!
-		if (len(portals) > 0 || root.Style.Layer) && root.Rect.W == buf.Width && root.Rect.H == buf.Height && root.Rect.X == 0 && root.Rect.Y == 0 {
-			rootUsedDamage = paintRootLayerSurface(root, buf, &res, baseBG)
-		} else {
-			root.lastCompositeBuf = nil
-			root.lastOverlayRects = root.lastOverlayRects[:0]
-			buf.Clear(baseBG)
-			paintNode(root, buf, &res, false)
+	fr := root.frame
+	if fr == nil {
+		fr = &paintFrame{}
+		root.frame = fr
+	}
+	fr.ordered = orderOverlays(fr.ordered[:0], portals)
+	overlays := fr.ordered
+
+	// Bring the record of where every node draws up to date and collect what changed since
+	// the last frame. This happens whether or not the frame can be painted incrementally: the
+	// records describe the tree, not the buffer.
+	viewport := term.Rect{W: buf.Width, H: buf.Height}
+	d := damageList{rects: fr.damage[:0]}
+	d.collectTree(root, viewport)
+	if !slices.Equal(fr.overlays, overlays) {
+		// Overlays came, went or changed their order: everything the previous ones drew is
+		// repainted, and each current one is drawn from scratch.
+		for _, p := range fr.overlays {
+			d.forget(p)
+		}
+	}
+	for _, p := range overlays {
+		d.collectTree(p, viewport)
+	}
+	if hl != fr.highlight {
+		d.add(fr.highlight)
+		d.add(hl)
+	}
+	// What was drawn over the finished frame since (the overflow tooltip) is painted over.
+	d.addAll(buf.Invalidated())
+	fr.damage = d.rects
+
+	incremental := !paintAlwaysFull && fr.buf == buf && buf.Retained(fr.token) && !buf.ExternalDirty &&
+		fr.w == buf.Width && fr.h == buf.Height && fr.baseBG == baseBG && fr.caps == buf.Caps &&
+		len(buf.Images) == 0 && !root.Style.Layer
+	if incremental {
+		incremental = paintDamage(root, overlays, buf, baseBG, hl, fr, &res)
+	}
+	if incremental {
+		res.Incremental = true
+		// The root layer and its overlay bookkeeping describe an older frame now.
+		root.lastCompositeBuf = nil
+		root.lastOverlayRects = root.lastOverlayRects[:0]
+		root.layerBuf = nil
+		if paintVerify {
+			verifyRetainedPaint(root, overlays, buf, baseBG, hl, res, fr.damage)
 		}
 	} else {
-		buf.Clear(baseBG)
+		res = PaintResult{CellsPainted: buf.Width * buf.Height}
+		paintFull(root, overlays, buf, baseBG, hl, &res)
 	}
 
-	var curOverlays []term.Rect
-	if len(portals) > 0 {
-		ordered := make([]*Node, len(portals))
-		copy(ordered, portals)
-		slices.SortStableFunc(ordered, func(a, b *Node) int {
-			return a.Style.ZIndex - b.Style.ZIndex
-		})
-		for _, p := range ordered {
-			if p != nil {
-				if len(buf.Images) > 0 {
-					demoteOccludedImages(buf, p)
-				}
-				paintNode(p, buf, &res, false)
-				collectOverlayBounds(p, &curOverlays)
-			}
-		}
+	fr.buf, fr.w, fr.h, fr.baseBG, fr.caps = buf, buf.Width, buf.Height, baseBG, buf.Caps
+	fr.cursor, fr.cursorRequests = res.Cursor, res.cursorRequests
+	fr.highlight = hl
+	kept := len(fr.overlays)
+	fr.overlays = append(fr.overlays[:0], overlays...)
+	if len(fr.overlays) < kept {
+		clear(fr.overlays[len(fr.overlays):kept])
 	}
-
-	// DevTools live bounding-box overlay highlight.
-	if highlight != nil && !highlight.Empty() {
-		buf.DemoteImagesInRect(*highlight)
-		hlBG := style.RGBA(122, 162, 247, 70)
-		hlFG := style.RGB(122, 162, 247)
-		buf.FillRect(*highlight, hlBG, 0)
-		buf.DrawBorder(*highlight, style.BorderSingle, style.BorderAll, hlFG, style.NoColor, "", style.TextLeft, hlFG)
-		curOverlays = append(curOverlays, *highlight)
-	}
-
-	if root != nil && rootUsedDamage {
-		root.lastOverlayRects = append(root.lastOverlayRects[:0], curOverlays...)
-	}
-
+	clear(fr.ordered)
+	fr.token = buf.Retain()
 	return res
 }
 
-func collectOverlayBounds(n *Node, out *[]term.Rect) {
-	if n == nil || n.Rect.Empty() {
+// orderOverlays appends the overlay roots to dst in paint order: by z-index, ties in tree order.
+func orderOverlays(dst, portals []*Node) []*Node {
+	for _, p := range portals {
+		if p != nil {
+			dst = append(dst, p)
+		}
+	}
+	slices.SortStableFunc(dst, func(a, b *Node) int {
+		return cmp.Compare(a.Style.ZIndex, b.Style.ZIndex)
+	})
+	return dst
+}
+
+// paintFull paints the whole frame from scratch.
+func paintFull(root *Node, overlays []*Node, buf *term.Buffer, baseBG style.Color, highlight term.Rect, res *PaintResult) {
+	// With native pixel images on screen the root tree is composited through its offscreen
+	// layer below floating overlays (or when Style.Layer opts in): an overlay that moves or
+	// changes then never makes the images underneath be drawn or uploaded again. Frames
+	// without images do not need it; they repaint only their damage.
+	images := len(buf.Images) > 0 || (root.layerBuf != nil && len(root.layerBuf.Images) > 0)
+	rootLayer := (root.Style.Layer || (len(overlays) > 0 && images)) &&
+		root.Rect.W == buf.Width && root.Rect.H == buf.Height && root.Rect.X == 0 && root.Rect.Y == 0
+	if rootLayer {
+		paintRootLayerSurface(root, buf, res, baseBG)
+	} else {
+		root.lastCompositeBuf = nil
+		root.lastOverlayRects = root.lastOverlayRects[:0]
+		if !root.Style.Layer {
+			root.layerBuf = nil
+		}
+		buf.Clear(baseBG)
+		paintNode(root, buf, res, false)
+	}
+
+	var curOverlays []term.Rect
+	if rootLayer {
+		curOverlays = root.lastOverlayRects[:0]
+	}
+	paintOverlays(&curOverlays, overlays, buf, res)
+	if !highlight.Empty() {
+		paintHighlight(buf, highlight)
+		curOverlays = append(curOverlays, highlight)
+	}
+	if rootLayer {
+		root.lastOverlayRects = curOverlays
+	}
+}
+
+// paintOverlays paints the overlay roots (already in paint order) over what is in buf. When
+// bounds is not nil the cells each one draws are appended to it.
+func paintOverlays(bounds *[]term.Rect, overlays []*Node, buf *term.Buffer, res *PaintResult) {
+	for _, p := range overlays {
+		if len(buf.Images) > 0 {
+			occludeOverlayTree(buf, p)
+		}
+		paintNode(p, buf, res, false)
+		if bounds != nil {
+			collectOverlayBounds(p, buf.Clip(), term.Rect{}, bounds)
+		}
+	}
+}
+
+// paintHighlight draws the DevTools live bounding-box highlight.
+func paintHighlight(buf *term.Buffer, r term.Rect) {
+	if r.Empty() {
 		return
 	}
-	if n.Style.BG.IsSet() || n.Style.Border != style.BorderNone || n.Kind != KindBox {
-		r := n.Rect
-		if n.Style.Shadow {
-			r.W += 2
-			r.H += 1
-		}
-		*out = append(*out, r)
+	hlBG := style.RGBA(122, 162, 247, 70)
+	hlFG := style.RGB(122, 162, 247)
+	buf.FillRect(r, hlBG, 0)
+	occludeBorderEdges(buf, r, style.BorderAll)
+	buf.DrawBorder(r, style.BorderSingle, style.BorderAll, hlFG, style.NoColor, "", style.TextLeft, hlFG)
+}
+
+// collectOverlayBounds appends rects covering every cell paintNode draws for the overlay subtree n
+// (each drawing node's rect plus its drop shadow, clipped exactly as paint clips it), so the next
+// frame can restore all of them from the root layer. A rect already inside the enclosing drawn
+// rect (covered) is skipped, which keeps the list to one rect per overlay in the common case.
+func collectOverlayBounds(n *Node, clip, covered term.Rect, out *[]term.Rect) {
+	if n == nil || (n.Rect.Empty() && !n.childOverflow) {
 		return
+	}
+	if paintExtent(n).Intersect(clip).Empty() && n.Style.ZIndex == 0 && !n.childOverflow {
+		return // paintNode skips the whole subtree
+	}
+	layer := n.Style.Layer && (!n.Style.BG.IsSet() || n.Style.BG.IsOpaque())
+	if layer || n.Style.BG.IsSet() || n.Style.Border != style.BorderNone || n.Style.Shadow || n.Kind != KindBox {
+		if vis := paintExtent(n).Intersect(clip); !vis.Empty() && vis.Intersect(covered) != vis {
+			*out = append(*out, vis)
+			covered = vis
+		}
+	}
+	if layer || n.Kind != KindBox {
+		return // an offscreen layer (and text/canvas content) never draws outside n.Rect
+	}
+	if n.Style.Overflow == style.OverflowHidden || n.Style.Overflow == style.OverflowScroll {
+		clip = clip.Intersect(n.ContentRect)
 	}
 	for _, ch := range n.Children {
-		collectOverlayBounds(ch, out)
+		collectOverlayBounds(ch, clip, covered, out)
 	}
 }
 
 func paintRootLayerSurface(root *Node, buf *term.Buffer, res *PaintResult, baseBG style.Color) bool {
+	// Discard previous frame's native image placements (e.g. from Portal overlays)
+	// before compositing the clean root layer; root's own images are re-blitted below.
+	if len(buf.Images) > 0 {
+		clear(buf.Images)
+		buf.Images = buf.Images[:0]
+	}
+
 	valid := !root.PaintDirty &&
 		root.layerBuf != nil &&
 		root.layerW == root.Rect.W &&
@@ -107,8 +239,12 @@ func paintRootLayerSurface(root *Node, buf *term.Buffer, res *PaintResult, baseB
 		for _, r := range root.lastOverlayRects {
 			buf.BlitRect(root.layerBuf, r)
 		}
+		for _, r := range buf.Invalidated() {
+			buf.BlitRect(root.layerBuf, r)
+		}
 		if root.layerCursor.Visible && buf.Clip().Contains(root.layerCursor.X, root.layerCursor.Y) {
 			res.Cursor = root.layerCursor
+			res.cursorRequests++
 		}
 		return true
 	}
@@ -120,22 +256,54 @@ func paintRootLayerSurface(root *Node, buf *term.Buffer, res *PaintResult, baseB
 	return true
 }
 
-// demoteOccludedImages falls back any native Kitty/Sixel image overlapped by visible nodes in
-// overlay to HalfBlock cells so overlays, modals, and drop shadows composite cleanly on top.
-func demoteOccludedImages(buf *term.Buffer, n *Node) {
-	if n == nil || len(buf.Images) == 0 || n.Rect.Empty() {
+// occludeOverlayTree clips underlying native Kitty/Sixel placements around opaque boxes,
+// border edges, non-empty text, and canvases in a Portal overlay while skipping translucent
+// backdrop scrims (which alpha-tint underlying native pixel images in-place via FillRect).
+// A canvas with a CanvasOcclude callback narrows the clipped region to the cells it reports.
+func occludeOverlayTree(buf *term.Buffer, n *Node) {
+	if n == nil || len(buf.Images) == 0 || (n.Rect.Empty() && !n.childOverflow) {
 		return
 	}
-	if n.Style.BG.IsSet() || n.Style.Border != style.BorderNone || n.Kind != KindBox {
-		r := n.Rect
-		if n.Style.Shadow {
-			r.W += 2
-			r.H += 1
+	vis := n.Rect.Intersect(n.ClipRect)
+	if !vis.Empty() {
+		opaqueBG := n.Style.BG.IsSet() && n.Style.BG.IsOpaque()
+		switch {
+		case n.Kind == KindCanvas && n.CanvasOcclude != nil && !opaqueBG:
+			// The canvas knows which of its cells are opaque (e.g. everything inside a soft
+			// translucent shadow margin): only those hide the Kitty images beneath, which blend
+			// per pixel under the margin. Sixel pixels cannot blend and are emitted after the
+			// cells, so they would paint over the margin: cut them under the whole rect.
+			own := n.CanvasOcclude(buf, n.ContentRect).Intersect(vis)
+			buf.OccludeProtocolImagesInRect(vis, term.GraphicsSixel)
+			if !own.Empty() {
+				buf.OccludeProtocolImagesInRect(own, term.GraphicsKitty)
+			}
+		case opaqueBG || n.Kind == KindCanvas || (n.Kind == KindText && n.Text != ""):
+			buf.OccludeImagesInRect(vis)
+		case n.Style.Border != style.BorderNone:
+			occludeBorderEdges(buf, vis, n.Style.BorderSides)
 		}
-		buf.DemoteImagesInRect(r)
 	}
 	for _, ch := range n.Children {
-		demoteOccludedImages(buf, ch)
+		occludeOverlayTree(buf, ch)
+	}
+}
+
+func occludeBorderEdges(buf *term.Buffer, r term.Rect, sides style.BorderSides) {
+	if buf == nil || len(buf.Images) == 0 || r.Empty() {
+		return
+	}
+	if sides.HasTop() {
+		buf.OccludeImagesInRect(term.Rect{X: r.X, Y: r.Y, W: r.W, H: 1})
+	}
+	if sides.HasBottom() && r.H > 1 {
+		buf.OccludeImagesInRect(term.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1})
+	}
+	if sides.HasLeft() && r.H > 2 {
+		buf.OccludeImagesInRect(term.Rect{X: r.X, Y: r.Y + 1, W: 1, H: r.H - 2})
+	}
+	if sides.HasRight() && r.W > 1 && r.H > 2 {
+		buf.OccludeImagesInRect(term.Rect{X: r.X + r.W - 1, Y: r.Y + 1, W: 1, H: r.H - 2})
 	}
 }
 
@@ -143,7 +311,7 @@ func paintLayerSurface(n *Node, buf *term.Buffer, res *PaintResult, isRoot bool,
 	if n == nil || n.Rect.Empty() {
 		return
 	}
-	if !isRoot && n.Rect.Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 {
+	if !isRoot && paintExtent(n).Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 {
 		return
 	}
 
@@ -210,6 +378,36 @@ func paintLayerSurface(n *Node, buf *term.Buffer, res *PaintResult, isRoot bool,
 				Visible: true,
 				Shape:   n.layerCursor.Shape,
 			}
+			res.cursorRequests++
+		}
+	}
+}
+
+// paintExtent is the box paintNode may draw n itself into: its rect plus the drop shadow
+// (DrawShadow covers the column right of and the row below the rect).
+func paintExtent(n *Node) term.Rect {
+	r := n.Rect
+	if n.Style.Shadow && !r.Empty() {
+		r.W++
+		r.H++
+	}
+	return r
+}
+
+// updateChildOverflow recomputes n.childOverflow from n's children. Paint and hit-testing prune a
+// subtree on n's own rect unless a descendant draws outside it, which only an overflow-visible
+// node allows. Relative geometry only, so the flag (and every offscreen layer painted with it)
+// does not depend on where n sits on screen; anything that moves a child relative to n (layout,
+// a sticky offset) must call it again.
+func updateChildOverflow(n *Node) {
+	n.childOverflow = false
+	if n.Style.Overflow == style.OverflowHidden || n.Style.Overflow == style.OverflowScroll {
+		return
+	}
+	for _, ch := range n.Children {
+		if ext := paintExtent(ch); ch.childOverflow || (!ext.Empty() && ext.Intersect(n.Rect) != ext) {
+			n.childOverflow = true
+			return
 		}
 	}
 }
@@ -230,14 +428,19 @@ func offsetSubtreeGeometry(n *Node, dx, dy int) {
 }
 
 func paintNode(n *Node, buf *term.Buffer, res *PaintResult, skipLayer bool) {
-	if n == nil || n.Rect.Empty() {
+	if n == nil {
+		return
+	}
+	// A node that is empty or entirely clipped draws nothing itself, but children overflowing it
+	// (childOverflow) can still be visible.
+	if n.Rect.Empty() && !n.childOverflow {
 		return
 	}
 	if !skipLayer && n.Style.Layer && (!n.Style.BG.IsSet() || n.Style.BG.IsOpaque()) {
 		paintLayerSurface(n, buf, res, false, style.NoColor)
 		return
 	}
-	if n.Rect.Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 {
+	if paintExtent(n).Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 && !n.childOverflow {
 		return
 	}
 
@@ -295,6 +498,7 @@ func paintNode(n *Node, buf *term.Buffer, res *PaintResult, skipLayer bool) {
 				Visible: true,
 				Shape:   n.Cursor.Shape,
 			}
+			res.cursorRequests++
 		}
 	}
 
@@ -327,14 +531,14 @@ func paintText(n *Node, buf *term.Buffer) {
 	if cr.Empty() || n.Text == "" {
 		return
 	}
+	text := n.DisplayText()
 	fg := n.Style.FG
 	if !fg.IsSet() {
 		fg = style.Default
 	}
 	hasGrad := n.Style.GradientFrom.IsSet() && n.Style.GradientTo.IsSet()
 
-	drawLine := func(y int, line string) {
-		lw := term.StringWidth(line)
+	drawLine := func(y int, line string, lw int) {
 		x := cr.X
 		switch n.Style.TextAlign {
 		case style.TextCenter:
@@ -354,26 +558,27 @@ func paintText(n *Node, buf *term.Buffer) {
 	}
 
 	// Zero-allocation fast path for single-line text without newlines.
-	if !strings.ContainsRune(n.Text, '\n') {
-		tw := term.StringWidth(n.Text)
+	if !strings.ContainsRune(text, '\n') {
+		tw := term.StringWidth(text)
 		if tw <= cr.W {
-			drawLine(cr.Y, n.Text)
+			drawLine(cr.Y, text, tw)
 			return
 		}
 		if n.Style.TextWrap == style.WrapNone {
 			n.Truncated = true
-			drawLine(cr.Y, n.Text)
+			drawLine(cr.Y, text, tw)
 			return
 		}
 		if n.Style.TextWrap == style.WrapTruncate {
 			n.Truncated = true
-			drawLine(cr.Y, term.Truncate(n.Text, cr.W, "…"))
+			line := term.Truncate(text, cr.W, "…")
+			drawLine(cr.Y, line, term.StringWidth(line))
 			return
 		}
 	}
 
 	if n.Style.TextWrap == style.WrapNone || n.Style.TextWrap == style.WrapTruncate {
-		for _, raw := range strings.Split(n.Text, "\n") {
+		for _, raw := range strings.Split(text, "\n") {
 			if term.StringWidth(raw) > cr.W {
 				n.Truncated = true
 				break
@@ -381,7 +586,7 @@ func paintText(n *Node, buf *term.Buffer) {
 		}
 	}
 
-	lines := term.WrapText(n.Text, cr.W, n.Style.TextWrap)
+	lines := term.WrapText(text, cr.W, n.Style.TextWrap)
 	vertClipped := len(lines) > cr.H
 	if vertClipped {
 		n.Truncated = true
@@ -395,7 +600,7 @@ func paintText(n *Node, buf *term.Buffer) {
 		if vertClipped && i == cr.H-1 && n.Style.TextWrap != style.WrapNone {
 			line = appendEllipsis(line, cr.W)
 		}
-		drawLine(y, line)
+		drawLine(y, line, term.StringWidth(line))
 	}
 }
 
@@ -413,7 +618,9 @@ func appendEllipsis(line string, maxW int) string {
 }
 
 // PaintOverflowTooltip renders a viewport-clamped, word-wrapped floating card showing the full
-// text of a truncated KindText node anchored near anchor.
+// text of a truncated KindText node anchored near anchor. It is drawn over a frame that [Paint]
+// has finished and tells the buffer which cells it covered ([term.Buffer.Invalidate]), so the
+// next Paint repaints just those.
 func PaintOverflowTooltip(buf *term.Buffer, anchor term.Rect, text string, th *style.Theme) {
 	if buf == nil || buf.Width < 10 || buf.Height < 4 || strings.TrimSpace(text) == "" {
 		return
@@ -463,7 +670,10 @@ func PaintOverflowTooltip(buf *term.Buffer, anchor term.Rect, text string, th *s
 	}
 
 	box := term.Rect{X: x, Y: y, W: boxW, H: boxH}
-	buf.DemoteImagesInRect(term.Rect{X: box.X, Y: box.Y, W: box.W + 2, H: box.H + 1})
+	// The card is drawn over a finished frame: the next Paint repaints what it covers, the
+	// shadow's column and row included.
+	buf.Invalidate(term.Rect{X: box.X, Y: box.Y, W: box.W + 1, H: box.H + 1})
+	buf.OccludeImagesInRect(box)
 	buf.DrawShadow(box, th.Shadow)
 	buf.FillRect(box, th.SurfaceOverlay, ' ')
 	buf.DrawBorder(box, style.BorderRounded, style.BorderAll, th.BorderFocused, style.NoColor, "Full Text", style.TextLeft, th.Accent)

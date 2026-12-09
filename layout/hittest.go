@@ -1,6 +1,7 @@
 package layout
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/nickheyer/matrix/style"
@@ -13,7 +14,14 @@ func HitTest(root *Node, portals []*Node, x, y int) *Node {
 		ordered := make([]*Node, len(portals))
 		copy(ordered, portals)
 		slices.SortStableFunc(ordered, func(a, b *Node) int {
-			return a.Style.ZIndex - b.Style.ZIndex
+			az, bz := 0, 0
+			if a != nil {
+				az = a.Style.ZIndex
+			}
+			if b != nil {
+				bz = b.Style.ZIndex
+			}
+			return cmp.Compare(az, bz)
 		})
 		for i := len(ordered) - 1; i >= 0; i-- {
 			if hit := hitTestNode(ordered[i], x, y); hit != nil {
@@ -25,7 +33,14 @@ func HitTest(root *Node, portals []*Node, x, y int) *Node {
 }
 
 func hitTestNode(n *Node, x, y int) *Node {
-	if n == nil || !n.ClipRect.Contains(x, y) {
+	if n == nil {
+		return nil
+	}
+	inSelf := n.ClipRect.Contains(x, y)
+	// Children are hit outside n only where they are painted: a node composited through an
+	// offscreen layer (paintLayerSurface) draws nothing outside its own rect.
+	layered := n.Style.Layer && (!n.Style.BG.IsSet() || n.Style.BG.IsOpaque())
+	if !inSelf && (!n.childOverflow || layered) {
 		return nil
 	}
 
@@ -51,7 +66,7 @@ func hitTestNode(n *Node, x, y int) *Node {
 		}
 	}
 
-	if n.Style.PointerEvents == style.PointerNone {
+	if !inSelf || n.Style.PointerEvents == style.PointerNone {
 		return nil
 	}
 	return n

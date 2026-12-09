@@ -157,17 +157,17 @@ type rainDrop struct {
 }
 
 type rainSim struct {
-	mu           sync.Mutex
-	rng          *rand.Rand
-	w, h         int
-	fg           []rainDrop
-	bg           []rainDrop
-	fgRunes      []rune
-	bgRunes      []rune
-	lastTick     int
-	pointerX     int
-	pointerY     int
-	pointerTTL   int
+	mu             sync.Mutex
+	rng            *rand.Rand
+	w, h           int
+	fg             []rainDrop
+	bg             []rainDrop
+	fgRunes        []rune
+	bgRunes        []rune
+	lastTick       int
+	pointerX       int
+	pointerY       int
+	pointerTTL     int
 	sweepActive    bool
 	sweepStep      int
 	sweepPrevX     int

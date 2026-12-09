@@ -122,3 +122,34 @@ func TestLauncherBuildFailureAndExit(t *testing.T) {
 		t.Fatalf("expected exitIdx=3 exitTheme=0, got exitIdx=%d exitTheme=%d", exitIdx, exitTheme)
 	}
 }
+
+func TestBuildNeoModuleDemoBinary(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("findRepoRoot failed: %v", err)
+	}
+
+	var neoDemo Demo
+	found := false
+	for _, d := range defaultDemos() {
+		if d.ID == "neo" {
+			neoDemo = d
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("expected neo demo in defaultDemos()")
+	}
+	if neoDemo.runCommand() != "cd ext/neo && go run ./cmd/neo-demo" {
+		t.Fatalf("unexpected runCommand: %q", neoDemo.runCommand())
+	}
+
+	binPath, err := buildDemoBinary(context.Background(), repoRoot, t.TempDir(), neoDemo)
+	if err != nil {
+		t.Fatalf("buildDemoBinary(neo) failed: %v", err)
+	}
+	if binPath == "" {
+		t.Fatal("expected non-empty compiled binary path")
+	}
+}

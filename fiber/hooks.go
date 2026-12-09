@@ -1,13 +1,16 @@
 package fiber
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/nickheyer/matrix/anim"
 	"github.com/nickheyer/matrix/layout"
@@ -27,15 +30,38 @@ const (
 	effectLayout
 )
 
+// effectState holds shared lifecycle state for an effect slot synchronized
+// between UI-thread renders/commits and off-UI FlushPassiveEffects execution.
+type effectState struct {
+	mu      sync.Mutex
+	destroy Cleanup
+	active  bool
+	cleaned bool
+}
+
+func (s *effectState) isActive() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	a := s.active
+	s.mu.Unlock()
+	return a
+}
+
 // effect represents a queued UseEffect or UseLayoutEffect entry on a Fiber.
 type effect struct {
 	kind              effectKind
 	create            func() Cleanup
-	destroy           Cleanup
+	state             *effectState
 	deps              []any
 	changed           bool
-	active            bool
 	strictDoubleMount bool
+	// fiber is the component the effect belongs to: a panic inside the effect is reported to
+	// the nearest ErrorBoundary above it.
+	fiber *Fiber
+	// queuedPass is the render pass whose commit last queued this effect (render-goroutine owned).
+	queuedPass uint64
 }
 
 // hookKind identifies the hook constructor that allocated a hook slot (used by DevTools Pro).
@@ -52,6 +78,7 @@ const (
 	hookId
 )
 
+// String returns the display label for the hook kind in DevTools snapshots.
 func (k hookKind) String() string {
 	switch k {
 	case hookState:
@@ -82,84 +109,208 @@ type Ref[T any] struct {
 type hook struct {
 	kind          hookKind
 	memoizedState any
-	queue         *updateQueue
-	next          *hook
+	// baseState is the state before the first update the last render had to skip. Renders
+	// replay the queue from here, so a low-priority update that was skipped is later applied
+	// in its original position (React's update rebasing) instead of after newer updates.
+	baseState any
+	queue     *updateQueue
+	next      *hook
 }
 
 // stateUpdate is an atomic queued state mutation (supports both value & functional updaters).
+// A lane of NoLanes marks an update that has already been committed once but must be replayed
+// on top of an earlier, still pending update.
 type stateUpdate struct {
 	lane   Lanes
 	action func(prev any) any
+	// seq is the update's dispatch number (Reconciler.updateSeq).
+	seq uint64
 }
 
-// updateQueue is a mutex-protected pending update queue so SetState is 100% safe from ANY goroutine.
-// Updates remain in pending until commitRoot clears committed updates, so interrupted concurrent
-// renders never lose queued state mutations (mirrors React's baseQueue / rollback semantics).
+// appliesTo reports whether a render applies u: its lane is being rendered, it is a replay
+// (NoLanes), or - in hidden content being caught up - the rest of the tree already committed it.
+func (u *stateUpdate) appliesTo(r *Reconciler, lanes Lanes, catchUp bool) bool {
+	if u.lane == NoLanes || IsSubsetOfLanes(lanes, u.lane) {
+		return true
+	}
+	return catchUp && u.seq <= r.laneCommitSeq[LaneIndex(u.lane)]
+}
+
+// updateQueue is a mutex-protected pending update queue so SetState is safe from ANY goroutine.
+// Updates stay in pending, in dispatch order, until the render pass that applied them commits,
+// so an interrupted concurrent render never loses a queued state mutation.
 type updateQueue struct {
-	mu                sync.Mutex
-	pending           []stateUpdate
-	appliedInWIP      int
+	mu      sync.Mutex
+	pending []stateUpdate
+	// lastRenderedState is the state the most recent render arrived at. While pending is empty
+	// it is the committed state, which is what makes the dispatch-time no-op check sound.
 	lastRenderedState any
 	fiber             *Fiber
 	reconciler        *Reconciler
+	// dead is set once the owning component unmounted: later dispatches are inert.
+	dead bool
+
+	// Stable setter identities handed out by UseStateFunc / UseState / UseReducer.
+	setFn      any
+	setValueFn any
+	dispatchFn any
+	// reducer is the reducer of the latest render (UseReducer), read when an action is applied.
+	reducer any
+
+	// Bookkeeping of the render pass that last processed the queue (render-goroutine owned).
+	passSeq          uint64
+	processedN       int
+	processedLanes   Lanes
+	processedCatchUp bool
 }
 
-// enqueue appends an update and schedules the owning fiber on the given priority lane.
-func (q *updateQueue) enqueue(lane Lanes, action func(prev any) any) {
+// dispatch queues an update and schedules the owning fiber. When nothing else is queued and the
+// update provably leaves the state identical, nothing is scheduled at all: no render, no commit,
+// no frame.
+func (q *updateQueue) dispatch(action func(prev any) any) {
 	q.mu.Lock()
-	q.pending = append(q.pending, stateUpdate{lane: lane, action: action})
-	f := q.fiber
+	if q.dead {
+		q.mu.Unlock()
+		return
+	}
+	if len(q.pending) == 0 {
+		base := q.lastRenderedState
+		q.mu.Unlock()
+		if next, ok := tryUpdate(action, base); ok && identicalState(base, next) {
+			return
+		}
+		q.mu.Lock()
+		if q.dead {
+			q.mu.Unlock()
+			return
+		}
+	}
 	rec := q.reconciler
+	lane := rec.RequestUpdateLane()
+	q.pending = append(q.pending, stateUpdate{lane: lane, action: action, seq: rec.updateSeq.Add(1)})
+	f := q.fiber
 	q.mu.Unlock()
 
-	if rec != nil && f != nil {
+	if f != nil {
 		rec.ScheduleUpdateOnFiber(f, lane)
 	}
 }
 
-func (q *updateQueue) peek(renderLanes Lanes) (applied []stateUpdate, skippedLanes Lanes) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.pending) == 0 {
-		q.appliedInWIP = 0
-		return nil, NoLanes
-	}
-	for _, u := range q.pending {
-		if IsSubsetOfLanes(renderLanes, u.lane) || u.lane == NoLanes || IncludesSomeLane(renderLanes, OffscreenLane) {
-			applied = append(applied, u)
-		} else {
-			skippedLanes = MergeLanes(skippedLanes, u.lane)
+// tryUpdate evaluates an updater outside the render phase. A panicking updater is simply
+// queued; the panic then surfaces during render, where an ErrorBoundary can catch it.
+func tryUpdate(action func(prev any) any, base any) (next any, ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
 		}
-	}
-	q.appliedInWIP = len(q.pending)
-	return applied, skippedLanes
+	}()
+	return action(base), true
 }
 
-func (q *updateQueue) commit(committedLanes Lanes) {
+// commitProcessed drops the updates applied by the committed render pass. Updates the pass had
+// to skip stay queued, and every update applied after the first skipped one stays as well,
+// relabelled NoLanes, so the next render replays it on top of the skipped update.
+func (q *updateQueue) commitProcessed() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.pending) == 0 || q.appliedInWIP == 0 {
-		return
-	}
-	limit := q.appliedInWIP
-	if limit > len(q.pending) {
-		limit = len(q.pending)
-	}
-	remaining := make([]stateUpdate, 0, len(q.pending))
-	for i := 0; i < limit; i++ {
+	n := min(q.processedN, len(q.pending))
+	lanes, catchUp := q.processedLanes, q.processedCatchUp
+	out := q.pending[:0]
+	skipped := false
+	for i := 0; i < n; i++ {
 		u := q.pending[i]
-		if !IsSubsetOfLanes(committedLanes, u.lane) && u.lane != NoLanes && !IncludesSomeLane(committedLanes, OffscreenLane) {
-			remaining = append(remaining, u)
+		switch {
+		case !u.appliesTo(q.reconciler, lanes, catchUp):
+			skipped = true
+			out = append(out, u)
+		case skipped:
+			u.lane = NoLanes
+			out = append(out, u)
 		}
 	}
-	remaining = append(remaining, q.pending[limit:]...)
-	q.pending = remaining
-	q.appliedInWIP = 0
+	out = append(out, q.pending[n:]...)
+	clear(q.pending[len(out):])
+	q.pending = out
+	q.processedN = 0
+	q.mu.Unlock()
+}
+
+// kill makes the queue inert once its component unmounted and releases the fiber it pinned.
+func (q *updateQueue) kill() {
+	q.mu.Lock()
+	q.dead = true
+	q.fiber = nil
+	clear(q.pending)
+	q.pending = nil
+	q.mu.Unlock()
+}
+
+// processQueue replays the hook's pending updates for the current render lanes, starting from
+// the hook's base state, and records what the render pass consumed so its commit can drop it.
+func (c *Ctx) processQueue(hk *hook) {
+	q := hk.queue
+	rec := c.reconciler
+
+	q.mu.Lock()
+	n := len(q.pending)
+	if n == 0 {
+		q.mu.Unlock()
+		return
+	}
+	rec.updateScratch = append(rec.updateScratch[:0], q.pending...)
+	q.mu.Unlock()
+
+	// Inside hidden content being caught up the subtree is visited with AllLanes, but only the
+	// updates of this pass's lanes, and those the rest of the tree has already committed, apply.
+	lanes := c.renderLanes
+	if c.catchUp {
+		lanes = rec.wipRenderLanes
+	}
+	state := hk.baseState
+	newBase := state
+	skippedAny := false
+	var skippedLanes Lanes
+	for i := range rec.updateScratch {
+		u := &rec.updateScratch[i]
+		if !u.appliesTo(rec, lanes, c.catchUp) {
+			if !skippedAny {
+				skippedAny = true
+				newBase = state
+			}
+			skippedLanes = MergeLanes(skippedLanes, u.lane)
+			continue
+		}
+		state = u.action(state)
+	}
+	clear(rec.updateScratch)
+	if !skippedAny {
+		newBase = state
+	}
+
+	if !identicalState(hk.memoizedState, state) {
+		c.stateChanged = true
+	}
+	hk.memoizedState = state
+	hk.baseState = newBase
+
+	q.mu.Lock()
+	q.lastRenderedState = state
+	q.mu.Unlock()
+	q.processedN = n
+	q.processedLanes = lanes
+	q.processedCatchUp = c.catchUp
+	if q.passSeq != rec.passSeq {
+		q.passSeq = rec.passSeq
+		rec.passQueues = append(rec.passQueues, q)
+	}
+	if skippedLanes != NoLanes {
+		c.workInProgress.Lanes = MergeLanes(c.workInProgress.Lanes, skippedLanes)
+	}
 }
 
 // FocusDirection specifies a geometric direction for spatial focus navigation.
 type FocusDirection uint8
 
+// FocusDirection constants specify spatial focus movement directions.
 const (
 	FocusUp FocusDirection = iota
 	FocusDown
@@ -200,6 +351,11 @@ type Ctx struct {
 	workInProgressHk *hook
 	isMount          bool
 	idCounter        int
+	// stateChanged reports whether any state hook arrived at a different value in this render.
+	stateChanged bool
+	// catchUp is set while rendering hidden content that is being caught up (see
+	// Reconciler.updateOffscreenComponent).
+	catchUp bool
 }
 
 // Services exposes runtime capabilities (such as Quit, Clock, Theme, or CopyClipboard) to components.
@@ -247,6 +403,7 @@ func (c *Ctx) nextHook() (*hook, bool) {
 	clone := &hook{
 		kind:          cur.kind,
 		memoizedState: cur.memoizedState,
+		baseState:     cur.baseState,
 		queue:         cur.queue,
 	}
 	if clone.queue != nil {
@@ -267,16 +424,32 @@ func (c *Ctx) nextHook() (*hook, bool) {
 var ThemeContext = vdom.NewContext("Theme", &style.TokyoNight)
 
 // UseState is React's core state hook with full Go generic type safety.
-// The setter is thread-safe and may be called from event handlers, effects, or background goroutines.
+// The setter is thread-safe, may be called from event handlers, effects, or background
+// goroutines, and keeps the same identity for the lifetime of the component.
+// Setting the value the state already has does not re-render.
 func UseState[T any](c *Ctx, initial T) (T, func(T)) {
 	val, setFn := UseStateFunc(c, initial)
-	return val, func(next T) {
-		setFn(func(_ T) T { return next })
+	q := c.workInProgressHk.queue
+	set, ok := q.setValueFn.(func(T))
+	if !ok {
+		set = func(next T) {
+			setFn(func(T) T { return next })
+		}
+		q.setValueFn = set
 	}
+	return val, set
 }
 
 // UseStateFunc returns state paired with a functional updater func(prev T) T (avoids stale closures!).
+// The updater must be pure: it may run more than once, and it runs outside the component.
 func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
+	return useStateFunc(c, initial, nil)
+}
+
+// useStateFunc implements UseStateFunc. A non-nil reducer (UseReducer) is installed before the
+// queue is processed, so queued actions are applied with the reducer of the render that
+// processes them.
+func useStateFunc[T any](c *Ctx, initial T, reducer any) (T, func(func(T) T)) {
 	hk, mounted := c.nextHook()
 	if mounted {
 		hk.kind = hookState
@@ -284,49 +457,57 @@ func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 			lastRenderedState: initial,
 			fiber:             c.workInProgress,
 			reconciler:        c.reconciler,
+			reducer:           reducer,
+		}
+		q.setFn = func(updater func(T) T) {
+			q.dispatch(func(prev any) any {
+				return updater(stateAs[T](prev))
+			})
 		}
 		hk.memoizedState = initial
+		hk.baseState = initial
 		hk.queue = q
-	}
-
-	q := hk.queue
-	state := hk.memoizedState.(T)
-
-	if !mounted {
-		updates, skipped := q.peek(c.renderLanes)
-		if skipped != NoLanes {
-			c.workInProgress.Lanes = MergeLanes(c.workInProgress.Lanes, skipped)
+	} else {
+		if reducer != nil {
+			hk.queue.mu.Lock()
+			hk.queue.reducer = reducer
+			hk.queue.mu.Unlock()
 		}
-		for _, u := range updates {
-			res := u.action(state)
-			state = res.(T)
-		}
-		hk.memoizedState = state
-		q.mu.Lock()
-		q.lastRenderedState = state
-		q.mu.Unlock()
+		c.processQueue(hk)
 	}
+	return stateAs[T](hk.memoizedState), hk.queue.setFn.(func(func(T) T))
+}
 
-	rec := c.reconciler
-	setter := func(updater func(T) T) {
-		lane := rec.RequestUpdateLane()
-		q.enqueue(lane, func(prev any) any {
-			return updater(prev.(T))
-		})
+// stateAs unboxes a state value kept as any. When T is an interface type (error, vdom.Node, ...)
+// a nil state is stored as a nil any, which a plain type assertion to T rejects; it is the zero
+// value of T.
+func stateAs[T any](v any) T {
+	if v == nil {
+		var zero T
+		return zero
 	}
-	return state, setter
+	return v.(T)
 }
 
 // UseReducer manages complex state transitions via a pure reducer(state, action) function.
+// dispatch keeps the same identity for the lifetime of the component and always applies the
+// reducer of the latest render.
 func UseReducer[S, A any](c *Ctx, reducer func(S, A) S, initial S) (S, func(A)) {
-	state, setFn := UseStateFunc(c, initial)
-	if c.workInProgressHk != nil {
-		c.workInProgressHk.kind = hookReducer
-	}
-	dispatch := func(action A) {
-		setFn(func(prev S) S {
-			return reducer(prev, action)
-		})
+	state, setFn := useStateFunc(c, initial, reducer)
+	hk := c.workInProgressHk
+	hk.kind = hookReducer
+	q := hk.queue
+	dispatch, ok := q.dispatchFn.(func(A))
+	if !ok {
+		dispatch = func(action A) {
+			setFn(func(prev S) S {
+				q.mu.Lock()
+				r, _ := q.reducer.(func(S, A) S)
+				q.mu.Unlock()
+				return r(prev, action)
+			})
+		}
+		q.dispatchFn = dispatch
 	}
 	return state, dispatch
 }
@@ -404,16 +585,20 @@ func pushEffect(c *Ctx, kind effectKind, create func() Cleanup, deps []any) {
 	}
 
 	changed := mounted || len(deps) == 0 || !depsEqual(prevEff.deps, deps)
+	var st *effectState
+	if prevEff != nil && prevEff.state != nil {
+		st = prevEff.state
+	} else {
+		st = &effectState{}
+	}
 	eff := &effect{
 		kind:              kind,
 		create:            create,
+		state:             st,
 		deps:              cloneDeps(deps),
 		changed:           changed,
 		strictDoubleMount: mounted && c.workInProgress != nil && c.workInProgress.Mode&ModeStrict != 0,
-	}
-	if prevEff != nil {
-		eff.destroy = prevEff.destroy
-		eff.active = prevEff.active
+		fiber:             c.workInProgress,
 	}
 	hk.memoizedState = eff
 
@@ -536,6 +721,7 @@ func UseSyncExternalStoreWithEqual[T any](
 	deps ...any,
 ) T {
 	value := getSnapshot()
+	rec := c.reconciler
 	_, forceUpdate := UseStateFunc(c, uint64(0))
 	stRef := UseRef(c, (*syncStoreState[T])(nil))
 	if stRef.Current == nil {
@@ -580,8 +766,11 @@ func UseSyncExternalStoreWithEqual[T any](
 		}
 
 		unsub := subscribe(check)
-		// Catch any mutation that occurred between render and subscribe.
-		check()
+		// Catch any mutation that occurred between render and subscribe. A component that
+		// rendered a snapshot the store has already moved past is out of step with every
+		// component that rendered after the change, so the correction is urgent: it is
+		// rendered before this commit is painted, and the torn state never reaches the screen.
+		rec.RunWithUrgentLane(check)
 		return unsub
 	}, effDeps...)
 
@@ -604,8 +793,8 @@ func UseAsync[T any](c *Ctx, task func(context.Context) (T, error), deps ...any)
 		err     error
 		loading bool
 	}
-	state, setState := UseState(c, box{loading: true})
-	rev, setRev := UseState(c, 0)
+	state, setState := UseStateFunc(c, box{loading: true})
+	rev, setRev := UseStateFunc(c, 0)
 	services := c.Services()
 
 	allDeps := make([]any, 0, len(deps)+1)
@@ -614,14 +803,27 @@ func UseAsync[T any](c *Ctx, task func(context.Context) (T, error), deps ...any)
 
 	UseEffect(c, func() Cleanup {
 		ctx, cancel := context.WithCancel(context.Background())
-		setState(box{data: state.data, loading: true})
+		// superseded is checked when the result is applied, not when it is sent: a task that
+		// finishes in the instant its run is being replaced can never overwrite the newer run.
+		var superseded atomic.Bool
+		setState(func(prev box) box {
+			if prev.loading {
+				return prev
+			}
+			return box{data: prev.data, loading: true}
+		})
 
 		run := func(runCtx context.Context) {
-			data, err := task(runCtx)
+			data, err := runAsyncTask(runCtx, task)
 			if runCtx.Err() != nil {
 				return
 			}
-			setState(box{data: data, err: err, loading: false})
+			setState(func(prev box) box {
+				if superseded.Load() {
+					return prev
+				}
+				return box{data: data, err: err, loading: false}
+			})
 		}
 
 		if services != nil {
@@ -629,15 +831,35 @@ func UseAsync[T any](c *Ctx, task func(context.Context) (T, error), deps ...any)
 		} else {
 			go run(ctx)
 		}
-		return func() { cancel() }
+		return func() {
+			superseded.Store(true)
+			cancel()
+		}
 	}, allDeps...)
 
 	return AsyncState[T]{
 		Data:    state.data,
 		Err:     state.err,
 		Loading: state.loading,
-		Reload:  func() { setRev(rev + 1) },
+		Reload:  func() { setRev(func(n int) int { return n + 1 }) },
 	}
+}
+
+// runAsyncTask runs a UseAsync task, turning a panic into the task's error: a crashed task
+// reports a failure instead of leaving its component loading forever.
+func runAsyncTask[T any](ctx context.Context, task func(context.Context) (T, error)) (data T, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			var zero T
+			data = zero
+			if e, ok := rec.(error); ok {
+				err = fmt.Errorf("matrix: UseAsync task panicked: %w", e)
+			} else {
+				err = fmt.Errorf("matrix: UseAsync task panicked: %v", rec)
+			}
+		}
+	}()
+	return task(ctx)
 }
 
 // UseStream subscribes to a Go channel off the UI thread with automatic frame coalescing,
@@ -888,13 +1110,17 @@ func UseWindowSize(c *Ctx) term.Rect {
 		initial = services.WindowSize()
 	}
 	size, setSize := UseState(c, initial)
-	UseEffect(c, func() Cleanup {
+	// Subscribing in the commit (not after paint) and re-reading the size right after closes
+	// the window in which a resize could land between this render and the subscription.
+	UseLayoutEffect(c, func() Cleanup {
 		if services == nil {
 			return nil
 		}
-		return services.SubscribeWindowSize(func(r term.Rect) {
+		unsub := services.SubscribeWindowSize(func(r term.Rect) {
 			setSize(r)
 		})
+		setSize(services.WindowSize())
+		return unsub
 	}, OnMount)
 	return size
 }
@@ -902,6 +1128,7 @@ func UseWindowSize(c *Ctx) term.Rect {
 // Orientation classifies terminal viewport aspect orientation for MediaQuery.
 type Orientation uint8
 
+// Orientation constants classify viewport aspect ratios for [MediaQuery].
 const (
 	OrientationAny       Orientation = iota
 	OrientationLandscape             // Width >= Height
@@ -1008,6 +1235,15 @@ type FocusHandle struct {
 	Move    func(dir FocusDirection) bool
 }
 
+// FocusSubscriber is an optional [RuntimeServices] extension that reports keyboard focus
+// changes. When the runtime implements it, UseFocus re-renders exactly the components whose
+// focused state flipped, including ones below a Memo boundary that a root refresh cannot reach.
+type FocusSubscriber interface {
+	// SubscribeFocus registers fn to be called with the new active focus ID whenever keyboard
+	// focus moves, and returns an unsubscribe Cleanup.
+	SubscribeFocus(fn func(activeID string)) Cleanup
+}
+
 // UseFocus registers a focusable element with the runtime's focus manager.
 func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 	autoID := UseId(c)
@@ -1020,13 +1256,34 @@ func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 	focusFn := func() {}
 	moveFn := func(FocusDirection) bool { return false }
 	if services != nil {
-		focused, focusFn, _ = services.RegisterFocus(id, false)
+		focused = services.ActiveFocusID() == id
+		focusFn = func() { services.SetFocus(id) }
 		moveFn = services.MoveFocus
-		UseLayoutEffect(c, func() Cleanup {
-			_, _, unreg := services.RegisterFocus(id, opts.AutoFocus)
-			return unreg
-		}, id, opts.AutoFocus)
 	}
+	// The state only exists to re-render this component when its focused-ness flips; the value
+	// handed out is always the live one read above.
+	_, setFocused := UseState(c, focused)
+	UseLayoutEffect(c, func() Cleanup {
+		if services == nil {
+			return nil
+		}
+		_, _, unreg := services.RegisterFocus(id, opts.AutoFocus)
+		var unsub Cleanup
+		if fs, ok := services.(FocusSubscriber); ok {
+			unsub = fs.SubscribeFocus(func(activeID string) {
+				setFocused(activeID == id)
+			})
+		}
+		// Registering can itself move focus here (AutoFocus, first focusable), and focus may
+		// have moved between the render and this commit.
+		setFocused(services.ActiveFocusID() == id)
+		return func() {
+			if unsub != nil {
+				unsub()
+			}
+			unreg()
+		}
+	}, id, opts.AutoFocus)
 	return FocusHandle{ID: id, Focused: focused, Focus: focusFn, Move: moveFn}
 }
 
@@ -1194,21 +1451,313 @@ func depsEqual(a, b []any) bool {
 	return true
 }
 
+// valuesEqual is the equality used for Hook dependencies, Memo props and context values.
+// Scalars compare by value, pointers, channels and maps by identity, functions by closure
+// identity (so a UseCallback result or a state setter is equal to itself across renders),
+// and structs, arrays, slices and interfaces element by element. It never panics.
 func valuesEqual(a, b any) bool {
-	if a == nil && b == nil {
+	switch av := a.(type) {
+	case nil:
+		return b == nil
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case int:
+		bv, ok := b.(int)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		return ok && floatsIdentical(av, bv)
+	}
+	if b == nil {
+		return false
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	t := va.Type()
+	if t != vb.Type() {
+		return false
+	}
+	switch plainKindOf(t) {
+	case plainExact:
+		return a == b
+	case plainWithFloats:
+		// The same bits are the same value, and a value that did not change is the usual case
+		// (a theme of a few hundred floats compared on every render of its provider). Only bytes
+		// that are not part of the value (padding) or two different NaNs can make equal values
+		// differ in their bits; the walk over the fields settles those.
+		if sameBits(a, b, t.Size()) {
+			return true
+		}
+		return reflectEqual(va, vb, 0)
+	}
+	switch va.Kind() {
+	case reflect.Func:
+		return funcIdentity(a) == funcIdentity(b)
+	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		return va.Pointer() == vb.Pointer()
+	case reflect.Struct, reflect.Array:
+		if needsAddressableCompare(t) {
+			// Function fields are compared by closure identity, which reflection only
+			// exposes through an addressable value.
+			pa, pb := reflect.New(t).Elem(), reflect.New(t).Elem()
+			pa.Set(va)
+			pb.Set(vb)
+			va, vb = pa, pb
+		}
+	}
+	return reflectEqual(va, vb, 0)
+}
+
+// efaceData returns the data word of an interface value.
+func efaceData(v any) unsafe.Pointer {
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1]
+}
+
+// funcIdentity returns the closure pointer of a func value boxed in an interface. Func values
+// are pointer-shaped, so the interface data word is the closure pointer itself.
+func funcIdentity(fn any) unsafe.Pointer {
+	return efaceData(fn)
+}
+
+// sameBits reports whether two values of the same plainWithFloats type of the given size,
+// boxed in interfaces, consist of the same bytes. A plainWithFloats type always includes at
+// least one float or complex field (so it is never pointer-shaped/directIface, even when it
+// also contains string fields, whose identical header bytes imply identical immutable strings
+// while differing backing pointers fall back to reflectEqual). The data word of each interface
+// therefore points at its size bytes.
+func sameBits(a, b any, size uintptr) bool {
+	if size == 0 {
 		return true
 	}
-	if a == nil || b == nil {
+	pa, pb := efaceData(a), efaceData(b)
+	if pa == pb {
+		return true
+	}
+	return bytes.Equal(unsafe.Slice((*byte)(pa), size), unsafe.Slice((*byte)(pb), size))
+}
+
+const maxEqualDepth = 64
+
+func reflectEqual(a, b reflect.Value, depth int) bool {
+	if depth > maxEqualDepth {
 		return false
 	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	if ta != tb {
+	switch a.Kind() {
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return floatsIdentical(a.Float(), b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		x, y := a.Complex(), b.Complex()
+		return floatsIdentical(real(x), real(y)) && floatsIdentical(imag(x), imag(y))
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Func:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		if a.CanAddr() && b.CanAddr() {
+			return *(*unsafe.Pointer)(a.Addr().UnsafePointer()) == *(*unsafe.Pointer)(b.Addr().UnsafePointer())
+		}
+		if a.CanInterface() && b.CanInterface() {
+			return funcIdentity(a.Interface()) == funcIdentity(b.Interface())
+		}
+		return false
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		iter := a.MapRange()
+		for iter.Next() {
+			bv := b.MapIndex(iter.Key())
+			if !bv.IsValid() || !reflectEqual(iter.Value(), bv, depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		for i := 0; i < a.Len(); i++ {
+			if !reflectEqual(a.Index(i), b.Index(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := 0; i < a.Len(); i++ {
+			if !reflectEqual(a.Index(i), b.Index(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if !reflectEqual(a.Field(i), b.Field(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		ae, be := a.Elem(), b.Elem()
+		if ae.Type() != be.Type() {
+			return false
+		}
+		return reflectEqual(ae, be, depth+1)
+	}
+	return false
+}
+
+var addressableCompareCache sync.Map // reflect.Type -> bool
+
+// needsAddressableCompare reports whether t holds a func value directly inside its struct or
+// array layout (not behind a pointer, slice, map or interface).
+func needsAddressableCompare(t reflect.Type) bool {
+	if v, ok := addressableCompareCache.Load(t); ok {
+		return v.(bool)
+	}
+	var walk func(t reflect.Type, depth int) bool
+	walk = func(t reflect.Type, depth int) bool {
+		if depth > maxEqualDepth {
+			return false
+		}
+		switch t.Kind() {
+		case reflect.Func:
+			return true
+		case reflect.Array:
+			return t.Len() > 0 && walk(t.Elem(), depth+1)
+		case reflect.Struct:
+			for i := 0; i < t.NumField(); i++ {
+				if walk(t.Field(i).Type, depth+1) {
+					return true
+				}
+			}
+		}
 		return false
 	}
-	if ta.Comparable() {
+	res := walk(t, 0)
+	addressableCompareCache.Store(t, res)
+	return res
+}
+
+// identicalState reports whether a state update left the state provably untouched, which lets
+// the update skip its render. Only plain values qualify (booleans, numbers, strings, and
+// structs or arrays made of them): they compare by value and cannot be mutated behind the
+// comparison. Anything that can alias mutable data - pointers, slices, maps, interfaces,
+// functions - never counts as identical, so mutating shared data and setting it again still
+// re-renders.
+func identicalState(a, b any) bool {
+	switch av := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case int:
+		bv, ok := b.(int)
+		return ok && av == bv
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		return ok && floatsIdentical(av, bv)
+	}
+	if b == nil {
+		return false
+	}
+	t := reflect.TypeOf(a)
+	if t != reflect.TypeOf(b) {
+		return false
+	}
+	switch plainKindOf(t) {
+	case plainExact:
 		return a == b
+	case plainWithFloats:
+		if sameBits(a, b, t.Size()) {
+			return true
+		}
+		return reflectEqual(reflect.ValueOf(a), reflect.ValueOf(b), 0)
 	}
-	return reflect.DeepEqual(a, b)
+	return false
+}
+
+// floatsIdentical reports whether two floats are the same value: negative zero differs from
+// zero (it prints differently), and NaN is identical to NaN.
+func floatsIdentical(x, y float64) bool {
+	return math.Float64bits(x) == math.Float64bits(y) || (x != x && y != y)
+}
+
+// plainKind classifies a type for value comparison.
+type plainKind uint8
+
+const (
+	// notPlain types can alias mutable data (pointers, slices, maps, interfaces, functions...).
+	notPlain plainKind = iota
+	// plainExact types are plain values for which == is exact identity.
+	plainExact
+	// plainWithFloats types are plain values holding floats, which == does not tell apart
+	// exactly (-0 == 0, NaN != NaN).
+	plainWithFloats
+)
+
+var plainValueTypeCache sync.Map // reflect.Type -> plainKind
+
+func plainKindOf(t reflect.Type) plainKind {
+	if v, ok := plainValueTypeCache.Load(t); ok {
+		return v.(plainKind)
+	}
+	var walk func(t reflect.Type, depth int) plainKind
+	walk = func(t reflect.Type, depth int) plainKind {
+		if depth > maxEqualDepth {
+			return notPlain
+		}
+		switch t.Kind() {
+		case reflect.Bool,
+			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.String:
+			return plainExact
+		case reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+			return plainWithFloats
+		case reflect.Array:
+			return walk(t.Elem(), depth+1)
+		case reflect.Struct:
+			res := plainExact
+			for i := 0; i < t.NumField(); i++ {
+				switch walk(t.Field(i).Type, depth+1) {
+				case notPlain:
+					return notPlain
+				case plainWithFloats:
+					res = plainWithFloats
+				}
+			}
+			return res
+		}
+		return notPlain
+	}
+	res := walk(t, 0)
+	plainValueTypeCache.Store(t, res)
+	return res
 }
 
 func formatHookValue(hk *hook) string {
@@ -1219,7 +1768,7 @@ func formatHookValue(hk *hook) string {
 	case hookEffect, hookLayoutEffect:
 		if eff, ok := hk.memoizedState.(*effect); ok && eff != nil {
 			status := "inactive"
-			if eff.active {
+			if eff.state.isActive() {
 				status = "active"
 			}
 			return fmt.Sprintf("%s (deps=%d)", status, len(eff.deps))

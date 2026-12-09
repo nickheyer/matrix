@@ -9,6 +9,7 @@ import (
 // ColorKind identifies how a Color value is represented.
 type ColorKind uint8
 
+// ColorKind constants identify the storage and encoding form of a [Color].
 const (
 	ColorNone ColorKind = iota
 	ColorDefault
@@ -217,26 +218,12 @@ func (c Color) ToANSI256() uint8 {
 	cubeDist := colorDistSq(r, g, b, cr, cg, cb)
 	cubeIdx := uint8(16 + 36*ri + 6*gi + bi)
 
-	gray := uint8((uint32(r)*77 + uint32(g)*150 + uint32(b)*29) >> 8)
-	var grayIdx uint8
-	var grayVal uint8
-	if gray < 8 {
-		grayIdx = 16
-		grayVal = 0
-	} else if gray > 238 {
-		grayIdx = 231
-		grayVal = 255
-	} else {
-		step := (int(gray) - 8 + 5) / 10
-		if step < 0 {
-			step = 0
-		}
-		if step > 23 {
-			step = 23
-		}
-		grayIdx = uint8(232 + step)
-		grayVal = uint8(8 + 10*step)
-	}
+	// The gray nearest under colorDistSq is the metric-weighted mean (2r+4g+3b)/9; round it to the
+	// closest ramp step 8+10k. Pure black and white are cube entries, covered above.
+	weighted := 2*int(r) + 4*int(g) + 3*int(b) // 9 x weighted mean
+	step := min(max((weighted-72+45)/90, 0), 23)
+	grayIdx := uint8(232 + step)
+	grayVal := uint8(8 + 10*step)
 	grayDist := colorDistSq(r, g, b, grayVal, grayVal, grayVal)
 	if grayDist < cubeDist {
 		return grayIdx

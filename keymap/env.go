@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nickheyer/matrix/term"
 )
@@ -34,17 +35,25 @@ func DetectHostEnv() HostEnv {
 	return HostEnvFromCapabilities(term.DetectCapabilities())
 }
 
-// HostInterceptReason reports whether seq's leading stroke is commonly intercepted by the
-// hosting environment (e.g. VS Code workbench taking Ctrl+K, tmux taking Ctrl+B, or legacy
-// terminals unable to report Ctrl+Shift+letter without Kitty CSI u).
+// HostInterceptReason reports whether any stroke of seq is commonly intercepted by the hosting
+// environment (e.g. VS Code workbench taking Ctrl+K, tmux taking Ctrl+B, GNU screen taking Ctrl+A)
+// or cannot be reported at all by a terminal without the Kitty keyboard protocol (legacy encodings
+// send Ctrl+I as Tab, Ctrl+H as Backspace, Ctrl+M/J as Enter, Ctrl+[ as Esc, Alt+Shift+1 as Alt+!, and
+// have no encoding for Ctrl+Shift+<key>, Ctrl+digit/punctuation, Shift+Space, Ctrl/Shift+Enter,
+// Ctrl+Tab, Ctrl/Shift+Backspace/Esc, or Super with text keys). Hosts swallow their prefix keys at
+// every position of a chord, not just the first.
 func HostInterceptReason(seq Sequence, env HostEnv) (string, bool) {
-	if len(seq) == 0 {
-		return "", false
+	for _, st := range seq {
+		if reason, blocked := strokeInterceptReason(st.Canonical, env); blocked {
+			return reason, true
+		}
 	}
-	lead := seq[0].Canonical
+	return "", false
+}
 
+func strokeInterceptReason(canon string, env HostEnv) (string, bool) {
 	if env.InVSCode {
-		switch lead {
+		switch canon {
 		case "ctrl+k":
 			return "VS Code integrated terminal intercepts Ctrl+K as a chord prefix", true
 		case "ctrl+p":
@@ -57,23 +66,72 @@ func HostInterceptReason(seq Sequence, env HostEnv) (string, bool) {
 			return "VS Code integrated terminal intercepts F1 for Command Palette", true
 		}
 	}
-
-	if env.InTmux && lead == "ctrl+b" {
+	if env.InTmux && canon == "ctrl+b" {
 		return "tmux intercepts Ctrl+B as its default command prefix", true
 	}
-	if env.InScreen && lead == "ctrl+a" {
+	if env.InScreen && canon == "ctrl+a" {
 		return "GNU screen intercepts Ctrl+A as its default command prefix", true
 	}
-
 	if !env.KittyKeyboard {
-		if strings.HasPrefix(lead, "ctrl+shift+") && len(lead) == len("ctrl+shift+a") {
-			return "terminals without Kitty keyboard protocol cannot distinguish Ctrl+Shift+letter from Ctrl+letter", true
-		}
-		if lead == "ctrl+enter" || lead == "shift+enter" || lead == "ctrl+tab" {
-			return "terminals without Kitty keyboard protocol do not reliably report modified Enter/Tab", true
+		return legacyKeyReason(canon)
+	}
+	return "", false
+}
+
+// legacyCtrlAliases maps Ctrl+<key> chords to the key a legacy terminal encoding reports instead.
+var legacyCtrlAliases = map[string]string{"h": "Backspace", "i": "Tab", "j": "Enter", "m": "Enter", "[": "Esc"}
+
+// legacyKeyReason reports why a canonical stroke cannot be received through the legacy (pre-Kitty)
+// terminal key encoding, matching what term.InputParser can decode from such terminals.
+func legacyKeyReason(canon string) (string, bool) {
+	key := canon
+	var mods string
+	if strings.HasSuffix(canon, "++") {
+		key, mods = "+", strings.TrimSuffix(canon, "++")
+	} else if i := strings.LastIndexByte(canon, '+'); i > 0 {
+		key, mods = canon[i+1:], canon[:i]
+	}
+	var ctrl, alt, super, shift bool
+	for _, m := range strings.Split(mods, "+") {
+		switch m {
+		case "ctrl":
+			ctrl = true
+		case "alt":
+			alt = true
+		case "super":
+			super = true
+		case "shift":
+			shift = true
 		}
 	}
-
+	textKey := utf8.RuneCountInString(key) == 1
+	letter := textKey && key[0] >= 'a' && key[0] <= 'z'
+	switch {
+	case ctrl && shift && !super && letter:
+		return "terminals without Kitty keyboard protocol cannot distinguish Ctrl+Shift+letter from Ctrl+letter", true
+	case (key == "enter" && (ctrl || shift)) || (key == "tab" && ctrl):
+		// Enter only carries Alt (ESC CR); Tab carries Shift (CSI Z) and Alt (ESC Tab), never Ctrl.
+		return "terminals without Kitty keyboard protocol do not reliably report modified Enter/Tab", true
+	case super && (textKey || key == "space" || key == "enter" || key == "tab" || key == "backspace" || key == "esc"):
+		return "terminals without Kitty keyboard protocol cannot report the Super modifier with this key", true
+	case ctrl && textKey:
+		if alias, ok := legacyCtrlAliases[key]; ok {
+			return fmt.Sprintf("terminals without Kitty keyboard protocol send Ctrl+%s as %s", strings.ToUpper(key), alias), true
+		}
+		if shift {
+			return fmt.Sprintf("terminals without Kitty keyboard protocol cannot report Ctrl+Shift+%s", key), true
+		}
+		if !letter && !strings.Contains(`\]^_`, key) {
+			return fmt.Sprintf("terminals without Kitty keyboard protocol cannot report Ctrl+%s", key), true
+		}
+	case alt && shift && textKey && !letter:
+		// ESC followed by the shifted character arrives as Alt+<that character> ("alt+!", not "alt+shift+1").
+		return fmt.Sprintf("terminals without Kitty keyboard protocol send Alt+Shift+%s as Alt plus the shifted character", key), true
+	case key == "space" && shift:
+		return "terminals without Kitty keyboard protocol send Shift+Space as a plain Space", true
+	case (key == "backspace" || key == "esc") && (ctrl || shift):
+		return "terminals without Kitty keyboard protocol do not report Ctrl/Shift with Backspace or Esc", true
+	}
 	return "", false
 }
 
@@ -86,6 +144,7 @@ type EnvWarning struct {
 	SafeFallback    string
 }
 
+// String formats the environment interception warning for logs and diagnostics.
 func (w EnvWarning) String() string {
 	if w.HasSafeFallback {
 		return fmt.Sprintf("keymap warning (%s): %s is intercepted (%s); using fallback %s",
@@ -125,18 +184,29 @@ func (r *Registry) EnvironmentWarnings(env HostEnv) []EnvWarning {
 	return out
 }
 
-// Standard portable multi-alias key presets. When paired with UseKeymap, host-intercepted
-// chords (such as Ctrl+K in VS Code) automatically promote the first safe fallback (such as ":")
-// in StatusBar hints, CommandPalette badges, and HelpModal.
-
+// KeysCommandPalette returns portable multi-alias keys for opening the command palette.
 func KeysCommandPalette() []string { return []string{"ctrl+k", ":", "alt+p"} }
-func KeysHelp() []string           { return []string{"?", "f1"} }
-func KeysSearch() []string         { return []string{"/", "ctrl+f"} }
-func KeysQuit() []string           { return []string{"q", "ctrl+q"} }
-func KeysQuitCtrl() []string       { return []string{"ctrl+q", "alt+q"} }
-func KeysSave() []string           { return []string{"ctrl+s", "alt+s"} }
-func KeysRefresh() []string        { return []string{"ctrl+r", "f5"} }
-func KeysCancel() []string         { return []string{"esc"} }
+
+// KeysHelp returns portable multi-alias keys for opening the help overlay.
+func KeysHelp() []string { return []string{"?", "f1"} }
+
+// KeysSearch returns portable multi-alias keys for focusing search inputs.
+func KeysSearch() []string { return []string{"/", "ctrl+f"} }
+
+// KeysQuit returns portable multi-alias keys for quitting an application.
+func KeysQuit() []string { return []string{"q", "ctrl+q"} }
+
+// KeysQuitCtrl returns modifier-only portable multi-alias keys for quitting.
+func KeysQuitCtrl() []string { return []string{"ctrl+q", "alt+q"} }
+
+// KeysSave returns portable multi-alias keys for saving state or documents.
+func KeysSave() []string { return []string{"ctrl+s", "alt+s"} }
+
+// KeysRefresh returns portable multi-alias keys for refreshing views or data.
+func KeysRefresh() []string { return []string{"ctrl+r", "f5"} }
+
+// KeysCancel returns portable keys for dismissing dialogs or pending chords.
+func KeysCancel() []string { return []string{"esc"} }
 
 // Overrides maps Binding.ID to replacement key sequence specs (an empty slice disables the binding).
 // Suitable for loading user-customized keybindings from JSON/YAML/TOML configuration files.

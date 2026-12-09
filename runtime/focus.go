@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sync"
@@ -15,7 +16,61 @@ type FocusManager struct {
 	mu       sync.Mutex
 	order    []string
 	activeID string
-	onChange func()
+	// unchecked is set when focus was given to an id nothing is registered under. That is
+	// legitimate (a host node's FocusID, or an element that registers in the commit under way),
+	// but it may also name something that is already gone; the engine checks after the commit.
+	unchecked bool
+	onChange  func()
+	subs      []focusSub
+	subSeq    uint64
+}
+
+type focusSub struct {
+	id uint64
+	fn func(activeID string)
+}
+
+// Subscribe registers fn to be called with the new active focus ID every time focus moves,
+// and returns a function that removes the subscription.
+func (fm *FocusManager) Subscribe(fn func(activeID string)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	fm.mu.Lock()
+	fm.subSeq++
+	id := fm.subSeq
+	fm.subs = append(fm.subs, focusSub{id: id, fn: fn})
+	fm.mu.Unlock()
+	return func() {
+		fm.mu.Lock()
+		defer fm.mu.Unlock()
+		for i, s := range fm.subs {
+			if s.id == id {
+				fm.subs = append(fm.subs[:i], fm.subs[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+// notify reports a focus change to the subscribers and then to the onChange callback.
+// Must be called without fm.mu held.
+func (fm *FocusManager) notify() {
+	fm.mu.Lock()
+	active := fm.activeID
+	var subs []focusSub
+	if len(fm.subs) > 0 {
+		subs = make([]focusSub, len(fm.subs))
+		copy(subs, fm.subs)
+	}
+	cb := fm.onChange
+	fm.mu.Unlock()
+	for _, s := range subs {
+		s.fn(active)
+	}
+	if cb != nil {
+		cb()
+	}
 }
 
 // NewFocusManager creates a FocusManager invoking onChange whenever active focus shifts.
@@ -37,10 +92,9 @@ func (fm *FocusManager) Register(id string, autoFocus bool) bool {
 		}
 	}
 	focused := fm.activeID == id
-	cb := fm.onChange
 	fm.mu.Unlock()
-	if changed && cb != nil {
-		cb()
+	if changed {
+		fm.notify()
 	}
 	return focused
 }
@@ -65,10 +119,9 @@ func (fm *FocusManager) Unregister(id string) {
 		}
 		changed = true
 	}
-	cb := fm.onChange
 	fm.mu.Unlock()
-	if changed && cb != nil {
-		cb()
+	if changed {
+		fm.notify()
 	}
 }
 
@@ -87,11 +140,53 @@ func (fm *FocusManager) SetFocus(id string) {
 		return
 	}
 	fm.activeID = id
-	cb := fm.onChange
+	fm.unchecked = id != "" && !slices.Contains(fm.order, id)
 	fm.mu.Unlock()
-	if cb != nil {
-		cb()
+	fm.notify()
+}
+
+// needsRepair reports whether focus was moved to an id that still has to be checked against
+// the mounted tree (see repair).
+func (fm *FocusManager) needsRepair() bool {
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	return fm.unchecked
+}
+
+// repair makes sure the active focus id names something that exists: a registered element or
+// a mounted host node with that FocusID. Focus that was handed to an element which has since
+// unmounted (an overlay giving focus back to a control that closed together with it) would
+// otherwise stay on that id for good: nothing shows focus, and nothing that mounts later takes
+// it, because focus is not empty. Such focus moves to the first focusable element instead
+// (inside the topmost focus trap, if there is one).
+//
+// It must run on the render goroutine, after a commit: by then everything the commit mounted
+// has registered.
+func (fm *FocusManager) repair(root *layout.Node, portals []*layout.Node) {
+	fm.mu.Lock()
+	id := fm.activeID
+	fm.unchecked = false
+	exists := id == "" || slices.Contains(fm.order, id)
+	fm.mu.Unlock()
+	if exists || findFocusedNode(root, portals, id) != nil {
+		return
 	}
+	candidates := collectFocusableIDs(root, portals)
+	fm.mu.Lock()
+	if fm.activeID != id {
+		fm.mu.Unlock()
+		return
+	}
+	switch {
+	case len(candidates) > 0:
+		fm.activeID = candidates[0]
+	case len(fm.order) > 0:
+		fm.activeID = fm.order[0]
+	default:
+		fm.activeID = ""
+	}
+	fm.mu.Unlock()
+	fm.notify()
 }
 
 // Cycle advances focus forward (delta=+1) or backward (delta=-1), respecting active Portal FocusTraps.
@@ -117,10 +212,9 @@ func (fm *FocusManager) Cycle(root *layout.Node, portals []*layout.Node, delta i
 	}
 	changed := fm.activeID != candidates[nextIdx]
 	fm.activeID = candidates[nextIdx]
-	cb := fm.onChange
 	fm.mu.Unlock()
-	if changed && cb != nil {
-		cb()
+	if changed {
+		fm.notify()
 	}
 }
 
@@ -251,11 +345,31 @@ func spatialScore(cur term.Rect, curCX, curCY float64, cand term.Rect, dir fiber
 	return primaryDist + 4.0*edgeOrthoDist + 0.15*centerOrtho, true
 }
 
+func sortedPortals(portals []*layout.Node) []*layout.Node {
+	if len(portals) <= 1 {
+		return portals
+	}
+	ordered := make([]*layout.Node, len(portals))
+	copy(ordered, portals)
+	slices.SortStableFunc(ordered, func(a, b *layout.Node) int {
+		az, bz := 0, 0
+		if a != nil {
+			az = a.Style.ZIndex
+		}
+		if b != nil {
+			bz = b.Style.ZIndex
+		}
+		return cmp.Compare(az, bz)
+	})
+	return ordered
+}
+
 func collectFocusableNodes(root *layout.Node, portals []*layout.Node) []*layout.Node {
-	for i := len(portals) - 1; i >= 0; i-- {
-		if portals[i] != nil && portals[i].FocusTrap {
+	ordered := sortedPortals(portals)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		if ordered[i] != nil && ordered[i].FocusTrap {
 			var trapped []*layout.Node
-			walkFocusableNodes(portals[i], &trapped)
+			walkFocusableNodes(ordered[i], &trapped)
 			if len(trapped) > 0 {
 				return trapped
 			}
@@ -263,7 +377,7 @@ func collectFocusableNodes(root *layout.Node, portals []*layout.Node) []*layout.
 	}
 	var out []*layout.Node
 	walkFocusableNodes(root, &out)
-	for _, p := range portals {
+	for _, p := range ordered {
 		walkFocusableNodes(p, &out)
 	}
 	return out
@@ -282,11 +396,12 @@ func walkFocusableNodes(n *layout.Node, out *[]*layout.Node) {
 }
 
 func collectFocusableIDs(root *layout.Node, portals []*layout.Node) []string {
+	ordered := sortedPortals(portals)
 	// If any portal has FocusTrap enabled, restrict Tab cycle strictly to the topmost trapped portal!
-	for i := len(portals) - 1; i >= 0; i-- {
-		if portals[i] != nil && portals[i].FocusTrap {
+	for i := len(ordered) - 1; i >= 0; i-- {
+		if ordered[i] != nil && ordered[i].FocusTrap {
 			var trapped []string
-			walkFocusables(portals[i], &trapped)
+			walkFocusables(ordered[i], &trapped)
 			if len(trapped) > 0 {
 				return trapped
 			}
@@ -294,7 +409,7 @@ func collectFocusableIDs(root *layout.Node, portals []*layout.Node) []string {
 	}
 	var ids []string
 	walkFocusables(root, &ids)
-	for _, p := range portals {
+	for _, p := range ordered {
 		walkFocusables(p, &ids)
 	}
 	return ids
@@ -317,8 +432,9 @@ func findFocusedNode(root *layout.Node, portals []*layout.Node, activeID string)
 	if activeID == "" {
 		return nil
 	}
-	for i := len(portals) - 1; i >= 0; i-- {
-		if found := findNodeByFocusID(portals[i], activeID); found != nil {
+	ordered := sortedPortals(portals)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		if found := findNodeByFocusID(ordered[i], activeID); found != nil {
 			return found
 		}
 	}

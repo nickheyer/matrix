@@ -161,8 +161,8 @@ func TestExplorerImageViewerKittyToggleForcesSixel(t *testing.T) {
 	if !strings.Contains(hGfx.ScreenText(), "KITTY") {
 		t.Fatalf("expected KITTY badge when toggle is ON:\n%s", hGfx.ScreenText())
 	}
-	if out := hGfx.Terminal().Output(); !strings.Contains(out, "\x1b_Ga=T,f=32") {
-		t.Fatalf("expected native Kitty Graphics output when toggle is ON")
+	if out := hGfx.Terminal().Output(); !strings.Contains(out, "\x1b_Ga=t,f=32") || !strings.Contains(out, "\x1b_Ga=p,i=") {
+		t.Fatalf("expected native Kitty Graphics upload + placement when toggle is ON")
 	}
 
 	// Turn Kitty toggle OFF -> deletes Kitty placement and forces DEC Sixel output!
@@ -173,7 +173,7 @@ func TestExplorerImageViewerKittyToggleForcesSixel(t *testing.T) {
 		t.Fatalf("expected SIXEL badge when Kitty toggle is OFF:\n%s", hGfx.ScreenText())
 	}
 	if !strings.Contains(outOff, "\x1b_Ga=d,d=i,") {
-		t.Fatalf("expected Kitty delete command when switching Kitty toggle OFF")
+		t.Fatalf("expected Kitty placement delete command when switching Kitty toggle OFF")
 	}
 	if !strings.Contains(outOff, "\x1bP0;1;0q\"1;1;") {
 		t.Fatalf("expected DEC Sixel output when Kitty toggle is OFF")
@@ -183,8 +183,13 @@ func TestExplorerImageViewerKittyToggleForcesSixel(t *testing.T) {
 	hGfx.Terminal().ResetOutput()
 	toggle = hGfx.FindByTestID("kitty-toggle")
 	hGfx.Click(toggle.Rect.X+1, toggle.Rect.Y)
-	if !strings.Contains(hGfx.ScreenText(), "KITTY") || !strings.Contains(hGfx.Terminal().Output(), "\x1b_Ga=T,f=32") {
+	outOn := hGfx.Terminal().Output()
+	if !strings.Contains(hGfx.ScreenText(), "KITTY") || !strings.Contains(outOn, "\x1b_Ga=p,i=") {
 		t.Fatalf("expected Kitty Graphics restored when toggle switched back ON")
+	}
+	// The pixels are still stored in the terminal: restoring must not retransmit them.
+	if strings.Contains(outOn, "\x1b_Ga=t,") {
+		t.Fatalf("expected the cached Kitty image to be re-placed without a second upload")
 	}
 }
 

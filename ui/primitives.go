@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 // Variant selects semantic visual styling for buttons, badges, and alerts.
 type Variant uint8
 
+// Variant constants select semantic visual emphasis for buttons and badges.
 const (
 	VariantDefault Variant = iota
 	VariantPrimary
@@ -127,6 +129,7 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 				AlignItems:   style.AlignCenter,
 				AlignSelf:    style.AlignStart,
 				HasAlignSelf: true,
+				MouseShape:   buttonMouseShape(props.Disabled),
 			},
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
@@ -194,6 +197,14 @@ func badgeComponent(c *matrix.Ctx, p BadgeProps) matrix.Node {
 	)
 }
 
+// buttonMouseShape is the pointer over a button: a hand, or "not allowed" while it is disabled.
+func buttonMouseShape(disabled bool) style.MouseShape {
+	if disabled {
+		return style.MouseShapeNotAllowed
+	}
+	return style.MouseShapePointer
+}
+
 // CheckboxProps configures an interactive checkbox.
 type CheckboxProps struct {
 	Label    string
@@ -244,6 +255,7 @@ func checkboxComponent(c *matrix.Ctx, p CheckboxProps) matrix.Node {
 				NoShrink:     true,
 				AlignSelf:    style.AlignStart,
 				HasAlignSelf: true,
+				MouseShape:   style.MouseShapePointer,
 			},
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
@@ -307,6 +319,7 @@ func toggleComponent(c *matrix.Ctx, p ToggleProps) matrix.Node {
 				NoShrink:     true,
 				AlignSelf:    style.AlignStart,
 				HasAlignSelf: true,
+				MouseShape:   style.MouseShapePointer,
 			},
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
@@ -503,7 +516,7 @@ func ProgressBar(props ProgressBarProps) matrix.Node {
 func progressBarComponent(c *matrix.Ctx, p ProgressBarProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	val := p.Value
-	if val < 0 {
+	if val < 0 || math.IsNaN(val) {
 		val = 0
 	}
 	if val > 1 {

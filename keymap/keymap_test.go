@@ -468,3 +468,59 @@ func TestHostEnvPromotesSafeFallbackAndSupportsUserOverrides(t *testing.T) {
 		t.Fatalf("unexpected overridden bindings: %+v", customReg.Bindings())
 	}
 }
+
+// A legacy (pre-Kitty) terminal sends the same bytes for a chord with and without Ctrl/Shift on
+// Enter, Ctrl on Tab, and Shift on Alt+<digit/punctuation> (ESC followed by the shifted
+// character), so bindings on those chords can never fire there and must be flagged, while the
+// modified keys that the legacy encoding does carry stay unflagged.
+func TestHostInterceptReasonFlagsModifiedKeysLegacyTerminalsCannotSend(t *testing.T) {
+	legacy := keymap.HostEnv{}
+	var p term.InputParser
+	for _, tc := range []struct {
+		spec string
+		raw  string // what a legacy terminal sends for the chord
+	}{
+		{"ctrl+shift+enter", "\r"},
+		{"ctrl+alt+enter", "\x1b\r"},
+		{"alt+shift+enter", "\x1b\r"},
+		{"ctrl+shift+tab", "\x1b[Z"},
+		{"ctrl+alt+tab", "\x1b\t"},
+		{"alt+shift+1", "\x1b!"},
+		{"alt+shift+/", "\x1b?"},
+		{"ctrl+alt+shift+g", "\x1b\x07"},
+		{"ctrl+shift+\\", "\x1c"},
+	} {
+		seq, err := keymap.ParseSequence(tc.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range p.Feed([]byte(tc.raw), true) {
+			if ke, ok := ev.(term.KeyEvent); ok && seq[0].Matches(ke) {
+				t.Fatalf("%q is received from legacy bytes %q after all", tc.spec, tc.raw)
+			}
+		}
+		if _, blocked := keymap.HostInterceptReason(seq, legacy); !blocked {
+			t.Errorf("%q cannot be received on a legacy terminal (it sends %q) but is not flagged", tc.spec, tc.raw)
+		}
+	}
+	for _, tc := range []struct{ spec, raw string }{
+		{"alt+enter", "\x1b\r"},
+		{"shift+tab", "\x1b[Z"},
+		{"alt+tab", "\x1b\t"},
+		{"alt+shift+tab", "\x1b\x1b[Z"},
+		{"alt+shift+g", "\x1bG"},
+		{"alt+!", "\x1b!"},
+	} {
+		seq, err := keymap.ParseSequence(tc.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs := p.Feed([]byte(tc.raw), true)
+		if ke, ok := evs[0].(term.KeyEvent); len(evs) != 1 || !ok || !seq[0].Matches(ke) {
+			t.Fatalf("%q is not decoded from legacy bytes %q: %v", tc.spec, tc.raw, evs)
+		}
+		if reason, blocked := keymap.HostInterceptReason(seq, legacy); blocked {
+			t.Errorf("%q is reachable on legacy terminals but flagged: %s", tc.spec, reason)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -327,15 +328,22 @@ func TestDiffRendererKittyAndSixelDiffLifecycle(t *testing.T) {
 	pb.Clear(style.RGB(100, 150, 200))
 
 	var out bytes.Buffer
-	// Frame 1: initial draw -> emits Kitty a=T.
+	imgID := strconv.FormatUint(uint64(kittyImageIDBase+1), 10)
+	// Frame 1: initial draw -> uploads the pixels once (a=t, zlib) and places them (a=p).
 	dr.Back.Clear(style.RGB(16, 16, 24))
 	dr.Back.DrawImageWithID(42, Rect{2, 2, 6, 4}, pb, GraphicsAuto)
 	_, _ = dr.DiffAndFlush(&out, false)
-	if !strings.Contains(out.String(), "\x1b_Ga=T,f=32,s=8,v=8,c=6,r=4,i=42,C=1,q=2,m=0;") {
+	if !strings.Contains(out.String(), "\x1b_Ga=t,f=32,s=8,v=8,i="+imgID+",o=z,q=1,m=0;") {
+		t.Fatalf("frame 1 missing Kitty image upload: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "\x1b[3;3H\x1b_Ga=p,i="+imgID+",p=42,c=6,r=4,C=1,q=1\x1b\\") {
 		t.Fatalf("frame 1 missing Kitty image placement: %q", out.String())
 	}
+	if strings.Contains(out.String(), "a=d") {
+		t.Fatalf("frame 1 must not delete anything on a fresh terminal: %q", out.String())
+	}
 
-	// Frame 2: same image unchanged, text outside image changes -> zero Kitty retransmit!
+	// Frame 2: same image unchanged, text outside image changes -> zero Kitty traffic!
 	out.Reset()
 	dr.Back.Clear(style.RGB(16, 16, 24))
 	dr.Back.DrawText(0, 0, 10, "Tick 2", style.RGB(255, 255, 255), style.NoColor, style.NoColor, style.AttrNone, "")
@@ -345,21 +353,80 @@ func TestDiffRendererKittyAndSixelDiffLifecycle(t *testing.T) {
 		t.Fatalf("frame 2 unexpectedly retransmitted unchanged Kitty image: %q", out.String())
 	}
 
-	// Frame 3: image moved to new rect -> deletes old placement and emits at new position!
+	// Frame 3: image moved to new rect -> the SAME (image, placement) is re-put at the new
+	// position, which moves it atomically: no delete, no retransmit.
 	out.Reset()
 	dr.Back.Clear(style.RGB(16, 16, 24))
 	dr.Back.DrawImageWithID(42, Rect{8, 2, 6, 4}, pb, GraphicsAuto)
 	_, _ = dr.DiffAndFlush(&out, false)
-	if !strings.Contains(out.String(), "\x1b_Ga=d,d=i,i=42,q=2\x1b\\") || !strings.Contains(out.String(), "\x1b[3;9H\x1b_Ga=T") {
-		t.Fatalf("frame 3 move missing delete + reposition: %q", out.String())
+	if !strings.Contains(out.String(), "\x1b[3;9H\x1b_Ga=p,i="+imgID+",p=42,c=6,r=4,C=1,q=1\x1b\\") {
+		t.Fatalf("frame 3 move missing reposition: %q", out.String())
+	}
+	if strings.Contains(out.String(), "a=d") || strings.Contains(out.String(), "a=t") {
+		t.Fatalf("frame 3 move must not delete or retransmit: %q", out.String())
 	}
 
-	// Frame 4: image unmounted -> deletes placement cleanly!
+	// Frame 4: forced full cell redraw -> cells rewritten, placement re-put, pixels NOT re-uploaded.
+	out.Reset()
+	dr.Back.Clear(style.RGB(16, 16, 24))
+	dr.Back.DrawImageWithID(42, Rect{8, 2, 6, 4}, pb, GraphicsAuto)
+	_, _ = dr.DiffAndFlush(&out, true)
+	if strings.Contains(out.String(), "a=d") || strings.Contains(out.String(), "a=t") || !strings.Contains(out.String(), "a=p,i="+imgID+",p=42") {
+		t.Fatalf("frame 4 forced redraw must only re-put the placement: %q", out.String())
+	}
+
+	// Frame 5: image unmounted -> deletes exactly that placement, keeping the pixels cached.
 	out.Reset()
 	dr.Back.Clear(style.RGB(16, 16, 24))
 	_, _ = dr.DiffAndFlush(&out, false)
-	if !strings.Contains(out.String(), "\x1b_Ga=d,d=i,i=42,q=2\x1b\\") {
-		t.Fatalf("frame 4 unmount missing Kitty delete: %q", out.String())
+	if !strings.Contains(out.String(), "\x1b_Ga=d,d=i,i="+imgID+",p=42,q=2\x1b\\") {
+		t.Fatalf("frame 5 unmount missing Kitty placement delete: %q", out.String())
+	}
+
+	// Frame 6: image mounted again -> the cached upload is re-placed without retransmitting.
+	out.Reset()
+	dr.Back.Clear(style.RGB(16, 16, 24))
+	dr.Back.DrawImageWithID(42, Rect{2, 2, 6, 4}, pb, GraphicsAuto)
+	_, _ = dr.DiffAndFlush(&out, false)
+	if strings.Contains(out.String(), "a=t") || !strings.Contains(out.String(), "a=p,i="+imgID+",p=42") {
+		t.Fatalf("frame 6 remount must reuse the stored image: %q", out.String())
+	}
+
+	// Overlapping Kitty placements receive monotonic z-index & unique IDs;
+	// TintImagesInRect dims pixels without demoting, and OccludeImagesInRect splits around opaque cards.
+	dr.Back.Clear(style.RGB(16, 16, 24))
+	dr.Back.DrawImageWithID(100, Rect{0, 0, 12, 4}, pb, GraphicsKitty)
+	dr.Back.DrawImageWithID(100, Rect{2, 0, 4, 4}, pb, GraphicsKitty) // colliding ID + overlapping rect -> unique ID + z=1
+	if len(dr.Back.Images) != 2 {
+		t.Fatalf("expected 2 Kitty placements, got %d", len(dr.Back.Images))
+	}
+	if dr.Back.Images[0].ID == dr.Back.Images[1].ID {
+		t.Fatalf("expected unique placement IDs, both got %d", dr.Back.Images[0].ID)
+	}
+	if dr.Back.Images[0].ZIndex != 0 || dr.Back.Images[1].ZIndex != 1 {
+		t.Fatalf("expected overlapping placement ZIndex 0 then 1, got %d and %d", dr.Back.Images[0].ZIndex, dr.Back.Images[1].ZIndex)
+	}
+	origHash := dr.Back.Images[0].Hash
+	// Translucent backdrop FillRect(ch=0) tints native placements in-place without demoting them!
+	dr.Back.FillRect(Rect{0, 0, 20, 10}, style.RGBA(0, 0, 0, 80), 0)
+	if len(dr.Back.Images) != 2 || dr.Back.Images[0].Hash == origHash {
+		t.Fatalf("expected translucent backdrop to tint Kitty placements without demoting, count=%d", len(dr.Back.Images))
+	}
+	// Opaque card occlusion {4, 1, 4, 2} splits {0, 0, 12, 4} into 4 disjoint native sub-placements!
+	occ := Rect{4, 1, 4, 2}
+	dr.Back.OccludeImagesInRect(occ)
+	if len(dr.Back.Images) < 4 {
+		t.Fatalf("expected occluded Kitty strip to split into non-occluded native sub-placements, got %d", len(dr.Back.Images))
+	}
+	for _, im := range dr.Back.Images {
+		if !im.Rect.Intersect(occ).Empty() {
+			t.Fatalf("sub-placement %+v still overlaps occluded rect %+v", im.Rect, occ)
+		}
+	}
+	out.Reset()
+	_, _ = dr.DiffAndFlush(&out, false)
+	if !strings.Contains(out.String(), ",z=1,") {
+		t.Fatalf("expected z=1 in overlapping Kitty placement output: %q", out.String())
 	}
 
 	// --- Sixel lifecycle ---

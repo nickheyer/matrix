@@ -311,3 +311,33 @@ func TestPositionStickySectionPushOutAndHorizontalPin(t *testing.T) {
 		t.Fatalf("expected horizontal sticky column pinned at X=0 at ScrollX=12, got X=%d", pinCol.Rect.X)
 	}
 }
+
+// Fr rows of a grid whose height is its content height (an auto-height grid in a column) are
+// sized from the items in them, as CSS does for an indefinite free space: every row gets the fr
+// unit that fits the tallest item per unit of flex factor. They used to collapse to zero, hiding
+// every item placed in them.
+func TestGridFrRowsSizeToContentInAutoHeightGrid(t *testing.T) {
+	root := testBox(style.Style{})
+	grid := testBox(style.Style{
+		Display:          style.DisplayGrid,
+		GridTemplateRows: style.Tracks(style.TrackCells(1), style.Fr(1), style.Fr(2)),
+	})
+	header := testText("header", style.Style{})
+	one := testText("one", style.Style{})
+	three := testText("a\nb\nc", style.Style{})
+	grid.AppendChild(header)
+	grid.AppendChild(one)
+	grid.AppendChild(three)
+	root.AppendChild(grid)
+	after := testText("after", style.Style{})
+	root.AppendChild(after)
+	ComputeLayout(root, 20, 20)
+
+	// The 3-line item in the 2fr row needs an fr of 1.5 cells: rows 1, 2 (1.5 rounded up), 3.
+	if header.Rect.H != 1 || one.Rect != (term.Rect{X: 0, Y: 1, W: 20, H: 2}) || three.Rect != (term.Rect{X: 0, Y: 3, W: 20, H: 3}) {
+		t.Fatalf("rows: header %+v, 1fr %+v, 2fr %+v; want heights 1, 2, 3", header.Rect, one.Rect, three.Rect)
+	}
+	if grid.Rect.H != 6 || after.Rect.Y != 6 {
+		t.Fatalf("grid %+v, next sibling %+v; want the grid 6 tall and the sibling below it", grid.Rect, after.Rect)
+	}
+}

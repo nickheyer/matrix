@@ -71,13 +71,15 @@ func (m *mockServices) SubscribeWindowSize(fn func(term.Rect)) Cleanup {
 func (m *mockServices) RegisterFocus(string, bool) (bool, func(), Cleanup) {
 	return false, func() {}, func() {}
 }
-func (m *mockServices) ActiveFocusID() string                                          { return "" }
-func (m *mockServices) SetFocus(string)                                                {}
-func (m *mockServices) MoveFocus(FocusDirection) bool                                  { return false }
-func (m *mockServices) SubscribeKey(string, bool, func(*layout.SyntheticKeyEvent)) Cleanup { return func() {} }
-func (m *mockServices) RegisterAnimation(func(time.Duration) bool) Cleanup             { return func() {} }
-func (m *mockServices) SpawnWorker(ctx context.Context, fn func(context.Context))      { go fn(ctx) }
-func (m *mockServices) Clock() Clock                                                   { return m.clk }
+func (m *mockServices) ActiveFocusID() string         { return "" }
+func (m *mockServices) SetFocus(string)               {}
+func (m *mockServices) MoveFocus(FocusDirection) bool { return false }
+func (m *mockServices) SubscribeKey(string, bool, func(*layout.SyntheticKeyEvent)) Cleanup {
+	return func() {}
+}
+func (m *mockServices) RegisterAnimation(func(time.Duration) bool) Cleanup        { return func() {} }
+func (m *mockServices) SpawnWorker(ctx context.Context, fn func(context.Context)) { go fn(ctx) }
+func (m *mockServices) Clock() Clock                                              { return m.clk }
 func (m *mockServices) Capabilities() term.Capabilities {
 	m.mu.Lock()
 	defer m.mu.Unlock()

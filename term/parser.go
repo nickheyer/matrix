@@ -8,16 +8,25 @@ import (
 )
 
 // InputParser incrementally decodes raw terminal byte streams into typed Events,
-// supporting UTF-8, CSI/SS3 keys, Kitty keyboard protocol, SGR 1006 mouse,
-// bracketed paste, and terminal focus events.
+// supporting UTF-8, CSI/SS3 keys (xterm, VT220, rxvt, Linux console, Konsole, application
+// keypad), ESC-prefixed Alt, the Kitty keyboard protocol, xterm modifyOtherKeys, SGR 1006 and
+// X10 mouse reports, bracketed paste, and terminal focus events.
 type InputParser struct {
-	buf      []byte
-	inPaste  bool
-	pasteBuf bytes.Buffer
+	buf        []byte
+	inPaste    bool
+	pasteBuf   bytes.Buffer
+	pasteSplit bool // Part of the paste in progress has already been emitted
 }
 
+// maxPasteChunk is the most a single PasteEvent carries. A bracketed paste has no size limit of
+// its own - the sender decides how much arrives before the closing marker, or whether one
+// arrives at all - so a paste larger than this is handed on as consecutive PasteEvents instead
+// of being held in memory until it ends.
+const maxPasteChunk = 1 << 20
+
 // Feed appends raw terminal bytes and returns all complete parsed Events.
-// If flushEsc is true, a trailing lone ESC byte is emitted as KeyEscape immediately.
+// If flushEsc is true, a trailing lone ESC byte is emitted as KeyEscape immediately, and any
+// other ambiguous escape prefix (see [InputParser.HasPendingEscape]) is resolved as typed keys.
 func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 	if len(data) > 0 {
 		p.buf = append(p.buf, data...)
@@ -30,8 +39,7 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 			endIdx := bytes.Index(p.buf, []byte("\x1b[201~"))
 			if endIdx >= 0 {
 				p.pasteBuf.Write(p.buf[:endIdx])
-				events = append(events, PasteEvent{Text: p.pasteBuf.String()})
-				p.pasteBuf.Reset()
+				events = p.emitPaste(events, true)
 				p.inPaste = false
 				p.buf = p.buf[endIdx+6:]
 				continue
@@ -42,6 +50,7 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 				p.pasteBuf.Write(p.buf[:cut])
 				p.buf = p.buf[cut:]
 			}
+			events = p.emitPaste(events, false)
 			break
 		}
 
@@ -54,13 +63,19 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 				}
 				break
 			}
-			ev, consumed, needMore := p.parseEscape(flushEsc)
+			ev, consumed, needMore := parseEscape(p.buf, flushEsc)
 			if needMore {
 				break
 			}
 			if consumed > 0 {
 				p.buf = p.buf[consumed:]
-				if ev != nil {
+				switch ev.(type) {
+				case nil:
+				case pasteStart:
+					p.inPaste = true
+					p.pasteSplit = false
+					p.pasteBuf.Reset()
+				default:
 					events = append(events, ev)
 				}
 				continue
@@ -99,87 +114,135 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 	return events
 }
 
-// HasPendingEscape reports whether the parser currently holds an ambiguous lone ESC
-// or a 2-byte escape introducer (ESC [, ESC O, ESC ], ESC P, ESC _) that could resolve
-// to an Alt+key shortcut if no follow-up protocol bytes arrive before the flush deadline.
+// pasteStart is what the escape parsers return for ESC[200~; Feed then enters bracketed paste.
+type pasteStart struct{}
+
+func (pasteStart) isEvent() {}
+
+// emitPaste hands on what has been collected of the paste in progress: every full piece of
+// maxPasteChunk bytes, and at the end of the paste (final) whatever is left. Pieces join back to
+// exactly the pasted bytes; a piece boundary never falls inside a UTF-8 sequence or between a CR
+// and its LF.
+func (p *InputParser) emitPaste(events []Event, final bool) []Event {
+	for p.pasteBuf.Len() > maxPasteChunk {
+		data := p.pasteBuf.Bytes()
+		cut := maxPasteChunk
+		for cut > maxPasteChunk-utf8.UTFMax && !utf8.RuneStart(data[cut]) {
+			cut--
+		}
+		if !utf8.RuneStart(data[cut]) {
+			cut = maxPasteChunk // not UTF-8 at all: any boundary is as good as another
+		}
+		if data[cut-1] == '\r' {
+			cut--
+		}
+		events = append(events, PasteEvent{Text: string(data[:cut])})
+		p.pasteBuf.Next(cut)
+		p.pasteSplit = true
+	}
+	if !final {
+		return events
+	}
+	if p.pasteBuf.Len() > 0 || !p.pasteSplit {
+		events = append(events, PasteEvent{Text: p.pasteBuf.String()})
+	}
+	p.pasteSplit = false
+	if p.pasteBuf.Cap() > 64<<10 {
+		p.pasteBuf = bytes.Buffer{} // do not keep a large paste's buffer for the parser's lifetime
+	} else {
+		p.pasteBuf.Reset()
+	}
+	return events
+}
+
+// HasPendingEscape reports whether the parser currently holds an ambiguous escape prefix: a lone
+// ESC, a 2-byte introducer (ESC [, ESC O, ESC ], ESC P, ESC _, ESC ESC), or the start of a
+// sequence that a terminal sends in one piece but a user could also be typing by hand (ESC [ [,
+// ESC [ M, ESC O followed by modifier digits, or any of these after an extra ESC). Such input
+// resolves to Alt+key shortcuts if no follow-up protocol bytes arrive before the flush deadline.
 func (p *InputParser) HasPendingEscape() bool {
 	if p.inPaste {
 		return false
 	}
-	if len(p.buf) == 1 && p.buf[0] == 0x1b {
-		return true
+	return ambiguousEscapePrefix(p.buf)
+}
+
+// maxSS3ModifierDigits bounds the modifier parameter of an SS3 key (ESC O 5 P).
+const maxSS3ModifierDigits = 3
+
+func ambiguousEscapePrefix(b []byte) bool {
+	if len(b) == 0 || b[0] != 0x1b {
+		return false
 	}
-	if len(p.buf) == 2 && p.buf[0] == 0x1b {
-		switch p.buf[1] {
-		case '[', 'O', ']', 'P', '_':
+	switch len(b) {
+	case 1:
+		return true
+	case 2:
+		switch b[1] {
+		case '[', 'O', ']', 'P', '_', 0x1b:
 			return true
 		}
+		return false
+	}
+	switch b[1] {
+	case '[':
+		switch b[2] {
+		case '[':
+			return len(b) == 3
+		case 'M':
+			return len(b) < 6
+		}
+	case 'O':
+		return len(b)-2 <= maxSS3ModifierDigits && allDigits(b[2:])
+	case 0x1b:
+		return (b[2] == '[' || b[2] == 'O') && ambiguousEscapePrefix(b[1:])
 	}
 	return false
 }
 
-func (p *InputParser) parseEscape(flushEsc bool) (Event, int, bool) {
-	if len(p.buf) < 2 {
+func allDigits(b []byte) bool {
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseEscape decodes the escape sequence at the start of b (b[0] == ESC, len(b) >= 2). It
+// returns the event (nil for a recognised sequence without one), the bytes consumed, and
+// needMore when b ends inside the sequence. With flush set, ambiguous prefixes that cannot
+// complete any more resolve as typed keys instead of waiting.
+func parseEscape(b []byte, flush bool) (Event, int, bool) {
+	if len(b) < 2 {
 		return nil, 0, true
 	}
-	next := p.buf[1]
+	next := b[1]
 
-	// CSI: ESC [ ...
-	if next == '[' {
-		if len(p.buf) == 2 && flushEsc {
-			return KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, 2, false
-		}
-		return p.parseCSI()
-	}
-
-	// SS3: ESC O <final>
-	if next == 'O' {
-		if len(p.buf) < 3 {
-			if flushEsc {
-				return KeyEvent{Key: KeyRune, Rune: 'O', Mod: ModAlt}, 2, false
+	switch next {
+	case '[': // CSI
+		if len(b) == 2 {
+			if flush {
+				return KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, 2, false
 			}
 			return nil, 0, true
 		}
-		ch := p.buf[2]
-		return parseSS3(ch), 3, false
-	}
-
-	// OSC: ESC ] ... (BEL | ST)
-	if next == ']' {
-		if len(p.buf) == 2 {
-			if flushEsc {
-				return KeyEvent{Key: KeyRune, Rune: ']', Mod: ModAlt}, 2, false
+		return parseCSI(b, flush)
+	case 'O': // SS3
+		return parseSS3(b, flush)
+	case ']', 'P', '_': // OSC, DCS (e.g. XTVERSION), APC (e.g. Kitty graphics replies)
+		if len(b) == 2 {
+			if flush {
+				return KeyEvent{Key: KeyRune, Rune: rune(next), Mod: ModAlt}, 2, false
 			}
 			return nil, 0, true
 		}
-		return p.parseOSC()
-	}
-
-	// DCS: ESC P ... ST (e.g. XTVERSION)
-	if next == 'P' {
-		if len(p.buf) == 2 {
-			if flushEsc {
-				return KeyEvent{Key: KeyRune, Rune: 'P', Mod: ModAlt}, 2, false
-			}
-			return nil, 0, true
+		if next == ']' {
+			return parseOSC(b)
 		}
-		return p.parseStringSequence(false)
-	}
-
-	// APC: ESC _ ... ST (e.g. Kitty Graphics responses)
-	if next == '_' {
-		if len(p.buf) == 2 {
-			if flushEsc {
-				return KeyEvent{Key: KeyRune, Rune: '_', Mod: ModAlt}, 2, false
-			}
-			return nil, 0, true
-		}
-		return p.parseStringSequence(true)
-	}
-
-	// Double ESC -> Escape key
-	if next == 0x1b {
-		return KeyEvent{Key: KeyEscape}, 1, false
+		return parseStringSequence(b, next == '_')
+	case 0x1b:
+		return parseEscEsc(b, flush)
 	}
 
 	// Alt + control/rune
@@ -188,30 +251,59 @@ func (p *InputParser) parseEscape(flushEsc bool) (Event, int, bool) {
 		ke.Mod |= ModAlt
 		return ke, 2, false
 	}
-	if !utf8.FullRune(p.buf[1:]) {
+	if !utf8.FullRune(b[1:]) {
 		return nil, 0, true
 	}
-	r, sz := utf8.DecodeRune(p.buf[1:])
+	r, sz := utf8.DecodeRune(b[1:])
 	if r == ' ' {
 		return KeyEvent{Key: KeySpace, Rune: ' ', Mod: ModAlt}, 1 + sz, false
 	}
 	return KeyEvent{Key: KeyRune, Rune: r, Mod: ModAlt}, 1 + sz, false
 }
 
-func (p *InputParser) parseOSC() (Event, int, bool) {
+// parseEscEsc handles ESC ESC. Terminals sending Alt as an ESC prefix (rxvt, macOS Terminal and
+// iTerm2 with option-as-meta) report Alt+<special key> as ESC followed by the key's own CSI or
+// SS3 sequence; anything else is an Escape press followed by whatever comes next.
+func parseEscEsc(b []byte, flush bool) (Event, int, bool) {
+	if len(b) == 2 {
+		if flush {
+			return KeyEvent{Key: KeyEscape}, 1, false
+		}
+		return nil, 0, true
+	}
+	if b[2] != '[' && b[2] != 'O' {
+		return KeyEvent{Key: KeyEscape}, 1, false
+	}
+	// Parse the inner sequence without flushing: a prefix completed only by the flush is a guess
+	// about hand-typed keys, and then the first ESC is better reported as its own Escape press.
+	ev, n, more := parseEscape(b[1:], false)
+	if more {
+		if flush {
+			return KeyEvent{Key: KeyEscape}, 1, false
+		}
+		return nil, 0, true
+	}
+	if ke, ok := ev.(KeyEvent); ok {
+		ke.Mod |= ModAlt
+		return ke, 1 + n, false
+	}
+	return KeyEvent{Key: KeyEscape}, 1, false
+}
+
+func parseOSC(b []byte) (Event, int, bool) {
 	const maxOSCLen = 4096
-	for i := 2; i < len(p.buf); i++ {
-		c := p.buf[i]
+	for i := 2; i < len(b); i++ {
+		c := b[i]
 		if c == 0x07 { // BEL terminator
-			payload := string(p.buf[2:i])
+			payload := string(b[2:i])
 			return parseOSCPayload(payload), i + 1, false
 		}
 		if c == 0x1b {
-			if i+1 >= len(p.buf) {
+			if i+1 >= len(b) {
 				return nil, 0, true
 			}
-			if p.buf[i+1] == '\\' { // ST terminator
-				payload := string(p.buf[2:i])
+			if b[i+1] == '\\' { // ST terminator
+				payload := string(b[2:i])
 				return parseOSCPayload(payload), i + 2, false
 			}
 			// Aborted/malformed OSC followed by a new escape sequence: preserve new ESC.
@@ -224,15 +316,15 @@ func (p *InputParser) parseOSC() (Event, int, bool) {
 	return nil, 0, true
 }
 
-func (p *InputParser) parseStringSequence(isAPC bool) (Event, int, bool) {
+func parseStringSequence(b []byte, isAPC bool) (Event, int, bool) {
 	const maxSeqLen = 4096
-	for i := 2; i < len(p.buf); i++ {
-		if p.buf[i] == 0x1b {
-			if i+1 >= len(p.buf) {
+	for i := 2; i < len(b); i++ {
+		if b[i] == 0x1b {
+			if i+1 >= len(b) {
 				return nil, 0, true
 			}
-			if p.buf[i+1] == '\\' { // ST terminator
-				payload := string(p.buf[2:i])
+			if b[i+1] == '\\' { // ST terminator
+				payload := string(b[2:i])
 				if isAPC {
 					return parseAPCPayload(payload), i + 2, false
 				}
@@ -290,21 +382,45 @@ func parseAPCPayload(payload string) Event {
 	return ev
 }
 
-func (p *InputParser) parseCSI() (Event, int, bool) {
+func parseCSI(b []byte, flush bool) (Event, int, bool) {
+	// Forms that a byte-wise CSI scan cannot see: the Linux console reports F1-F5 as ESC [ [ A..E
+	// ('[' is formally a final byte), and terminals without SGR 1006 report the mouse as
+	// ESC [ M followed by three raw bytes.
+	switch b[2] {
+	case '[':
+		if len(b) < 4 {
+			if flush {
+				return KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, 2, false
+			}
+			return nil, 0, true
+		}
+		if b[3] >= 'A' && b[3] <= 'E' {
+			return KeyEvent{Key: KeyF1 + Key(b[3]-'A')}, 4, false
+		}
+	case 'M':
+		if len(b) < 6 {
+			if flush {
+				return KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, 2, false
+			}
+			return nil, 0, true
+		}
+		if b[3] >= 32 && b[4] > 32 && b[5] > 32 {
+			return decodeMouse(int(b[3])-32, int(b[4])-33, int(b[5])-33, false, true), 6, false
+		}
+	}
+
 	// Scan parameter bytes (0x30-0x3F), intermediate bytes (0x20-0x2F), final byte (0x40-0x7E).
 	i := 2
-	for i < len(p.buf) {
-		c := p.buf[i]
+	for i < len(b) {
+		c := b[i]
 		if c >= 0x40 && c <= 0x7E {
-			params := string(p.buf[2:i])
+			params := string(b[2:i])
 			final := c
 			consumed := i + 1
 
 			// Bracketed paste start: ESC[200~
 			if final == '~' && params == "200" {
-				p.inPaste = true
-				p.pasteBuf.Reset()
-				return nil, consumed, false
+				return pasteStart{}, consumed, false
 			}
 
 			// Focus in / out
@@ -356,6 +472,11 @@ func (p *InputParser) parseCSI() (Event, int, bool) {
 
 			return parseCSIKey(params, final), consumed, false
 		}
+		if c == '$' && i > 2 && allDigits(b[2:i]) {
+			// rxvt reports Shift+<tilde key> with '$' in place of '~' (ESC [ 3 $). A DECRPM
+			// reply carries '$' only after "?" or ";"-separated parameters.
+			return parseCSIKey(string(b[2:i]), '$'), i + 1, false
+		}
 		if i > 128 {
 			// Malformed CSI; discard prefix.
 			return nil, i, false
@@ -377,6 +498,9 @@ func parseControlByte(b byte) KeyEvent {
 		return KeyEvent{Key: KeyBackspace}
 	case 0x1b:
 		return KeyEvent{Key: KeyEscape}
+	case 0x1c, 0x1d, 0x1e, 0x1f:
+		// Ctrl+\ Ctrl+] Ctrl+^ Ctrl+_ (the Kitty protocol reports the same chords as CSI u).
+		return KeyEvent{Key: KeyRune, Rune: rune(b) + 0x40, Mod: ModCtrl}
 	default:
 		if b >= 1 && b <= 26 {
 			r := rune('a' + b - 1)
@@ -386,31 +510,70 @@ func parseControlByte(b byte) KeyEvent {
 	}
 }
 
-func parseSS3(ch byte) Event {
+// parseSS3 decodes ESC O [modifier] final. The modifier digits are sent by Konsole for F1-F4
+// (ESC O 5 P = Ctrl+F1).
+func parseSS3(b []byte, flush bool) (Event, int, bool) {
+	i := 2
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' && i-2 < maxSS3ModifierDigits {
+		i++
+	}
+	if i >= len(b) || (b[i] >= '0' && b[i] <= '9') {
+		if i < len(b) || flush {
+			// Too many digits for a modifier, or nothing followed in time: typed keys.
+			return KeyEvent{Key: KeyRune, Rune: 'O', Mod: ModAlt}, 2, false
+		}
+		return nil, 0, true
+	}
+	mod := 0
+	for _, c := range b[2:i] {
+		mod = mod*10 + int(c-'0')
+	}
+	return ss3Key(b[i], decodeXtermMods(mod)), i + 1, false
+}
+
+func ss3Key(ch byte, mod ModMask) KeyEvent {
 	switch ch {
 	case 'A':
-		return KeyEvent{Key: KeyUp}
+		return KeyEvent{Key: KeyUp, Mod: mod}
 	case 'B':
-		return KeyEvent{Key: KeyDown}
+		return KeyEvent{Key: KeyDown, Mod: mod}
 	case 'C':
-		return KeyEvent{Key: KeyRight}
+		return KeyEvent{Key: KeyRight, Mod: mod}
 	case 'D':
-		return KeyEvent{Key: KeyLeft}
+		return KeyEvent{Key: KeyLeft, Mod: mod}
 	case 'H':
-		return KeyEvent{Key: KeyHome}
+		return KeyEvent{Key: KeyHome, Mod: mod}
 	case 'F':
-		return KeyEvent{Key: KeyEnd}
+		return KeyEvent{Key: KeyEnd, Mod: mod}
 	case 'P':
-		return KeyEvent{Key: KeyF1}
+		return KeyEvent{Key: KeyF1, Mod: mod}
 	case 'Q':
-		return KeyEvent{Key: KeyF2}
+		return KeyEvent{Key: KeyF2, Mod: mod}
 	case 'R':
-		return KeyEvent{Key: KeyF3}
+		return KeyEvent{Key: KeyF3, Mod: mod}
 	case 'S':
-		return KeyEvent{Key: KeyF4}
-	default:
-		return KeyEvent{Key: KeyUnknown}
+		return KeyEvent{Key: KeyF4, Mod: mod}
+	// rxvt: Ctrl+arrows.
+	case 'a':
+		return KeyEvent{Key: KeyUp, Mod: mod | ModCtrl}
+	case 'b':
+		return KeyEvent{Key: KeyDown, Mod: mod | ModCtrl}
+	case 'c':
+		return KeyEvent{Key: KeyRight, Mod: mod | ModCtrl}
+	case 'd':
+		return KeyEvent{Key: KeyLeft, Mod: mod | ModCtrl}
+	// Application keypad mode (DECKPAM).
+	case 'M':
+		return KeyEvent{Key: KeyEnter, Mod: mod}
+	case 'I':
+		return KeyEvent{Key: KeyTab, Mod: mod}
+	case 'X':
+		return KeyEvent{Key: KeyRune, Rune: '=', Mod: mod}
 	}
+	if ch >= 'j' && ch <= 'y' {
+		return KeyEvent{Key: KeyRune, Rune: rune("*+,-./0123456789"[ch-'j']), Mod: mod}
+	}
+	return KeyEvent{Key: KeyUnknown, Mod: mod}
 }
 
 func decodeXtermMods(modParam int) ModMask {
@@ -435,12 +598,17 @@ func decodeXtermMods(modParam int) ModMask {
 }
 
 func parseCSIKey(params string, final byte) Event {
-	var p1, p2 int
+	var p1, p2, p3 int
+	nParams := 0
 	if params != "" {
 		parts := strings.Split(params, ";")
+		nParams = len(parts)
 		p1, _ = strconv.Atoi(strings.Split(parts[0], ":")[0])
 		if len(parts) > 1 {
 			p2, _ = strconv.Atoi(strings.Split(parts[1], ":")[0])
+		}
+		if len(parts) > 2 {
+			p3, _ = strconv.Atoi(strings.Split(parts[2], ":")[0])
 		}
 	}
 	mod := decodeXtermMods(p2)
@@ -468,47 +636,42 @@ func parseCSIKey(params string, final byte) Event {
 		return KeyEvent{Key: KeyF3, Mod: mod}
 	case 'S':
 		return KeyEvent{Key: KeyF4, Mod: mod}
-	case '~':
-		switch p1 {
-		case 1, 7:
-			return KeyEvent{Key: KeyHome, Mod: mod}
-		case 2:
-			return KeyEvent{Key: KeyInsert, Mod: mod}
-		case 3:
-			return KeyEvent{Key: KeyDelete, Mod: mod}
-		case 4, 8:
-			return KeyEvent{Key: KeyEnd, Mod: mod}
-		case 5:
-			return KeyEvent{Key: KeyPageUp, Mod: mod}
-		case 6:
-			return KeyEvent{Key: KeyPageDown, Mod: mod}
-		case 11:
-			return KeyEvent{Key: KeyF1, Mod: mod}
-		case 12:
-			return KeyEvent{Key: KeyF2, Mod: mod}
-		case 13:
-			return KeyEvent{Key: KeyF3, Mod: mod}
-		case 14:
-			return KeyEvent{Key: KeyF4, Mod: mod}
-		case 15:
-			return KeyEvent{Key: KeyF5, Mod: mod}
-		case 17:
-			return KeyEvent{Key: KeyF6, Mod: mod}
-		case 18:
-			return KeyEvent{Key: KeyF7, Mod: mod}
-		case 19:
-			return KeyEvent{Key: KeyF8, Mod: mod}
-		case 20:
-			return KeyEvent{Key: KeyF9, Mod: mod}
-		case 21:
-			return KeyEvent{Key: KeyF10, Mod: mod}
-		case 23:
-			return KeyEvent{Key: KeyF11, Mod: mod}
-		case 24:
-			return KeyEvent{Key: KeyF12, Mod: mod}
+	// rxvt: Shift+arrows.
+	case 'a':
+		return KeyEvent{Key: KeyUp, Mod: mod | ModShift}
+	case 'b':
+		return KeyEvent{Key: KeyDown, Mod: mod | ModShift}
+	case 'c':
+		return KeyEvent{Key: KeyRight, Mod: mod | ModShift}
+	case 'd':
+		return KeyEvent{Key: KeyLeft, Mod: mod | ModShift}
+	case '~', '^', '$', '@':
+		// rxvt replaces '~' with '^' (Ctrl), '$' (Shift) or '@' (Ctrl+Shift).
+		switch final {
+		case '^':
+			mod |= ModCtrl
+		case '$':
+			mod |= ModShift
+		case '@':
+			mod |= ModCtrl | ModShift
+		}
+		if p1 == 27 && nParams == 3 && final == '~' {
+			// xterm modifyOtherKeys: CSI 27 ; modifiers ; code ~
+			return kittyKeyEvent(p3, mod, false)
+		}
+		if k, ok := tildeKeys[p1]; ok {
+			return KeyEvent{Key: k, Mod: mod}
 		}
 	}
 	return KeyEvent{Key: KeyUnknown, Mod: mod}
+}
+
+// tildeKeys maps the numeric parameter of CSI n ~ key reports.
+var tildeKeys = map[int]Key{
+	1: KeyHome, 7: KeyHome, 2: KeyInsert, 3: KeyDelete, 4: KeyEnd, 8: KeyEnd,
+	5: KeyPageUp, 6: KeyPageDown,
+	11: KeyF1, 12: KeyF2, 13: KeyF3, 14: KeyF4, 15: KeyF5, 17: KeyF6, 18: KeyF7,
+	19: KeyF8, 20: KeyF9, 21: KeyF10, 23: KeyF11, 24: KeyF12,
 }
 
 func parseKittyKey(params string) Event {
@@ -536,24 +699,55 @@ func parseKittyKey(params string) Event {
 			repeat = evType == 2
 		}
 	}
+	return kittyKeyEvent(cp, mod, repeat)
+}
 
-	switch cp {
-	case 9:
+// Kitty keyboard protocol code points of keypad keys (KP_0 .. KP_BEGIN).
+const (
+	kittyKP0     = 57399
+	kittyKPBegin = 57427
+)
+
+// kittyKeypadKeys maps KP_DECIMAL .. KP_BEGIN (57409 .. 57427) to the keys they stand for.
+var kittyKeypadKeys = [...]KeyEvent{
+	{Key: KeyRune, Rune: '.'}, {Key: KeyRune, Rune: '/'}, {Key: KeyRune, Rune: '*'},
+	{Key: KeyRune, Rune: '-'}, {Key: KeyRune, Rune: '+'}, {Key: KeyEnter},
+	{Key: KeyRune, Rune: '='}, {Key: KeyRune, Rune: ','},
+	{Key: KeyLeft}, {Key: KeyRight}, {Key: KeyUp}, {Key: KeyDown},
+	{Key: KeyPageUp}, {Key: KeyPageDown}, {Key: KeyHome}, {Key: KeyEnd},
+	{Key: KeyInsert}, {Key: KeyDelete}, {Key: KeyUnknown},
+}
+
+// kittyKeyEvent maps a Kitty keyboard protocol (or modifyOtherKeys) key code to a KeyEvent.
+func kittyKeyEvent(cp int, mod ModMask, repeat bool) Event {
+	ke := KeyEvent{Mod: mod, Repeat: repeat}
+	switch {
+	case cp == 9:
+		ke.Key = KeyTab
 		if mod.Has(ModShift) {
-			return KeyEvent{Key: KeyBackTab, Mod: mod, Repeat: repeat}
+			ke.Key = KeyBackTab
 		}
-		return KeyEvent{Key: KeyTab, Mod: mod, Repeat: repeat}
-	case 13:
-		return KeyEvent{Key: KeyEnter, Mod: mod, Repeat: repeat}
-	case 27:
-		return KeyEvent{Key: KeyEscape, Mod: mod, Repeat: repeat}
-	case 32:
-		return KeyEvent{Key: KeySpace, Rune: ' ', Mod: mod, Repeat: repeat}
-	case 127, 8:
-		return KeyEvent{Key: KeyBackspace, Mod: mod, Repeat: repeat}
+	case cp == 13:
+		ke.Key = KeyEnter
+	case cp == 27:
+		ke.Key = KeyEscape
+	case cp == 32:
+		ke.Key, ke.Rune = KeySpace, ' '
+	case cp == 127 || cp == 8:
+		ke.Key = KeyBackspace
+	case cp >= kittyKP0 && cp < kittyKP0+10:
+		ke.Key, ke.Rune = KeyRune, rune('0'+cp-kittyKP0)
+	case cp >= kittyKP0+10 && cp <= kittyKPBegin:
+		k := kittyKeypadKeys[cp-kittyKP0-10]
+		ke.Key, ke.Rune = k.Key, k.Rune
+	case cp < 0x20 || (cp >= 0x7f && cp < 0xa0) || (cp >= 0xe000 && cp <= 0xf8ff) || !utf8.ValidRune(rune(cp)):
+		// Functional keys without a Key constant (F13-F35, media, lock and modifier keys, all
+		// in the private use area) and code points that are not text.
+		ke.Key = KeyUnknown
 	default:
-		return KeyEvent{Key: KeyRune, Rune: rune(cp), Mod: mod, Repeat: repeat}
+		ke.Key, ke.Rune = KeyRune, rune(cp)
 	}
+	return ke
 }
 
 func parseSGRMouse(params string, release bool) Event {
@@ -568,9 +762,13 @@ func parseSGRMouse(params string, release bool) Event {
 		return nil
 	}
 	// SGR coordinates are 1-based.
-	x--
-	y--
+	return decodeMouse(cb, x-1, y-1, release, false)
+}
 
+// decodeMouse decodes an xterm mouse button code. SGR reports name the released button and
+// mark the release with a final 'm'; X10 reports mark a release with button bits 3 and do not
+// say which button it was.
+func decodeMouse(cb, x, y int, release, x10 bool) Event {
 	var mod ModMask
 	if cb&4 != 0 {
 		mod |= ModShift
@@ -584,8 +782,22 @@ func parseSGRMouse(params string, release bool) Event {
 
 	ev := MouseEvent{X: x, Y: y, Mod: mod}
 
-	// Wheel events have bit 64 set.
-	if cb&64 != 0 {
+	switch {
+	case cb&192 == 192 || cb < 0:
+		return nil
+	case cb&128 != 0:
+		// Buttons 8-11: back and forward (8, 9) are reported as MouseButton4 and MouseButton5;
+		// 10 and 11 have no MouseButton.
+		switch cb & 3 {
+		case 0:
+			ev.Button = MouseButton4
+		case 1:
+			ev.Button = MouseButton5
+		default:
+			return nil
+		}
+	case cb&64 != 0:
+		// Wheel events (buttons 4-7).
 		switch cb & 3 {
 		case 0:
 			ev.Action = MouseWheelUp
@@ -597,29 +809,29 @@ func parseSGRMouse(params string, release bool) Event {
 			ev.Action = MouseWheelRight
 		}
 		return ev
+	default:
+		switch cb & 3 {
+		case 0:
+			ev.Button = MouseLeft
+		case 1:
+			ev.Button = MouseMiddle
+		case 2:
+			ev.Button = MouseRight
+		case 3:
+			ev.Button = MouseNone
+		}
 	}
 
-	btnBits := cb & 3
-	switch btnBits {
-	case 0:
-		ev.Button = MouseLeft
-	case 1:
-		ev.Button = MouseMiddle
-	case 2:
-		ev.Button = MouseRight
-	case 3:
-		ev.Button = MouseNone
-	}
-
-	if cb&32 != 0 {
+	switch {
+	case cb&32 != 0:
 		if ev.Button == MouseNone {
 			ev.Action = MouseMove
 		} else {
 			ev.Action = MouseDrag
 		}
-	} else if release {
+	case release || (x10 && ev.Button == MouseNone):
 		ev.Action = MouseRelease
-	} else {
+	default:
 		ev.Action = MousePress
 	}
 	return ev

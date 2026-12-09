@@ -37,6 +37,8 @@ This document defines the complete end-state architecture of `github.com/nickhey
 - **Composited Offscreen Layer Surfaces:**
   - Independent `term.Buffer` backing stores for high-frequency regions (scrollable viewports, floating windows, overlays).
   - Dragging a floating window or scrolling a pane becomes an O(viewport) cell-blit + dirty-rect composite without re-painting untouched background panes.
+- **Damage-Tracked Painting:** Every node remembers where it drew; a frame repaints only the cells that can have changed and the diff only looks at the rows that were repainted, so paint and diff cost follow what changed on screen instead of the size of the screen.
+- **Terminal Scroll Regions:** Rows that only moved between two frames are scrolled by the terminal (DECSTBM + delete / insert line); only the lines that came into view are written.
 - **Spatial Focus Navigation:** Geometric directional focus (`MoveFocus(Up|Down|Left|Right)`) computed directly from host `Rect`s alongside Tab order and scoped focus traps.
 
 ---
@@ -51,7 +53,7 @@ This document defines the complete end-state architecture of `github.com/nickhey
   - **Sub-cell Software Framebuffer** (`HalfBlock` 1×2 RGBA, `Quadrant`/`Sextant` 2×3, and `Braille` 2×4) with built-in 2D raster primitives (lines, circles, filled polygons, image downscaler) so charts, image previews, and real-time 2D/3D canvases run smoothly in *any* terminal.
 - **Full Modern Protocol Suite:**
   - Kitty Keyboard Protocol (press/repeat/release, unambiguous modifiers, functional keys).
-  - SGR 1006 Mouse (press, release, drag, hover, horizontal/vertical wheel, pointer capture, double/triple click synthesis).
+  - SGR 1006 Mouse (press, release, drag, hover, horizontal/vertical wheel, pointer capture, double/triple click synthesis) and OSC 22 mouse pointer shapes (`Style.MouseShape`).
   - Bracketed Paste, Focus In/Out, OSC 52 Clipboard (both write and async read), OSC 8 Hyperlinks, OSC 9/99 Desktop Notifications, OSC 7 CWD reporting.
   - Unix `SIGWINCH`, `SIGTSTP`/`SIGCONT` suspend-resume; Windows Virtual Terminal + native console resize/input events.
 - **Dual Rendering Modes:**
@@ -134,18 +136,20 @@ This document defines the complete end-state architecture of `github.com/nickhey
 - CSS Grid layout, `PositionSticky` & spatial focus (`style/grid.go`, `layout/grid.go`, `layout/sticky.go`, `runtime/focus.go`): 2D track sizing (`fr`, `minmax()`, `Repeat`, `ColSpan`/`RowSpan`, sparse/dense `GridAutoFlow`), scroll-pinned sticky headers/columns with containing-block push-out & stacking elevation, and geometric W3C spatial focus navigation (`MoveFocus` + optional `WithSpatialNavigation()`).
 - Piece-Table text engine (`ui/editor`): O(log P) Red-Black Tree Piece-Table (~79 ns/op inserts on 10MB+ files), multi-cursor (`Ctrl+D`, `Ctrl+Alt+Up/Down`), selections, grouped delta undo/redo, lazy soft-wrap, inline literal/regex Find & Replace, gutter marks (signs + git diff), pluggable `Highlighter` (+ Go/JSON), native curly diagnostic underlines (`SGR 4:3` + `58:2`), `editor.CodeEditor`, and Piece-Table-backed `ui.TextArea`.
 
-### `v0.5` — Enterprise Scale & DevTools Pro
+### `v0.5` — Enterprise Scale & DevTools Pro *(Complete)*
 - Variable-height `VirtualList` & `VirtualTable` (draggable column resize/reorder, pinned columns, inline editing).
 - `Activity`/`Offscreen` Fiber boundary (hidden tabs preserve state & scroll cleanly) + lane starvation expiration + StrictMode dev checks.
 - Composited offscreen layer surfaces for fast floating-window blitting.
 - DevTools Pro: Paint Flashing, Commit Flamegraph, live Hook state viewer, and remote Unix-socket attach.
 - Context Menu, Tooltip, Popover, Combobox, and File Browser widgets.
 
-### `v1.0` — Stable Release & Ecosystem
-- Full `pkg.go.dev` documentation coverage, >=85% test coverage across core packages, fuzz suites, and SemVer stability guarantee.
-- Official optional extension modules:
-  - `matrix-syntax` (Tree-sitter / Chroma highlighting)
-  - `matrix-ssh` (serve Matrix apps over SSH)
-  - `matrix-web` (WebSocket / xterm.js browser transport)
-  - `matrix-router` (declarative multi-screen routing)
-  - `matrix-dock` (IDE-style tiling & floating window manager)
+### `v1.0` — Stable Release & Ecosystem *(Complete)*
+- Full `pkg.go.dev` documentation coverage (`doc.go`, 100% exported symbol GoDoc enforced by `doccheck_test.go`, runnable `Example*` tests), >=85% test coverage across all 13 core packages, 11 core fuzz suites, and SemVer 2.0.0 stability guarantee ([docs/STABILITY.md](STABILITY.md)).
+- Official optional extension modules under `ext/` ([docs/EXTENSIONS.md](EXTENSIONS.md)):
+  - `matrix-neo` (`ext/neo`): Opinionated morphonic UI style and component library derived from Neo (`oklch`, directional lighting, `-5..+5` surfaces, 30+ components).
+  - `matrix-syntax` (`ext/syntax`): Chroma v2 multi-line document highlighting + zero-CGO Tree-sitter AST/query engine with built-in Go/JSON/TOML CST parsers.
+  - `matrix-ssh` (`ext/ssh`): Serve Matrix apps over SSH via `golang.org/x/crypto/ssh`.
+  - `matrix-web` (`ext/web`): WebSocket + embedded xterm.js browser transport via `github.com/coder/websocket`.
+  - `matrix-router` (`ext/router`): Declarative multi-screen & nested routing with `KeepAlive`, guards, and deep-link history.
+  - `matrix-dock` (`ext/dock`): IDE-style tiling splits, `Activity`-preserved tab groups, in-workspace floating windows, and JSON layout persistence.
+

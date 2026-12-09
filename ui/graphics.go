@@ -27,8 +27,12 @@ const (
 
 // ImageProps configures the ui.Image widget.
 type ImageProps struct {
-	Source image.Image       // Any stdlib image.Image (PNG, JPEG, GIF, *term.PixelBuffer, etc.)
-	Pixels *term.PixelBuffer // Optional pre-built PixelBuffer (takes precedence over Source)
+	Source image.Image // Any stdlib image.Image (PNG, JPEG, GIF, *term.PixelBuffer, etc.)
+	// Pixels is an optional pre-built PixelBuffer (takes precedence over Source). The buffer is
+	// identified by its pointer: scaled copies, crops and the content hash are cached per
+	// buffer, so show new pixels by passing a different buffer (swap two for animation) rather
+	// than by writing into the one already on screen.
+	Pixels *term.PixelBuffer
 	Mode   term.GraphicsMode // Defaults to GraphicsAuto (Kitty -> Sixel -> HalfBlock)
 	Fit    ImageFit          // Defaults to FitContain (preserves aspect ratio)
 	BG     style.Color       // Optional letterbox background fill
@@ -44,10 +48,10 @@ func Image(props ImageProps) matrix.Node {
 }
 
 const (
-	halfBlockDraftMinCells   = 400
-	halfBlockDraftBlockW     = 4
-	halfBlockDraftWindow     = 180 * time.Millisecond
-	halfBlockRefineDebounce  = 110 * time.Millisecond
+	halfBlockDraftMinCells  = 400
+	halfBlockDraftBlockW    = 4
+	halfBlockDraftWindow    = 180 * time.Millisecond
+	halfBlockRefineDebounce = 110 * time.Millisecond
 )
 
 type imageScaleCache struct {
@@ -65,6 +69,10 @@ type imageScaleCache struct {
 	coverBoxW    int
 	coverBoxH    int
 	coverCropped *term.PixelBuffer
+	// Content hash of the buffer last handed to a native graphics protocol. Hashing reads every
+	// pixel, so it is done once per buffer (and again after scratch is refilled), not per paint.
+	hashed   *term.PixelBuffer
+	drawHash uint64
 
 	lastDstRect  term.Rect
 	lastMoveTime time.Time
@@ -246,6 +254,7 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 					cache.scratch = term.NewPixelBuffer(coarseW, coarseH)
 				}
 				src.ScaleInto(cache.scratch, coarseW, coarseH)
+				cache.hashed = nil
 				cache.scaledSrc = src
 				cache.scaledW = coarseW
 				cache.scaledH = coarseH
@@ -273,6 +282,7 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 				if resolved == term.GraphicsHalfBlock && dstRect.W*dstRect.H >= halfBlockDraftMinCells {
 					coalesceHalfBlockNoise(cache.scratch, 8, 6)
 				}
+				cache.hashed = nil
 				cache.scaledSrc = src
 				cache.scaledW = targetW
 				cache.scaledH = targetH
@@ -280,12 +290,26 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 			}
 			drawPB = cache.scratch
 		}
-		cache.mu.Unlock()
-
 		if drawPB == nil || drawPB.Width <= 0 || drawPB.Height <= 0 {
+			cache.mu.Unlock()
 			return
 		}
-		buf.DrawImageWithID(imgID, dstRect, drawPB, resolved)
+		native := resolved == term.GraphicsKitty || resolved == term.GraphicsSixel
+		var hash uint64
+		if native {
+			if cache.hashed != drawPB {
+				cache.drawHash = drawPB.ContentHash()
+				cache.hashed = drawPB
+			}
+			hash = cache.drawHash
+		}
+		cache.mu.Unlock()
+
+		if native {
+			buf.DrawImagePrehashed(imgID, dstRect, drawPB, hash, resolved)
+		} else {
+			buf.DrawImageWithID(imgID, dstRect, drawPB, resolved)
+		}
 	}, matrix.HostProps{
 		Style:  st,
 		TestID: p.TestID,

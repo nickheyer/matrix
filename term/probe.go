@@ -208,6 +208,11 @@ func (s *ProbeState) ApplyEvent(ev Event) (consumed bool, done bool) {
 		return true, false
 
 	case KittyGraphicsEvent:
+		if e.ID > 0 && IsKittyStoreImageID(uint32(e.ID)) {
+			// A reply to one of the renderer's own image commands (e.g. ENOENT for a placement),
+			// not an answer to the capability query: it must never switch graphics support off.
+			return false, false
+		}
 		s.sawKittyGfx = true
 		s.caps.Probed = true
 		s.caps.KittyGraphics = e.OK
@@ -283,9 +288,22 @@ func applyXTVersionHints(caps *Capabilities, name string) {
 	if strings.Contains(lower, "screen") {
 		caps.InScreen = true
 	}
+	// The identity that answered is the terminal the output actually reaches: Konsole needs its
+	// synchronized updates held open, a multiplexer in front of it does not.
+	caps.SyncHold = strings.Contains(lower, "konsole") && !caps.InTmux && !caps.InScreen
+	switch {
+	case caps.InTmux || caps.InScreen || !caps.MouseSGR:
+		// A multiplexer answers for itself and does not pass pointer shapes on.
+		caps.MouseShapes = false
+	case xtermVersion(lower) > 0, strings.Contains(lower, "kitty"), strings.Contains(lower, "ghostty"), strings.Contains(lower, "foot"):
+		caps.MouseShapes = true
+	}
 	if caps.ColorProfile != style.ProfileNone {
 		switch {
-		case strings.Contains(lower, "kitty"),
+		case xtermVersion(lower) >= 331, // direct colour arrived with xterm patch 331
+			strings.HasPrefix(lower, "tmux"), // converts to what the outer terminal supports
+			strings.Contains(lower, "mintty"),
+			strings.Contains(lower, "kitty"),
 			strings.Contains(lower, "ghostty"),
 			strings.Contains(lower, "wezterm"),
 			strings.Contains(lower, "alacritty"),
@@ -300,6 +318,17 @@ func applyXTVersionHints(caps *Capabilities, name string) {
 			caps.ColorProfile = style.ProfileTrueColor
 		}
 	}
+}
+
+// xtermVersion returns the patch number of an XTVERSION reply from xterm itself ("XTerm(390)"),
+// or 0 when the reply names another terminal.
+func xtermVersion(lower string) int {
+	rest, ok := strings.CutPrefix(lower, "xterm(")
+	if !ok {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSuffix(rest, ")"))
+	return n
 }
 
 // ParseOSC11Color parses an X11/xterm OSC 11 color payload such as

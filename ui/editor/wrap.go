@@ -18,7 +18,9 @@ type WrapSegment struct {
 	VisualWidth int // Display width in terminal cells
 }
 
-// RuneVisualWidth returns the terminal cell width of r starting at visual column col.
+// RuneVisualWidth returns the terminal cell width of the single rune r starting at visual column col
+// (tabs expand to the next tab stop; zero-width runes occupy a 1-cell placeholder). Text containing
+// multi-rune grapheme clusters must be measured with [VisualColOfRune] / [WrapLine] instead.
 func RuneVisualWidth(r rune, col, tabSize int) int {
 	if r == '\t' {
 		if tabSize <= 0 {
@@ -40,40 +42,40 @@ func RuneVisualWidth(r rune, col, tabSize int) int {
 	return w
 }
 
-// VisualColOfRune maps a 0-based rune column in lineText to its terminal visual column (expanding tabs & CJK).
+// VisualColOfRune maps a 0-based rune column in lineText to its terminal visual column, expanding
+// tabs and measuring whole grapheme clusters (CJK, emoji ZWJ sequences, combining marks). A rune
+// column inside a cluster maps to the column where that cluster starts.
 func VisualColOfRune(lineText string, runeCol, tabSize int) int {
-	col := 0
-	rIdx := 0
-	for _, r := range lineText {
-		if rIdx >= runeCol {
-			break
-		}
-		col += RuneVisualWidth(r, col, tabSize)
-		rIdx++
+	if runeCol <= 0 {
+		return 0
 	}
-	return col
+	it := newGraphemeIter(lineText, tabSize)
+	for it.next() {
+		if it.runeIdx+it.runes > runeCol {
+			return it.col
+		}
+	}
+	return it.nextCol
 }
 
-// RuneColAtVisualCol maps a terminal visual column in lineText back to the closest 0-based rune column.
+// RuneColAtVisualCol maps a terminal visual column in lineText back to the rune column of the start
+// of the grapheme cluster covering that cell (or the line's rune count past the end).
 func RuneColAtVisualCol(lineText string, targetVisCol, tabSize int) int {
 	if targetVisCol <= 0 {
 		return 0
 	}
-	col := 0
-	rIdx := 0
-	for _, r := range lineText {
-		w := RuneVisualWidth(r, col, tabSize)
-		if col+w > targetVisCol {
-			return rIdx
+	it := newGraphemeIter(lineText, tabSize)
+	for it.next() {
+		if it.col+it.width > targetVisCol {
+			return it.runeIdx
 		}
-		col += w
-		rIdx++
 	}
-	return rIdx
+	return it.nextRune
 }
 
 // WrapLine lazily splits a single logical line into visual segments fitting within maxWidth cells,
 // preferring whitespace boundaries while gracefully breaking long tokens and expanding tabs.
+// Segments always start and end on grapheme cluster boundaries.
 func WrapLine(lineIdx int, text string, maxWidth, tabSize int) []WrapSegment {
 	if maxWidth <= 0 || text == "" {
 		return []WrapSegment{{Line: lineIdx}}
@@ -83,98 +85,65 @@ func WrapLine(lineIdx int, text string, maxWidth, tabSize int) []WrapSegment {
 	}
 
 	var segs []WrapSegment
-	segStartByte := 0
-	segStartRune := 0
-	curW := 0
-	runeIdx := 0
+	emit := func(startByte, startRune, endByte, endRune, width int) {
+		segs = append(segs, WrapSegment{
+			Line:        lineIdx,
+			SegIdx:      len(segs),
+			StartRune:   startRune,
+			EndRune:     endRune,
+			StartByte:   startByte,
+			EndByte:     endByte,
+			VisualWidth: width,
+		})
+	}
 
-	lastSpaceEndByte := -1
-	lastSpaceEndRune := -1
-	lastSpaceWidth := 0
+	segStartByte, segStartRune := 0, 0
+	curW := 0 // width of text[segStartByte:it.start] laid out from column 0
+	lastSpaceEndByte, lastSpaceEndRune, lastSpaceWidth := -1, -1, 0
 
-	for byteIdx := 0; byteIdx < len(text); {
-		r, sz := utf8.DecodeRuneInString(text[byteIdx:])
-		w := RuneVisualWidth(r, curW, tabSize)
-
+	it := newGraphemeIter(text, tabSize)
+	for it.next() {
+		// Column-relative width of this cluster inside the current segment (tabs depend on it).
+		w := it.width
+		if it.end-it.start == 1 && text[it.start] == '\t' {
+			w = tabCells(curW, tabSize)
+		}
 		if curW > 0 && curW+w > maxWidth {
 			if lastSpaceEndByte > segStartByte {
-				segs = append(segs, WrapSegment{
-					Line:        lineIdx,
-					SegIdx:      len(segs),
-					StartRune:   segStartRune,
-					EndRune:     lastSpaceEndRune,
-					StartByte:   segStartByte,
-					EndByte:     lastSpaceEndByte,
-					VisualWidth: lastSpaceWidth,
-				})
-				segStartByte = lastSpaceEndByte
-				segStartRune = lastSpaceEndRune
-				// Recompute width from segStartByte to current byteIdx.
-				curW = 0
-				for b := segStartByte; b < byteIdx; {
-					pr, psz := utf8.DecodeRuneInString(text[b:])
-					curW += RuneVisualWidth(pr, curW, tabSize)
-					b += psz
+				emit(segStartByte, segStartRune, lastSpaceEndByte, lastSpaceEndRune, lastSpaceWidth)
+				segStartByte, segStartRune = lastSpaceEndByte, lastSpaceEndRune
+				// The carried-over tail contains no whitespace (so no tabs): re-measure it from column 0.
+				curW = visualWidth(text[segStartByte:it.start], tabSize)
+				lastSpaceEndByte, lastSpaceEndRune, lastSpaceWidth = -1, -1, 0
+				if it.end-it.start == 1 && text[it.start] == '\t' {
+					w = tabCells(curW, tabSize)
 				}
-				lastSpaceEndByte = -1
-				lastSpaceEndRune = -1
-				lastSpaceWidth = 0
-				// Recompute width of current rune at the new column!
-				w = RuneVisualWidth(r, curW, tabSize)
 				if curW > 0 && curW+w > maxWidth {
-					segs = append(segs, WrapSegment{
-						Line:        lineIdx,
-						SegIdx:      len(segs),
-						StartRune:   segStartRune,
-						EndRune:     runeIdx,
-						StartByte:   segStartByte,
-						EndByte:     byteIdx,
-						VisualWidth: curW,
-					})
-					segStartByte = byteIdx
-					segStartRune = runeIdx
+					emit(segStartByte, segStartRune, it.start, it.runeIdx, curW)
+					segStartByte, segStartRune = it.start, it.runeIdx
 					curW = 0
-					w = RuneVisualWidth(r, 0, tabSize)
+					if it.end-it.start == 1 && text[it.start] == '\t' {
+						w = tabCells(0, tabSize)
+					}
 				}
 			} else {
-				segs = append(segs, WrapSegment{
-					Line:        lineIdx,
-					SegIdx:      len(segs),
-					StartRune:   segStartRune,
-					EndRune:     runeIdx,
-					StartByte:   segStartByte,
-					EndByte:     byteIdx,
-					VisualWidth: curW,
-				})
-				segStartByte = byteIdx
-				segStartRune = runeIdx
+				emit(segStartByte, segStartRune, it.start, it.runeIdx, curW)
+				segStartByte, segStartRune = it.start, it.runeIdx
 				curW = 0
-				lastSpaceEndByte = -1
-				lastSpaceEndRune = -1
-				lastSpaceWidth = 0
-				w = RuneVisualWidth(r, 0, tabSize)
+				lastSpaceEndByte, lastSpaceEndRune, lastSpaceWidth = -1, -1, 0
+				if it.end-it.start == 1 && text[it.start] == '\t' {
+					w = tabCells(0, tabSize)
+				}
 			}
 		}
-
 		curW += w
-		byteIdx += sz
-		runeIdx++
-		if unicode.IsSpace(r) {
-			lastSpaceEndByte = byteIdx
-			lastSpaceEndRune = runeIdx
+		if r, _ := utf8.DecodeRuneInString(text[it.start:]); unicode.IsSpace(r) {
+			lastSpaceEndByte = it.end
+			lastSpaceEndRune = it.nextRune
 			lastSpaceWidth = curW
 		}
 	}
-
-	segs = append(segs, WrapSegment{
-		Line:        lineIdx,
-		SegIdx:      len(segs),
-		StartRune:   segStartRune,
-		EndRune:     runeIdx,
-		StartByte:   segStartByte,
-		EndByte:     len(text),
-		VisualWidth: curW,
-	})
+	emit(segStartByte, segStartRune, len(text), it.nextRune, curW)
 	return segs
 }
 

@@ -5,6 +5,7 @@ import "slices"
 // Display selects the container layout algorithm (Flexbox by default, or 2D CSS Grid).
 type Display uint8
 
+// Display constants choose between Flexbox and 2D CSS Grid container layout.
 const (
 	DisplayFlex Display = iota
 	DisplayGrid
@@ -13,6 +14,7 @@ const (
 // TrackKind identifies how a CSS Grid track's size is calculated.
 type TrackKind uint8
 
+// TrackKind constants identify how a [GridTrack] is sized.
 const (
 	TrackKindAuto TrackKind = iota
 	TrackKindCells
@@ -92,6 +94,7 @@ func Tracks(tracks ...GridTrack) []GridTrack {
 // GridAutoFlow controls how auto-placed grid items fill rows and columns.
 type GridAutoFlow uint8
 
+// GridAutoFlow constants control automatic placement direction and dense packing.
 const (
 	GridFlowRow GridAutoFlow = iota
 	GridFlowColumn

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/vdom"
 )
 
@@ -13,6 +14,7 @@ var nextFiberID atomic.Uint64
 // WorkTag identifies the kind of work a Fiber represents (mirrors ReactWorkTags.js).
 type WorkTag uint8
 
+// WorkTag constants classify the reconciler node types mirroring ReactWorkTags.
 const (
 	HostRoot WorkTag = iota
 	HostComponent
@@ -32,6 +34,7 @@ const (
 // FiberMode is a bitmask of behavioral flags inherited down a Fiber subtree.
 type FiberMode uint8
 
+// FiberMode flags control subtree execution checks such as StrictMode.
 const (
 	ModeNone   FiberMode = 0
 	ModeStrict FiberMode = 1 << 0
@@ -81,6 +84,18 @@ type Fiber struct {
 	Lanes               Lanes
 	ChildLanes          Lanes
 	ClonedWithoutUpdate bool
+
+	// mustRender forces the next render of this fiber to run to completion instead of bailing
+	// out on unchanged props and state: a context it reads changed, or it was woken explicitly.
+	mustRender bool
+	// queueMark is the length of the render pass's processed-update-queue list when this
+	// boundary began work, so unwinding to it can forget the queues of the abandoned subtree.
+	queueMark int
+	// hostSyncSeq is the render pass that last queued this host parent for a child-list sync.
+	hostSyncSeq uint64
+	// deferredLanes (hidden Offscreen boundaries) are the render lanes of the pass that parked
+	// the hidden subtree, i.e. the work this pass left inside it for later.
+	deferredLanes Lanes
 
 	// Side-Effect Flags
 	Flags        Flags
@@ -133,6 +148,9 @@ func createFiberFromElement(el *vdom.Element, lanes Lanes) *Fiber {
 		tag = StrictMode
 	}
 	f := newFiber(tag, el.Props, el.Key)
+	if tag == Portal {
+		f.Flags |= PortalStatic
+	}
 	f.TypeID = el.TypeID
 	f.Name = el.Name
 	f.RenderFn = el.Render
@@ -158,15 +176,18 @@ func createWorkInProgress(current *Fiber, pendingProps any) *Fiber {
 		}
 		current.Alternate = wip
 	} else {
-		wip.Flags = NoFlags
-		wip.SubtreeFlags = NoFlags
+		clear(wip.Deletions)
 		wip.Deletions = wip.Deletions[:0]
+		clear(wip.Effects)
 		wip.Effects = wip.Effects[:0]
 	}
 
-	wip.Flags = NoFlags
+	// Only static flags describe the fiber itself; everything else is recomputed by this pass.
+	wip.Flags = current.Flags & StaticMask
 	wip.SubtreeFlags = NoFlags
 	wip.ClonedWithoutUpdate = false
+	wip.mustRender = current.mustRender
+	wip.deferredLanes = current.deferredLanes
 	wip.PendingProps = pendingProps
 	wip.TypeID = current.TypeID
 	wip.Name = current.Name
@@ -214,6 +235,8 @@ type FiberSnapshot struct {
 	ActualDuration   time.Duration
 	TreeBaseDuration time.Duration
 	Rect             *layout.Node
+	Bounds           term.Rect
+	HasBounds        bool
 	Children         []*FiberSnapshot
 }
 
@@ -237,8 +260,12 @@ func snapshotTreeWithSeq(root *Fiber, commitSeq uint64) *FiberSnapshot {
 		hooks++
 	}
 	var hostNode *layout.Node
-	if hn, ok := root.StateNode.(*layout.Node); ok {
+	var bounds term.Rect
+	var hasBounds bool
+	if hn, ok := root.StateNode.(*layout.Node); ok && hn != nil {
 		hostNode = hn
+		bounds = hn.Rect
+		hasBounds = true
 	}
 	didRender := commitSeq > 0 && root.LastCommitSeq == commitSeq
 	actualDur := root.ActualDuration
@@ -259,6 +286,8 @@ func snapshotTreeWithSeq(root *Fiber, commitSeq uint64) *FiberSnapshot {
 		ActualDuration:   actualDur,
 		TreeBaseDuration: root.TreeBaseDuration,
 		Rect:             hostNode,
+		Bounds:           bounds,
+		HasBounds:        hasBounds,
 	}
 	for ch := root.Child; ch != nil; ch = ch.Sibling {
 		snap.Children = append(snap.Children, snapshotTreeWithSeq(ch, commitSeq))

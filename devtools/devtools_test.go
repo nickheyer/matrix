@@ -210,3 +210,32 @@ func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
 		t.Fatalf("expected RemoteApp to auto-connect once socket appears:\n%s", autoH.ScreenText())
 	}
 }
+
+// The effect that owns the remote session is re-run under StrictMode (mount, cleanup, mount):
+// the session its cleanup closed must be usable again, or the app would wait forever.
+func TestRemoteAppConnectsUnderStrictMode(t *testing.T) {
+	appH, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+		return matrix.Text("TARGET", style.Style{})
+	}, 40, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appH.Close()
+
+	sockPath := shortTempSock(t, "s.sock")
+	srv, err := devtools.ServeUnix(appH.Engine(), sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	remoteH, err := testutil.NewWithOptions(devtools.RemoteApp(nil, sockPath), 100, 22, matrix.WithStrictMode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteH.Close()
+	remoteH.AdvanceClock(150 * time.Millisecond)
+	if !remoteH.Contains("CONNECTED") {
+		t.Fatalf("expected RemoteApp to connect under StrictMode:\n%s", remoteH.ScreenText())
+	}
+}

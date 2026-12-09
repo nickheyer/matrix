@@ -1,6 +1,8 @@
 package layout
 
 import (
+	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/nickheyer/matrix/style"
@@ -12,6 +14,7 @@ var nextNodeID atomic.Uint64
 // NodeKind identifies the primitive host node type.
 type NodeKind uint8
 
+// NodeKind constants enumerate the primitive host node variants.
 const (
 	KindBox NodeKind = iota
 	KindText
@@ -75,10 +78,17 @@ type Node struct {
 	Style      style.Style
 	Text       string
 	CanvasDraw func(buf *term.Buffer, rect term.Rect)
-	ScrollX    int
-	ScrollY    int
-	Handlers   EventHandlers
-	Cursor     CursorRequest
+	// CanvasOcclude optionally narrows which native pixel images a canvas hides when it floats
+	// in a Portal overlay. Terminals composite Kitty/Sixel images above the cell grid, so an
+	// overlay cuts them away wherever its own cells must stay visible: by default the canvas's
+	// whole rect. A canvas that paints translucent pixels around an opaque core (a soft shadow
+	// margin, rounded corners) returns just the cells it covers opaquely, and whatever lies
+	// under the rest keeps blending through. An empty Rect cuts nothing.
+	CanvasOcclude func(buf *term.Buffer, rect term.Rect) term.Rect
+	ScrollX       int
+	ScrollY       int
+	Handlers      EventHandlers
+	Cursor        CursorRequest
 
 	// Focus metadata
 	FocusID       string
@@ -102,21 +112,27 @@ type Node struct {
 	OnLayout func(term.Rect)
 
 	// Dirty-subtree caching & sticky offset state
-	Dirty            bool
-	PaintDirty       bool
-	lastAvailW       int
-	lastAvailH       int
-	lastX            int
-	lastY            int
-	lastClip         term.Rect
-	lastScrollX      int
-	lastScrollY      int
-	stickyOffX       int
-	stickyOffY       int
-	intrinsicValid   bool
-	cachedMaxW       int
-	cachedIntrinsicW int
-	cachedIntrinsicH int
+	Dirty           bool
+	PaintDirty      bool
+	lastAvailW      int
+	lastAvailH      int
+	lastX           int
+	lastY           int
+	lastClip        term.Rect
+	lastScrollX     int
+	lastScrollY     int
+	stickyOffX      int
+	stickyOffY      int
+	wasScrollport   bool    // laid out as an overflow (sticky-clamping) container last pass
+	childOverflow   bool    // a descendant (overflow-visible chain) draws outside this node's rect
+	layoutGen       uint64  // layout pass that last queued this node's OnLayout
+	pendingOnLayout []*Node // reusable OnLayout queue when this node is a ComputeLayout root
+	intrinsicValid  bool    // measureCache holds measurements of the current subtree
+	measureN        uint8
+	measureNext     uint8
+	measureCache    [measureCacheSize]measureEntry
+	measureSpill    []measureEntry // entries evicted from measureCache during pass measureSpillGen
+	measureSpillGen uint64
 
 	// Composited offscreen layer cache (populated when Style.Layer is true or for root behind Portals)
 	layerBuf         *term.Buffer
@@ -126,24 +142,102 @@ type Node struct {
 	layerCursor      term.CursorState
 	lastCompositeBuf *term.Buffer
 	lastOverlayRects []term.Rect
+
+	// Damage tracking (see damage.go): what may look different from the frame the last Paint
+	// left behind, and where this node drew in that frame.
+	paintPending bool        // this node or a descendant changed, or was laid out, since the last Paint
+	paintState   paintState  // what happened to this node itself since the last Paint
+	paintedRect  term.Rect   // Rect at the last Paint
+	paintedOwn   term.Rect   // cells this node itself drew into at the last Paint (empty if it draws nothing)
+	paintOrphans []term.Rect // on a tree root: cells last drawn by subtrees that have since been detached
+	frame        *paintFrame // on a tree root: the frame the last Paint left in its buffer
+
+	// Tab-expanded copy of Text (see DisplayText), valid while tabSource == Text.
+	tabSource   string
+	tabExpanded string
+}
+
+// measureCacheSize is how many intrinsic measurements a node keeps per layout generation. A node is
+// typically measured under 2-3 distinct constraints per frame (its parent's own measurement, the
+// parent's flex base sizing, and cross sizing at the flexed width); a single entry made those evict
+// each other, re-measuring whole clean subtrees on every frame.
+const measureCacheSize = 4
+
+// measureEntry is one cached intrinsic measurement: the size before the node's own min/max clamp,
+// keyed on the width argument (and its kind) and on maxH when the measurement reads it. lo..hi is
+// the range of width arguments the measurement holds for (just the width for exact ones; the
+// int32 extremes stand for open ends). Cell counts are stored as int32 to keep the per-node cache
+// small; a measurement outside that range is not cached.
+type measureEntry struct {
+	lo, hi   int32
+	maxH     int32
+	w, h     int32
+	exactW   bool
+	dependsH bool
+}
+
+// TextTabWidth is the distance between tab stops in the text of a KindText node, in cells.
+const TextTabWidth = 4
+
+// DisplayText returns the node's Text as it is measured and painted: with each tab expanded to
+// the spaces that reach the next tab stop of its line. A cell grid has no tab character, and
+// dropping it would glue tab-separated columns together.
+func (n *Node) DisplayText() string {
+	if strings.IndexByte(n.Text, '\t') < 0 {
+		return n.Text
+	}
+	if n.tabSource != n.Text || n.tabExpanded == "" {
+		n.tabSource = n.Text
+		n.tabExpanded = term.ExpandTabs(n.Text, TextTabWidth)
+	}
+	return n.tabExpanded
 }
 
 // NewNode constructs a dirty host Node of the given kind.
 func NewNode(kind NodeKind, tag string) *Node {
 	return &Node{
-		ID:         nextNodeID.Add(1),
-		Kind:       kind,
-		Tag:        tag,
-		Dirty:      true,
-		PaintDirty: true,
+		ID:           nextNodeID.Add(1),
+		Kind:         kind,
+		Tag:          tag,
+		Dirty:        true,
+		PaintDirty:   true,
+		paintPending: true,
+		paintState:   paintFresh,
 	}
 }
 
 // MarkDirty invalidates this node's cached layout and offscreen paint surface up to the root.
+// Call it after changing anything the node is laid out or painted from (Style, Text, scroll
+// offsets, the cursor request, its children): the next Paint repaints the node.
 func (n *Node) MarkDirty() {
+	n.markPaintChanged()
 	for cur := n; cur != nil; cur = cur.Parent {
 		cur.Dirty = true
 		cur.PaintDirty = true
+		cur.paintPending = true
+		cur.intrinsicValid = false
+	}
+}
+
+// MarkPaintDirty makes the next Paint draw this node again without invalidating its layout. It
+// is for a change of what the node draws that cannot change its size or position, such as a
+// canvas whose draw callback has new state to show.
+func (n *Node) MarkPaintDirty() {
+	n.markPaintChanged()
+	for cur := n; cur != nil; cur = cur.Parent {
+		cur.PaintDirty = true
+		cur.paintPending = true
+	}
+}
+
+// markChildrenDirty is MarkDirty for a change of n's child list that leaves n's own appearance
+// and the order of the children it keeps alone: layout and layer caches are invalidated, but a
+// repaint is asked for only where the children that came, went or moved draw.
+func (n *Node) markChildrenDirty() {
+	for cur := n; cur != nil; cur = cur.Parent {
+		cur.Dirty = true
+		cur.PaintDirty = true
+		cur.paintPending = true
 		cur.intrinsicValid = false
 	}
 }
@@ -152,10 +246,12 @@ func (n *Node) MarkDirty() {
 // this node's cached offscreen layer surface (used when a floating window only moves X/Y).
 func (n *Node) MarkLayoutOnlyDirty() {
 	n.Dirty = true
+	n.paintPending = true
 	n.intrinsicValid = false
 	for cur := n.Parent; cur != nil; cur = cur.Parent {
 		cur.Dirty = true
 		cur.PaintDirty = true
+		cur.paintPending = true
 		cur.intrinsicValid = false
 	}
 }
@@ -170,7 +266,7 @@ func (n *Node) AppendChild(child *Node) {
 	}
 	child.Parent = n
 	n.Children = append(n.Children, child)
-	n.MarkDirty()
+	n.markChildrenDirty()
 }
 
 // InsertBefore inserts child right before anchor (or appends if anchor is nil/missing).
@@ -188,13 +284,13 @@ func (n *Node) InsertBefore(child, anchor *Node) {
 				n.Children = append(n.Children, nil)
 				copy(n.Children[i+1:], n.Children[i:])
 				n.Children[i] = child
-				n.MarkDirty()
+				n.markChildrenDirty()
 				return
 			}
 		}
 	}
 	n.Children = append(n.Children, child)
-	n.MarkDirty()
+	n.markChildrenDirty()
 }
 
 // RemoveChild detaches child from n's children list.
@@ -205,9 +301,20 @@ func (n *Node) RemoveChild(child *Node) {
 			n.Children[len(n.Children)-1] = nil
 			n.Children = n.Children[:len(n.Children)-1]
 			child.Parent = nil
-			n.MarkDirty()
+			child.releaseSticky()
+			n.forgetPainted(child)
+			n.markChildrenDirty()
 			return
 		}
+	}
+}
+
+// releaseSticky makes a detached node that its scrollport had stuck (its Rect still carries that
+// offset) be laid out again wherever it is attached next, instead of being served from the layout
+// cache at its old flow position with the offset applied.
+func (n *Node) releaseSticky() {
+	if n.stickyOffX != 0 || n.stickyOffY != 0 {
+		n.Dirty = true
 	}
 }
 
@@ -215,7 +322,61 @@ func (n *Node) RemoveChild(child *Node) {
 func (n *Node) ClearChildren() {
 	for _, c := range n.Children {
 		c.Parent = nil
+		c.releaseSticky()
+		n.forgetPainted(c)
 	}
+	clear(n.Children)
 	n.Children = n.Children[:0]
-	n.MarkDirty()
+	n.markChildrenDirty()
+}
+
+// SetChildren makes children n's child list, in that order, and reports whether the list
+// changed. Children that are no longer listed are detached; listed nodes are adopted from
+// whatever parent they had (that parent's own list is not edited: its owner is expected to set
+// it as well). The slice is copied, so the caller may reuse it.
+func (n *Node) SetChildren(children []*Node) bool {
+	if slices.Equal(n.Children, children) {
+		return false
+	}
+	// The children that stay are drawn in a different order unless they appear in the new list
+	// in the order they had: only then does everything n holds have to be painted again.
+	reordered := false
+	next := 0
+	for _, ch := range children {
+		if ch.Parent != n {
+			continue
+		}
+		for next < len(n.Children) && n.Children[next] != ch {
+			next++
+		}
+		if next == len(n.Children) {
+			reordered = true
+			break
+		}
+		next++
+	}
+	for _, old := range n.Children {
+		if old.Parent == n {
+			old.Parent = nil
+		}
+	}
+	for _, ch := range children {
+		ch.Parent = n
+	}
+	for _, old := range n.Children {
+		if old.Parent != n {
+			old.releaseSticky()
+			n.forgetPainted(old)
+		}
+	}
+	prev := len(n.Children)
+	n.Children = append(n.Children[:0], children...)
+	if kept := len(n.Children); kept < prev {
+		clear(n.Children[kept:prev])
+	}
+	if reordered {
+		n.markPaintChanged()
+	}
+	n.markChildrenDirty()
+	return true
 }

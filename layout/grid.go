@@ -15,61 +15,110 @@ type gridPlacement struct {
 	rowSpan int // >= 1
 }
 
+// occupancyGrid records which cells of the grid are taken. Each row holds its occupied columns
+// as sorted, disjoint, non-adjacent runs, so its size follows the number of placed areas rather
+// than the number of tracks: an area spanning ten thousand columns is one run per row it covers.
 type occupancyGrid struct {
-	cols  int
-	rows  int
-	cells [][]bool // cells[row][col]
+	cols int
+	rows int
+	runs [][]colRun // runs[row]
 }
+
+// colRun is the occupied column range [lo, hi).
+type colRun struct{ lo, hi int }
 
 func newOccupancyGrid(cols, rows int) *occupancyGrid {
 	g := &occupancyGrid{cols: max(1, cols), rows: max(0, rows)}
 	if g.rows > 0 {
-		g.cells = make([][]bool, g.rows)
-		for r := range g.cells {
-			g.cells[r] = make([]bool, g.cols)
-		}
+		g.runs = make([][]colRun, g.rows)
 	}
 	return g
 }
 
 func (g *occupancyGrid) ensure(minCols, minRows int) {
 	if minCols > g.cols {
-		for r := range g.cells {
-			grown := make([]bool, minCols)
-			copy(grown, g.cells[r])
-			g.cells[r] = grown
-		}
 		g.cols = minCols
 	}
-	for len(g.cells) < minRows {
-		g.cells = append(g.cells, make([]bool, g.cols))
+	if minRows > len(g.runs) {
+		g.runs = append(g.runs, make([][]colRun, minRows-len(g.runs))...)
 	}
-	if len(g.cells) > g.rows {
-		g.rows = len(g.cells)
+	if len(g.runs) > g.rows {
+		g.rows = len(g.runs)
 	}
 }
 
-func (g *occupancyGrid) isFree(col, row, colSpan, rowSpan int) bool {
-	for r := row; r < row+rowSpan; r++ {
-		if r >= len(g.cells) {
-			continue
-		}
-		for c := col; c < col+colSpan; c++ {
-			if c < len(g.cells[r]) && g.cells[r][c] {
-				return false
-			}
+// lastRunBefore returns the index of the last run of row that starts before col, or -1.
+func lastRunBefore(row []colRun, col int) int {
+	lo, hi := 0, len(row)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if row[mid].lo < col {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
-	return true
+	return lo - 1
+}
+
+// blocker returns an occupied cell of the area, or ok == false when the area is free. It scans
+// from the area's bottom-right, so the cell has the area's last occupied row. Every probe position
+// up to and including that row (or column) on the probed axis still overlaps the cell, so a
+// placement search resumes just past it instead of re-scanning the area one track at a time.
+func (g *occupancyGrid) blocker(col, row, colSpan, rowSpan int) (bc, br int, ok bool) {
+	end := col + colSpan
+	for r := min(row+rowSpan, len(g.runs)) - 1; r >= row; r-- {
+		runs := g.runs[r]
+		if i := lastRunBefore(runs, end); i >= 0 && runs[i].hi > col {
+			return min(runs[i].hi, end) - 1, r, true
+		}
+	}
+	return 0, 0, false
 }
 
 func (g *occupancyGrid) mark(col, row, colSpan, rowSpan int) {
 	g.ensure(col+colSpan, row+rowSpan)
+	lo, hi := col, col+colSpan
 	for r := row; r < row+rowSpan; r++ {
-		for c := col; c < col+colSpan; c++ {
-			g.cells[r][c] = true
+		runs := g.runs[r]
+		// Runs first..last-1 touch or overlap [lo, hi): they are replaced by their union with it.
+		first := lastRunBefore(runs, lo)
+		if first < 0 || runs[first].hi < lo {
+			first++
 		}
+		last := first
+		nlo, nhi := lo, hi
+		for last < len(runs) && runs[last].lo <= hi {
+			nlo, nhi = min(nlo, runs[last].lo), max(nhi, runs[last].hi)
+			last++
+		}
+		if last == first {
+			runs = append(runs, colRun{})
+			copy(runs[first+1:], runs[first:])
+		} else if last > first+1 {
+			runs = append(runs[:first+1], runs[last:]...)
+		}
+		runs[first] = colRun{nlo, nhi}
+		g.runs[r] = runs
 	}
+}
+
+// maxGridTracks limits explicit grid lines and spans per axis. Placement sizes its occupancy grid
+// and track arrays from them, so unbounded values exhaust memory; CSS Grid §9.3 lets UAs clamp
+// the implicit grid (to at least lines -10000..10000) and clamp grid areas into it.
+const maxGridTracks = 10000
+
+func clampGridSpan(span int) int {
+	return min(max(1, span), maxGridTracks)
+}
+
+// clampGridArea clamps a 0-based start track and span into the limited grid: an area spanning
+// past the limit ends at its last line, one starting past it moves into the last track with span 1.
+func clampGridArea(start, span int) (int, int) {
+	if start >= maxGridTracks {
+		return maxGridTracks - 1, 1
+	}
+	return start, min(span, maxGridTracks-start)
 }
 
 // placeGridItems executes CSS Grid 2D auto-placement (explicit -> single-axis pinned -> auto flow).
@@ -95,27 +144,30 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 	placed := make([]bool, len(flow))
 
 	spanOf := func(n *Node) (int, int) {
-		cs := n.Style.ColSpan
-		if cs < 1 {
-			cs = 1
-		}
-		rs := n.Style.RowSpan
-		if rs < 1 {
-			rs = 1
-		}
-		return cs, rs
+		return clampGridSpan(n.Style.ColSpan), clampGridSpan(n.Style.RowSpan)
 	}
 
 	// Pass 1: Definite placement on both axes (GridColumn > 0 && GridRow > 0).
 	for i, ch := range flow {
 		if ch.Style.GridColumn > 0 && ch.Style.GridRow > 0 {
 			cs, rs := spanOf(ch)
-			c := ch.Style.GridColumn - 1
-			r := ch.Style.GridRow - 1
+			c, cs := clampGridArea(ch.Style.GridColumn-1, cs)
+			r, rs := clampGridArea(ch.Style.GridRow-1, rs)
 			occ.mark(c, r, cs, rs)
 			placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
 			placed[i] = true
 		}
+	}
+
+	// place clamps an area found by auto-placement into the limited grid exactly like an explicit
+	// one (it may run past the last track), then marks and records it.
+	place := func(i, c, r, cs, rs int) (int, int, int, int) {
+		c, cs = clampGridArea(c, cs)
+		r, rs = clampGridArea(r, rs)
+		occ.mark(c, r, cs, rs)
+		placements[i] = gridPlacement{node: flow[i], col: c, row: r, colSpan: cs, rowSpan: rs}
+		placed[i] = true
+		return c, r, cs, rs
 	}
 
 	// Pass 2: Locked on the primary axis (Row in row-flow, Column in col-flow).
@@ -125,23 +177,19 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 		}
 		cs, rs := spanOf(ch)
 		if !flowCol && ch.Style.GridRow > 0 {
-			r := ch.Style.GridRow - 1
+			r, rs := clampGridArea(ch.Style.GridRow-1, rs)
 			c := 0
-			for !occ.isFree(c, r, cs, rs) {
-				c++
+			for bc, _, ok := occ.blocker(c, r, cs, rs); ok; bc, _, ok = occ.blocker(c, r, cs, rs) {
+				c = bc + 1
 			}
-			occ.mark(c, r, cs, rs)
-			placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
-			placed[i] = true
+			place(i, c, r, cs, rs)
 		} else if flowCol && ch.Style.GridColumn > 0 {
-			c := ch.Style.GridColumn - 1
+			c, cs := clampGridArea(ch.Style.GridColumn-1, cs)
 			r := 0
-			for !occ.isFree(c, r, cs, rs) {
-				r++
+			for _, br, ok := occ.blocker(c, r, cs, rs); ok; _, br, ok = occ.blocker(c, r, cs, rs) {
+				r = br + 1
 			}
-			occ.mark(c, r, cs, rs)
-			placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
-			placed[i] = true
+			place(i, c, r, cs, rs)
 		}
 	}
 
@@ -159,7 +207,7 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 				maxCols = cs
 			}
 			if ch.Style.GridColumn > 0 {
-				c := ch.Style.GridColumn - 1
+				c, cs := clampGridArea(ch.Style.GridColumn-1, cs)
 				r := 0
 				if !dense {
 					r = cursorRow
@@ -167,11 +215,10 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 						r++
 					}
 				}
-				for !occ.isFree(c, r, cs, rs) {
-					r++
+				for _, br, ok := occ.blocker(c, r, cs, rs); ok; _, br, ok = occ.blocker(c, r, cs, rs) {
+					r = br + 1
 				}
-				occ.mark(c, r, cs, rs)
-				placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
+				c, r, cs, _ = place(i, c, r, cs, rs)
 				if !dense {
 					cursorRow, cursorCol = r, c+cs
 					if cursorCol >= maxCols {
@@ -187,8 +234,12 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 				r, c = 0, 0
 			}
 			for {
-				if c+cs <= maxCols && occ.isFree(c, r, cs, rs) {
-					break
+				if c+cs <= maxCols {
+					bc, _, ok := occ.blocker(c, r, cs, rs)
+					if !ok {
+						break
+					}
+					c = bc // resume past the occupied cell
 				}
 				c++
 				if c+cs > maxCols {
@@ -196,8 +247,7 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 					r++
 				}
 			}
-			occ.mark(c, r, cs, rs)
-			placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
+			c, r, cs, _ = place(i, c, r, cs, rs)
 			if !dense {
 				cursorRow, cursorCol = r, c+cs
 				if cursorCol >= maxCols {
@@ -212,7 +262,7 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 				maxRows = rs
 			}
 			if ch.Style.GridRow > 0 {
-				r := ch.Style.GridRow - 1
+				r, rs := clampGridArea(ch.Style.GridRow-1, rs)
 				c := 0
 				if !dense {
 					c = cursorCol
@@ -220,11 +270,10 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 						c++
 					}
 				}
-				for !occ.isFree(c, r, cs, rs) {
-					c++
+				for bc, _, ok := occ.blocker(c, r, cs, rs); ok; bc, _, ok = occ.blocker(c, r, cs, rs) {
+					c = bc + 1
 				}
-				occ.mark(c, r, cs, rs)
-				placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
+				c, r, _, rs = place(i, c, r, cs, rs)
 				if !dense {
 					cursorCol, cursorRow = c, r+rs
 					if cursorRow >= maxRows {
@@ -240,8 +289,12 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 				r, c = 0, 0
 			}
 			for {
-				if r+rs <= maxRows && occ.isFree(c, r, cs, rs) {
-					break
+				if r+rs <= maxRows {
+					_, br, ok := occ.blocker(c, r, cs, rs)
+					if !ok {
+						break
+					}
+					r = br // resume past the occupied cell
 				}
 				r++
 				if r+rs > maxRows {
@@ -249,8 +302,7 @@ func placeGridItems(parent *Node, flow []*Node) (placements []gridPlacement, num
 					c++
 				}
 			}
-			occ.mark(c, r, cs, rs)
-			placements[i] = gridPlacement{node: ch, col: c, row: r, colSpan: cs, rowSpan: rs}
+			c, r, _, rs = place(i, c, r, cs, rs)
 			if !dense {
 				cursorCol, cursorRow = c, r+rs
 				if cursorRow >= maxRows {
@@ -271,6 +323,7 @@ type resolvedTrack struct {
 	maxLimit  int // -1 = unbounded
 	frWeight  float64
 	intrinsic bool // accepts content-based sizing
+	autoMax   bool // max sizing function is auto (stretched by §12.8)
 }
 
 func trackDefAt(templates []style.GridTrack, autoDef style.GridTrack, idx int) style.GridTrack {
@@ -324,9 +377,11 @@ func initTracks(count int, templates []style.GridTrack, autoDef style.GridTrack,
 				rt.frWeight = def.MaxVal
 			case style.TrackKindAuto:
 				rt.intrinsic = true
+				rt.autoMax = true
 			}
 		default: // TrackKindAuto
 			rt.intrinsic = true
+			rt.autoMax = true
 		}
 		tracks[i] = rt
 	}
@@ -340,12 +395,15 @@ type trackContrib struct {
 }
 
 // resolveTracks completes CSS Grid track sizing: intrinsic contribution -> multi-span growth ->
-// iterative CSS Grid §11.7.1 fr distribution -> exact integer rounding.
+// maximize tracks (§12.6) -> iterative fr distribution (§12.7) -> stretch auto tracks (§12.8),
+// all in exact whole cells. stretch is false when measuring the grid's content size, where
+// auto tracks keep their content size.
 func resolveTracks(
 	tracks []resolvedTrack,
 	gap int,
 	avail int,
 	definiteAvail bool,
+	stretch bool,
 	spanContributions []trackContrib,
 ) []int {
 	n := len(tracks)
@@ -414,11 +472,141 @@ func resolveTracks(
 		sizes[i] = tracks[i].base
 	}
 
-	// 3. Distribute remaining free space across flexible (fr) tracks (CSS Grid §11.7.1).
+	// 3. Maximize tracks (CSS Grid §12.6): free space grows non-flexible tracks equally up to
+	// their growth limits. With an indefinite extent (content measurement) the free space is
+	// unbounded, so every such track reaches its limit.
+	free := math.MaxInt
+	if definiteAvail {
+		free = avail - max(0, n-1)*gap
+		for _, sz := range sizes {
+			free -= sz
+		}
+	}
+	growTracks(sizes, free, func(i int) int {
+		if tracks[i].frWeight > 0 || tracks[i].maxLimit < 0 {
+			return sizes[i]
+		}
+		return tracks[i].maxLimit
+	})
+
 	if !definiteAvail || avail <= 0 {
 		return sizes
 	}
 
+	// 4. Distribute remaining free space across flexible (fr) tracks (CSS Grid §12.7).
+	expandFlexibleTracks(tracks, sizes, gap, avail)
+
+	// 5. Stretch auto tracks (CSS Grid §12.8, content distribution normal): auto-max tracks share
+	// whatever free space is still left (none when fr tracks with total weight >= 1 took it).
+	if stretch {
+		free = avail - max(0, n-1)*gap
+		for _, sz := range sizes {
+			free -= sz
+		}
+		growTracks(sizes, free, func(i int) int {
+			if tracks[i].autoMax && tracks[i].frWeight <= 0 {
+				return math.MaxInt
+			}
+			return sizes[i]
+		})
+	}
+	return sizes
+}
+
+// growTracks hands free cells out equally to tracks below their limit(i), freezing each at its
+// limit and continuing with the rest, until the cells or the growable tracks run out.
+func growTracks(sizes []int, free int, limit func(i int) int) {
+	for free > 0 {
+		growable := 0
+		for i := range sizes {
+			if sizes[i] < limit(i) {
+				growable++
+			}
+		}
+		if growable == 0 {
+			return
+		}
+		per := max(1, free/growable)
+		for i := range sizes {
+			if free == 0 {
+				return
+			}
+			if lim := limit(i); sizes[i] < lim {
+				add := min(per, lim-sizes[i], free)
+				sizes[i] += add
+				free -= add
+			}
+		}
+	}
+}
+
+// sizeFlexibleTracksToContent sizes the fr tracks of an axis whose extent is indefinite (a grid
+// measured for its content height). CSS Grid §12.7.1 takes as the fr unit the largest of every fr
+// track's base size per unit of flex factor and every item's contribution spread over the fr
+// tracks it crosses, so each fr track fits the items in it in proportion to its factor (instead
+// of collapsing to its base size, which hid every item in an fr row of an auto-height grid).
+func sizeFlexibleTracksToContent(tracks []resolvedTrack, sizes []int, gap int, contribs []trackContrib) {
+	frac, flexible := 0.0, false
+	for i, rt := range tracks {
+		if rt.frWeight > 0 {
+			flexible = true
+			frac = max(frac, float64(sizes[i])/max(rt.frWeight, 1))
+		}
+	}
+	if !flexible {
+		return
+	}
+	for _, sc := range contribs {
+		if sc.start >= 0 && sc.span >= 1 && sc.start+sc.span <= len(tracks) {
+			frac = max(frac, frSizeForSpan(tracks, sizes, sc.start, sc.span, sc.need-(sc.span-1)*gap))
+		}
+	}
+	for i, rt := range tracks {
+		if rt.frWeight > 0 {
+			sizes[i] = max(sizes[i], int(math.Ceil(frac*rt.frWeight-1e-9)))
+		}
+	}
+}
+
+// frSizeForSpan finds the size of an fr (CSS Grid §12.7.1) at which the tracks start..start+span-1
+// fill space: 0 when they cross no fr track. An fr track whose share would fall below its base
+// size is treated as inflexible and the size found again.
+func frSizeForSpan(tracks []resolvedTrack, sizes []int, start, span, space int) float64 {
+	var inflexible []bool // allocated on the first restart
+	flexAt := func(i int) bool { return tracks[i].frWeight > 0 && (inflexible == nil || !inflexible[i-start]) }
+	for {
+		leftover, factors := float64(space), 0.0
+		for i := start; i < start+span; i++ {
+			if flexAt(i) {
+				factors += tracks[i].frWeight
+			} else {
+				leftover -= float64(sizes[i])
+			}
+		}
+		if factors == 0 {
+			return 0
+		}
+		fr := leftover / max(factors, 1)
+		restart := false
+		for i := start; i < start+span; i++ {
+			if flexAt(i) && fr*tracks[i].frWeight < float64(sizes[i]) {
+				if inflexible == nil {
+					inflexible = make([]bool, span)
+				}
+				inflexible[i-start] = true
+				restart = true
+			}
+		}
+		if !restart {
+			return max(fr, 0)
+		}
+	}
+}
+
+// expandFlexibleTracks sizes fr tracks from the space the other tracks leave (CSS Grid §12.7),
+// freezing fr tracks whose share is below their base size, with exact integer rounding.
+func expandFlexibleTracks(tracks []resolvedTrack, sizes []int, gap, avail int) {
+	n := len(tracks)
 	totalGaps := max(0, n-1) * gap
 	frozen := make([]bool, n)
 	nonFlexSum := 0
@@ -426,18 +614,18 @@ func resolveTracks(
 	for i, rt := range tracks {
 		if rt.frWeight <= 0 {
 			frozen[i] = true
-			nonFlexSum += rt.base
+			nonFlexSum += sizes[i]
 		} else {
 			flexCount++
 		}
 	}
 	if flexCount == 0 {
-		return sizes
+		return
 	}
 
 	leftoverSpace := avail - totalGaps - nonFlexSum
 	if leftoverSpace <= 0 {
-		return sizes
+		return
 	}
 
 	for {
@@ -501,7 +689,6 @@ func resolveTracks(
 			break
 		}
 	}
-	return sizes
 }
 
 func trackOffsets(sizes []int, gap int) ([]int, int) {
@@ -532,7 +719,7 @@ func spanExtent(sizes []int, start, span, gap int) int {
 	return total
 }
 
-func layoutGridChildren(parent *Node, childClip term.Rect, st *Stats) {
+func layoutGridChildren(parent *Node, childClip term.Rect, lp *layoutPass) {
 	var flow []*Node
 	var absNodes []*Node
 	for _, ch := range parent.Children {
@@ -574,7 +761,7 @@ func layoutGridChildren(parent *Node, childClip term.Rect, st *Stats) {
 		cw = clampSize(cw, ch.Style.MinWidth, ch.Style.MaxWidth) + ch.Style.Margin.Horizontal()
 		colContribs = append(colContribs, trackContrib{start: pl.col, span: pl.colSpan, need: cw})
 	}
-	colSizes := resolveTracks(colTracks, colGap, innerW, innerW > 0, colContribs)
+	colSizes := resolveTracks(colTracks, colGap, innerW, innerW > 0, true, colContribs)
 	colOffsets, totalW := trackOffsets(colSizes, colGap)
 
 	// Phase 2: Resolve row track heights using exact resolved column widths!
@@ -597,12 +784,12 @@ func layoutGridChildren(parent *Node, childClip term.Rect, st *Stats) {
 		if rh, ok := ch.Style.Height.Resolve(innerH); ok {
 			chH = rh
 		} else {
-			_, chH = measureIntrinsic(ch, cellW, max(0, innerH-ch.Style.Margin.Vertical()))
+			_, chH, _ = gridItemHeight(parent, ch, cellW, max(0, innerH-ch.Style.Margin.Vertical()))
 		}
 		chH = clampSize(chH, ch.Style.MinHeight, ch.Style.MaxHeight) + ch.Style.Margin.Vertical()
 		rowContribs = append(rowContribs, trackContrib{start: pl.row, span: pl.rowSpan, need: chH})
 	}
-	rowSizes := resolveTracks(rowTracks, rowGap, innerH, innerH > 0, rowContribs)
+	rowSizes := resolveTracks(rowTracks, rowGap, innerH, innerH > 0, true, rowContribs)
 	rowOffsets, totalH := trackOffsets(rowSizes, rowGap)
 
 	// Phase 3: Position & lay out every grid item inside its spanned cell area.
@@ -641,14 +828,15 @@ func layoutGridChildren(parent *Node, childClip term.Rect, st *Stats) {
 		} else if aAlign == style.AlignStretch {
 			ih = availItemH
 		} else {
-			_, ih = measureIntrinsic(ch, iw, availItemH)
+			_, ih, _ = measureAtWidth(ch, iw, availItemH)
 		}
 		ih = clampSize(ih, ch.Style.MinHeight, ch.Style.MaxHeight)
 
+		// Alignment positions the item's margin box inside its grid area.
 		ix := areaX + ch.Style.Margin.Left
 		switch jAlign {
 		case style.AlignCenter:
-			ix = areaX + (areaW-iw)/2
+			ix = areaX + ch.Style.Margin.Left + (areaW-iw-ch.Style.Margin.Horizontal())/2
 		case style.AlignEnd:
 			ix = areaX + areaW - iw - ch.Style.Margin.Right
 		}
@@ -656,21 +844,42 @@ func layoutGridChildren(parent *Node, childClip term.Rect, st *Stats) {
 		iy := areaY + ch.Style.Margin.Top
 		switch aAlign {
 		case style.AlignCenter:
-			iy = areaY + (areaH-ih)/2
+			iy = areaY + ch.Style.Margin.Top + (areaH-ih-ch.Style.Margin.Vertical())/2
 		case style.AlignEnd:
 			iy = areaY + areaH - ih - ch.Style.Margin.Bottom
 		}
 
-		layoutNode(ch, ix, iy, iw, ih, true, true, childClip, st)
+		layoutNode(ch, ix, iy, iw, ih, childClip, lp)
 	}
 
 	parent.ContentW = totalW
 	parent.ContentH = totalH
 
-	layoutAbsoluteChildren(parent, absNodes, childClip, st)
+	if len(absNodes) > 0 {
+		layoutAbsoluteChildren(parent, childClip, lp)
+	}
 }
 
-func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int) {
+// gridItemHeight measures an auto-height grid item for its row tracks at the width phase 3 of
+// layoutGridChildren lays it out at: its area's width when stretched (Width auto), otherwise its
+// natural width (which may exceed the area).
+func gridItemHeight(parent, ch *Node, cellW, maxH int) (int, int, bool) {
+	jAlign := parent.Style.JustifyItems
+	if ch.Style.HasJustifySelf {
+		jAlign = ch.Style.JustifySelf
+	}
+	if jAlign == style.AlignStretch && ch.Style.Width.IsAuto() {
+		return measureAtWidth(ch, clampSize(cellW, ch.Style.MinWidth, ch.Style.MaxWidth), maxH)
+	}
+	w, h, d := measure(ch, cellW, maxH)
+	if w > cellW {
+		return measureAtWidth(ch, w, maxH) // laid out at its own (wider) width
+	}
+	return w, h, d
+}
+
+// measureGridIntrinsic returns the grid's content size and whether it depends on maxH.
+func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int, bool) {
 	var flow []*Node
 	for _, ch := range parent.Children {
 		if ch.Style.Position != style.PositionAbsolute {
@@ -678,12 +887,13 @@ func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int) {
 		}
 	}
 	if len(flow) == 0 {
-		return 0, 0
+		return 0, 0, false
 	}
 
 	colGap := parent.Style.EffectiveColGap()
 	rowGap := parent.Style.EffectiveRowGap()
 	placements, numCols, numRows := placeGridItems(parent, flow)
+	dependsH := tracksReadAvail(parent.Style.GridTemplateRows, parent.Style.GridAutoRows, numRows)
 
 	colTracks := initTracks(numCols, parent.Style.GridTemplateColumns, parent.Style.GridAutoColumns, maxW)
 	colContribs := make([]trackContrib, 0, len(placements))
@@ -693,12 +903,14 @@ func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int) {
 		if rw, ok := ch.Style.Width.Resolve(maxW); ok {
 			cw = rw
 		} else {
-			cw, _ = measureIntrinsic(ch, max(0, maxW-ch.Style.Margin.Horizontal()), max(0, maxH-ch.Style.Margin.Vertical()))
+			var chDependsH bool
+			cw, _, chDependsH = measure(ch, max(0, maxW-ch.Style.Margin.Horizontal()), max(0, maxH-ch.Style.Margin.Vertical()))
+			dependsH = dependsH || chDependsH
 		}
 		cw = clampSize(cw, ch.Style.MinWidth, ch.Style.MaxWidth) + ch.Style.Margin.Horizontal()
 		colContribs = append(colContribs, trackContrib{start: pl.col, span: pl.colSpan, need: cw})
 	}
-	colSizes := resolveTracks(colTracks, colGap, maxW, maxW > 0, colContribs)
+	colSizes := resolveTracks(colTracks, colGap, maxW, maxW > 0, false, colContribs)
 	_, totalW := trackOffsets(colSizes, colGap)
 
 	rowTracks := initTracks(numRows, parent.Style.GridTemplateRows, parent.Style.GridAutoRows, maxH)
@@ -709,13 +921,32 @@ func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int) {
 		var chH int
 		if rh, ok := ch.Style.Height.Resolve(maxH); ok {
 			chH = rh
+			dependsH = dependsH || ch.Style.Height.Unit == style.UnitPercent
 		} else {
-			_, chH = measureIntrinsic(ch, cellW, max(0, maxH-ch.Style.Margin.Vertical()))
+			var chDependsH bool
+			_, chH, chDependsH = gridItemHeight(parent, ch, cellW, max(0, maxH-ch.Style.Margin.Vertical()))
+			dependsH = dependsH || chDependsH
 		}
 		chH = clampSize(chH, ch.Style.MinHeight, ch.Style.MaxHeight) + ch.Style.Margin.Vertical()
 		rowContribs = append(rowContribs, trackContrib{start: pl.row, span: pl.rowSpan, need: chH})
 	}
-	rowSizes := resolveTracks(rowTracks, rowGap, maxH, false, rowContribs)
+	rowSizes := resolveTracks(rowTracks, rowGap, maxH, false, false, rowContribs)
+	sizeFlexibleTracksToContent(rowTracks, rowSizes, rowGap, rowContribs)
 	_, totalH := trackOffsets(rowSizes, rowGap)
-	return totalW, totalH
+	return totalW, totalH, dependsH
+}
+
+// tracksReadAvail reports whether sizing count tracks reads the container's available extent
+// (percentage tracks or minmax bounds).
+func tracksReadAvail(templates []style.GridTrack, autoDef style.GridTrack, count int) bool {
+	isPct := func(t style.GridTrack) bool {
+		return t.Kind == style.TrackKindPct ||
+			(t.Kind == style.TrackKindMinMax && (t.MinKind == style.TrackKindPct || t.MaxKind == style.TrackKindPct))
+	}
+	for i := 0; i < count && i < len(templates); i++ {
+		if isPct(templates[i]) {
+			return true
+		}
+	}
+	return count > len(templates) && isPct(autoDef)
 }

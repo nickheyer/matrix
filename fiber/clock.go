@@ -25,8 +25,10 @@ type realClock struct{}
 // RealClock returns a Clock backed by Go's standard time package.
 func RealClock() Clock { return realClock{} }
 
+// Now returns the current OS wall-clock time.
 func (realClock) Now() time.Time { return time.Now() }
 
+// AfterFunc schedules fn to run once after duration d via [time.AfterFunc].
 func (realClock) AfterFunc(d time.Duration, fn func()) Cleanup {
 	if fn == nil {
 		return func() {}
@@ -47,6 +49,7 @@ func (realClock) AfterFunc(d time.Duration, fn func()) Cleanup {
 	}
 }
 
+// Every schedules fn to execute repeatedly every duration d until stopped.
 func (realClock) Every(d time.Duration, fn func()) Cleanup {
 	if fn == nil || d <= 0 {
 		return func() {}
@@ -84,23 +87,32 @@ type fakeTimer struct {
 
 type fakeTimerHeap []*fakeTimer
 
+// Len returns the number of scheduled timers in the heap.
 func (h fakeTimerHeap) Len() int { return len(h) }
+
+// Less orders timers chronologically by deadline, breaking ties by sequence number.
 func (h fakeTimerHeap) Less(i, j int) bool {
 	if !h[i].deadline.Equal(h[j].deadline) {
 		return h[i].deadline.Before(h[j].deadline)
 	}
 	return h[i].seq < h[j].seq
 }
+
+// Swap exchanges two timer entries and updates their heap indices.
 func (h fakeTimerHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].heapIdx = i
 	h[j].heapIdx = j
 }
+
+// Push appends a timer entry to the heap.
 func (h *fakeTimerHeap) Push(x any) {
 	t := x.(*fakeTimer)
 	t.heapIdx = len(*h)
 	*h = append(*h, t)
 }
+
+// Pop removes and returns the earliest timer entry from the heap.
 func (h *fakeTimerHeap) Pop() any {
 	old := *h
 	n := len(old)

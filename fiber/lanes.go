@@ -9,6 +9,7 @@ import (
 // Lower bit index = higher priority.
 type Lanes uint32
 
+// Lanes priority bitmask constants ordered from highest (SyncLane) to lowest (OffscreenLane).
 const (
 	NoLanes             Lanes = 0
 	SyncLane            Lanes = 1 << 0 // Urgent discrete user input (keypress, click, focus)
@@ -22,6 +23,9 @@ const (
 	OffscreenLane       Lanes = 1 << 8 // Hidden Activity/Offscreen background pre-render
 	AllTransitionLanes  Lanes = TransitionLane1 | TransitionLane2 | TransitionLane3 | TransitionLane4
 	UrgentLanes         Lanes = SyncLane | InputContinuousLane
+	// AllLanes is every defined lane. A subtree rendered with AllLanes flushes all work parked
+	// inside it: the background pass of a hidden Activity, and the reveal of hidden content.
+	AllLanes Lanes = UrgentLanes | DefaultLane | AllTransitionLanes | IdleLane | OffscreenLane
 )
 
 // MergeLanes combines two lane masks.
@@ -81,6 +85,7 @@ func LaneExpirationTimeout(lane Lanes) time.Duration {
 // Flags tracks side effects discovered during the render phase (ReactFiberFlags.js).
 type Flags uint32
 
+// Flags constants mark Fiber commit-phase side effects.
 const (
 	NoFlags       Flags = 0
 	Placement     Flags = 1 << 0 // Insert or move host node
@@ -90,5 +95,18 @@ const (
 	Layout        Flags = 1 << 4 // Run UseLayoutEffect synchronously during commit
 	DidCapture    Flags = 1 << 5 // ErrorBoundary or Suspense caught a signal
 	Visibility    Flags = 1 << 6 // Activity/Offscreen transitioned visible <-> hidden
-	MutationMask  Flags = Placement | Update | ChildDeletion | Visibility
+	// Callbacks refreshes a host node's event handlers and layout/canvas callbacks. Closures
+	// are replaced on every render, which changes nothing a layout or a cached paint depends on.
+	Callbacks Flags = 1 << 7
+	// Repaint invalidates cached paint surfaces above a host node without touching its layout
+	// (a canvas whose draw callback may have captured new state).
+	Repaint Flags = 1 << 8
+	// PortalStatic marks a Portal fiber. It is a static flag: it describes the fiber itself, so
+	// it survives bailouts and bubbles through SubtreeFlags from children that were not cloned.
+	PortalStatic Flags = 1 << 9
+	// MutationMask is the set of flags that change the host tree's structure or layout inputs.
+	// (Callbacks and Repaint are committed as well but leave both alone.)
+	MutationMask Flags = Placement | Update | ChildDeletion | Visibility
+	// StaticMask is the set of flags that outlive the render pass which set them.
+	StaticMask Flags = PortalStatic
 )

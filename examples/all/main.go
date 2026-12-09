@@ -21,6 +21,7 @@ import (
 // Demo describes one runnable example in the Matrix gallery.
 type Demo struct {
 	ID         string
+	WorkDir    string // optional module subdirectory relative to repoRoot
 	Dir        string
 	Title      string
 	Category   string
@@ -29,6 +30,20 @@ type Demo struct {
 	Highlights []string
 	Controls   string
 	Args       func(repoRoot, explorerTarget string) []string
+}
+
+func (d Demo) displayPath() string {
+	if d.WorkDir == "" {
+		return d.Dir
+	}
+	return "./" + filepath.ToSlash(filepath.Join(d.WorkDir, d.Dir))
+}
+
+func (d Demo) runCommand() string {
+	if d.WorkDir == "" {
+		return "go run " + d.Dir
+	}
+	return "cd " + d.WorkDir + " && go run " + d.Dir
 }
 
 func defaultDemos() []Demo {
@@ -108,6 +123,21 @@ func defaultDemos() []Demo {
 				"UseMediaQuery automatic switch between 3-column and tabbed mobile view",
 			},
 			Controls: "h/j/k/l Move • H/L Shift Card • n New Card • ? Help • d Archive • q Quit",
+		},
+		{
+			ID:         "neo",
+			WorkDir:    "ext/neo",
+			Dir:        "./cmd/neo-demo",
+			Title:      "Neo Morphonic UI Showcase",
+			Category:   "Design System",
+			TagVariant: ui.VariantPrimary,
+			Summary:    "Tactile OKLCH morphonic UI component suite",
+			Highlights: []string{
+				"Raised, Inset, Pressed, Convex, Flat, and Glass surfaces with exact geometry parity",
+				"Live Light/Dark OKLCH presets and four-corner directional light source switching",
+				"Full interactive suite: Inputs, PIN, Stepper, Range, Switch, Select, Dialog, Drawer, & Toasts",
+			},
+			Controls: "Click / Tab Navigate • Header: Mode / Light Direction • Ctrl+Q / Ctrl+C Quit",
 		},
 		{
 			ID:         "counter",
@@ -369,7 +399,7 @@ func launcherComponent(c *matrix.Ctx, p LauncherProps) matrix.Node {
 						),
 						matrix.Text(cachedLabel, style.Style{FG: th.Success, TextWrap: style.WrapNone, NoShrink: true}),
 					),
-					matrix.Text("   "+d.Category+" · "+d.Dir, style.Style{FG: metaFG, TextWrap: style.WrapTruncate}),
+					matrix.Text("   "+d.Category+" · "+d.displayPath(), style.Style{FG: metaFG, TextWrap: style.WrapTruncate}),
 				)
 			},
 		}),
@@ -389,7 +419,7 @@ func launcherComponent(c *matrix.Ctx, p LauncherProps) matrix.Node {
 
 		var actionNode matrix.Node
 		if building {
-			actionNode = ui.Spinner(ui.SpinnerProps{Label: "Compiling " + cur.Dir + "..."})
+			actionNode = ui.Spinner(ui.SpinnerProps{Label: "Compiling " + cur.displayPath() + "..."})
 		} else {
 			actionNode = ui.Button(ui.ButtonProps{
 				Label:   "▶ Launch " + cur.Title,
@@ -419,7 +449,7 @@ func launcherComponent(c *matrix.Ctx, p LauncherProps) matrix.Node {
 		detailPane = ui.Panel(
 			ui.PanelProps{
 				Title:       cur.Title,
-				Subtitle:    "go run " + cur.Dir,
+				Subtitle:    cur.runCommand(),
 				HeaderRight: ui.Badge(ui.BadgeProps{Label: cur.Category, Variant: cur.TagVariant}),
 				Style:       style.Style{FlexGrow: 1, Padding: style.PadXY(2, 1), Gap: 1, Overflow: style.OverflowHidden},
 			},
@@ -523,15 +553,19 @@ func buildDemoBinary(ctx context.Context, repoRoot, cacheDir string, d Demo) (st
 		return binPath, nil
 	}
 
+	buildDir := repoRoot
+	if d.WorkDir != "" {
+		buildDir = filepath.Join(repoRoot, d.WorkDir)
+	}
 	cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, d.Dir)
-	cmd.Dir = repoRoot
+	cmd.Dir = buildDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("go build %s failed: %s", d.Dir, msg)
+		return "", fmt.Errorf("go build %s failed: %s", d.displayPath(), msg)
 	}
 	return binPath, nil
 }

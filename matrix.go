@@ -14,61 +14,105 @@ import (
 	"github.com/nickheyer/matrix/vdom"
 )
 
-// Package matrix provides a React Fiber-inspired, concurrent Virtual DOM TUI framework
-// engineered for very large, lag-proof, visually modern terminal applications in Go.
-
 // Core type aliases for ergonomic single-import usage.
 type (
-	Node               = vdom.Node
-	Element            = vdom.Element
-	HostProps          = vdom.HostProps
-	PortalProps        = vdom.PortalProps
+	// Node is an alias for [vdom.Node].
+	Node = vdom.Node
+	// Element is an alias for [vdom.Element].
+	Element = vdom.Element
+	// HostProps is an alias for [vdom.HostProps].
+	HostProps = vdom.HostProps
+	// PortalProps is an alias for [vdom.PortalProps].
+	PortalProps = vdom.PortalProps
+	// ErrorBoundaryProps is an alias for [vdom.ErrorBoundaryProps].
 	ErrorBoundaryProps = vdom.ErrorBoundaryProps
-	ActivityMode       = vdom.ActivityMode
-	ActivityProps      = vdom.ActivityProps
-	ContextKey[T any]  = vdom.ContextKey[T]
+	// ActivityMode is an alias for [vdom.ActivityMode].
+	ActivityMode = vdom.ActivityMode
+	// ActivityProps is an alias for [vdom.ActivityProps].
+	ActivityProps = vdom.ActivityProps
+	// ContextKey is an alias for [vdom.ContextKey].
+	ContextKey[T any] = vdom.ContextKey[T]
 
-	Ctx               = fiber.Ctx
-	Cleanup           = fiber.Cleanup
-	Ref[T any]        = fiber.Ref[T]
+	// Ctx is an alias for [fiber.Ctx].
+	Ctx = fiber.Ctx
+	// Cleanup is an alias for [fiber.Cleanup].
+	Cleanup = fiber.Cleanup
+	// Ref is an alias for [fiber.Ref].
+	Ref[T any] = fiber.Ref[T]
+	// AsyncState is an alias for [fiber.AsyncState].
 	AsyncState[T any] = fiber.AsyncState[T]
-	Resource[T any]   = fiber.Resource[T]
-	FocusOpts         = fiber.FocusOpts
-	FocusHandle       = fiber.FocusHandle
-	FocusDirection    = fiber.FocusDirection
-	ClipboardHandle   = fiber.ClipboardHandle
-	Orientation       = fiber.Orientation
-	MediaQuery        = fiber.MediaQuery
-	AppHandle         = fiber.AppHandle
-	RuntimeServices   = fiber.RuntimeServices
-	Clock             = fiber.Clock
-	FakeClock         = fiber.FakeClock
+	// Resource is an alias for [fiber.Resource].
+	Resource[T any] = fiber.Resource[T]
+	// FocusOpts is an alias for [fiber.FocusOpts].
+	FocusOpts = fiber.FocusOpts
+	// FocusHandle is an alias for [fiber.FocusHandle].
+	FocusHandle = fiber.FocusHandle
+	// FocusDirection is an alias for [fiber.FocusDirection].
+	FocusDirection = fiber.FocusDirection
+	// ClipboardHandle is an alias for [fiber.ClipboardHandle].
+	ClipboardHandle = fiber.ClipboardHandle
+	// Orientation is an alias for [fiber.Orientation].
+	Orientation = fiber.Orientation
+	// MediaQuery is an alias for [fiber.MediaQuery].
+	MediaQuery = fiber.MediaQuery
+	// AppHandle is an alias for [fiber.AppHandle].
+	AppHandle = fiber.AppHandle
+	// RuntimeServices is an alias for [fiber.RuntimeServices].
+	RuntimeServices = fiber.RuntimeServices
+	// Clock is an alias for [fiber.Clock].
+	Clock = fiber.Clock
+	// FakeClock is an alias for [fiber.FakeClock].
+	FakeClock = fiber.FakeClock
 
-	Style               = style.Style
-	Color               = style.Color
-	Theme               = style.Theme
-	Edges               = style.Edges
-	Dimension           = style.Dimension
-	GridTrack           = style.GridTrack
-	EventHandlers       = layout.EventHandlers
-	CursorRequest       = layout.CursorRequest
-	SyntheticKeyEvent   = layout.SyntheticKeyEvent
+	// Style is an alias for [style.Style].
+	Style = style.Style
+	// Color is an alias for [style.Color].
+	Color = style.Color
+	// Theme is an alias for [style.Theme].
+	Theme = style.Theme
+	// Edges is an alias for [style.Edges].
+	Edges = style.Edges
+	// Dimension is an alias for [style.Dimension].
+	Dimension = style.Dimension
+	// GridTrack is an alias for [style.GridTrack].
+	GridTrack = style.GridTrack
+	// EventHandlers is an alias for [layout.EventHandlers].
+	EventHandlers = layout.EventHandlers
+	// CursorRequest is an alias for [layout.CursorRequest].
+	CursorRequest = layout.CursorRequest
+	// SyntheticKeyEvent is an alias for [layout.SyntheticKeyEvent].
+	SyntheticKeyEvent = layout.SyntheticKeyEvent
+	// SyntheticMouseEvent is an alias for [layout.SyntheticMouseEvent].
 	SyntheticMouseEvent = layout.SyntheticMouseEvent
 
-	Rect                 = term.Rect
-	KeyEvent             = term.KeyEvent
-	MouseEvent           = term.MouseEvent
-	PasteEvent           = term.PasteEvent
-	ResizeEvent          = term.ResizeEvent
-	FocusEvent           = term.FocusEvent
-	ColorSchemeEvent     = term.ColorSchemeEvent
+	// Rect is an alias for [term.Rect].
+	Rect = term.Rect
+	// KeyEvent is an alias for [term.KeyEvent].
+	KeyEvent = term.KeyEvent
+	// MouseEvent is an alias for [term.MouseEvent].
+	MouseEvent = term.MouseEvent
+	// PasteEvent is an alias for [term.PasteEvent].
+	PasteEvent = term.PasteEvent
+	// ResizeEvent is an alias for [term.ResizeEvent].
+	ResizeEvent = term.ResizeEvent
+	// FocusEvent is an alias for [term.FocusEvent].
+	FocusEvent = term.FocusEvent
+	// ColorSchemeEvent is an alias for [term.ColorSchemeEvent].
+	ColorSchemeEvent = term.ColorSchemeEvent
+	// BackgroundColorEvent is an alias for [term.BackgroundColorEvent].
 	BackgroundColorEvent = term.BackgroundColorEvent
-	Capabilities         = term.Capabilities
-	PixelBuffer          = term.PixelBuffer
-	GraphicsMode         = term.GraphicsMode
+	// Capabilities is an alias for [term.Capabilities].
+	Capabilities = term.Capabilities
+	// PixelBuffer is an alias for [term.PixelBuffer].
+	PixelBuffer = term.PixelBuffer
+	// GraphicsMode is an alias for [term.GraphicsMode].
+	GraphicsMode = term.GraphicsMode
 
-	Engine          = runtime.Engine
-	Options         = runtime.Options
+	// Engine is an alias for [runtime.Engine].
+	Engine = runtime.Engine
+	// Options is an alias for [runtime.Options].
+	Options = runtime.Options
+	// DevToolsFactory is an alias for [runtime.DevToolsFactory].
 	DevToolsFactory = runtime.DevToolsFactory
 )
 
@@ -138,6 +182,7 @@ func DefaultOptions() Options {
 // Option is a functional configuration option for RunWith and NewEngineWith.
 type Option func(*Options)
 
+// WithTheme sets the active theme for the application.
 func WithTheme(t *Theme) Option { return func(o *Options) { o.Theme = t } }
 
 // WithAutoTheme enables automatic dark/light theme selection using active OSC 11 background
@@ -155,19 +200,51 @@ func WithAutoTheme(dark, light *Theme) Option {
 	}
 }
 
-func WithTitle(title string) Option           { return func(o *Options) { o.Title = title } }
-func WithFPS(fps int) Option                  { return func(o *Options) { o.TargetFPS = fps } }
-func WithTimeSlice(d time.Duration) Option    { return func(o *Options) { o.TimeSlice = d } }
-func WithInlineMode() Option                  { return func(o *Options) { o.Inline = true } }
-func WithTerminal(t term.Terminal) Option     { return func(o *Options) { o.Terminal = t } }
-func WithClock(clk Clock) Option              { return func(o *Options) { o.Clock = clk } }
-func WithoutSyncOutput() Option               { return func(o *Options) { o.SyncOutput = false } }
-func WithoutProbe() Option                    { return func(o *Options) { o.DisableProbe = true } }
+// WithTitle sets the terminal window title via OSC 2.
+func WithTitle(title string) Option { return func(o *Options) { o.Title = title } }
+
+// WithFPS sets the target frame rate in frames per second.
+func WithFPS(fps int) Option { return func(o *Options) { o.TargetFPS = fps } }
+
+// WithTimeSlice sets the concurrent Fiber work-loop time slice before yielding to urgent input.
+func WithTimeSlice(d time.Duration) Option { return func(o *Options) { o.TimeSlice = d } }
+
+// WithInlineMode renders below the current shell prompt instead of entering the alternate screen buffer.
+func WithInlineMode() Option { return func(o *Options) { o.Inline = true } }
+
+// WithTerminal injects a custom [term.Terminal] backend implementation.
+func WithTerminal(t term.Terminal) Option { return func(o *Options) { o.Terminal = t } }
+
+// WithClock overrides the runtime [Clock] (for example with [NewFakeClock] in tests).
+func WithClock(clk Clock) Option { return func(o *Options) { o.Clock = clk } }
+
+// WithoutSyncOutput disables DEC Mode 2026 synchronized frame output even if supported.
+func WithoutSyncOutput() Option { return func(o *Options) { o.SyncOutput = false } }
+
+// WithoutProbe disables active startup terminal capability probing.
+func WithoutProbe() Option { return func(o *Options) { o.DisableProbe = true } }
+
+// WithProbeTimeout bounds active startup terminal capability probing duration.
 func WithProbeTimeout(d time.Duration) Option { return func(o *Options) { o.ProbeTimeout = d } }
-func WithSpatialNavigation() Option           { return func(o *Options) { o.SpatialNavigation = true } }
-func WithStrictMode() Option                  { return func(o *Options) { o.StrictMode = true } }
-func WithoutDevTools() Option                 { return func(o *Options) { o.EnableDevTools = false } }
-func WithoutOverflowTooltips() Option         { return func(o *Options) { o.DisableOverflowTooltips = true } }
+
+// WithSpatialNavigation enables geometric directional arrow-key focus navigation across widgets.
+func WithSpatialNavigation() Option { return func(o *Options) { o.SpatialNavigation = true } }
+
+// WithStrictMode enables React StrictMode development checks across the entire application tree.
+func WithStrictMode() Option { return func(o *Options) { o.StrictMode = true } }
+
+// WithoutDevTools disables the built-in F12 / Ctrl+Shift+D DevTools shortcut and overlay.
+func WithoutDevTools() Option { return func(o *Options) { o.EnableDevTools = false } }
+
+// WithoutOverflowTooltips disables automatic hover tooltips for truncated text nodes.
+func WithoutOverflowTooltips() Option { return func(o *Options) { o.DisableOverflowTooltips = true } }
+
+// WithoutScrollRegions makes the renderer write scrolled rows in full instead of having the
+// terminal move them with scroll margins: for a terminal that mishandles those. Setting
+// MATRIX_SCROLL=off in the environment does the same without rebuilding.
+func WithoutScrollRegions() Option { return func(o *Options) { o.DisableScrollRegions = true } }
+
+// WithDevTools enables DevTools with a custom overlay factory.
 func WithDevTools(fn DevToolsFactory) Option {
 	return func(o *Options) {
 		o.EnableDevTools = true
@@ -210,6 +287,26 @@ func Run(root func(c *Ctx) Node, opts ...Options) error {
 // RunWith launches a Matrix TUI application configured with ergonomic functional options.
 func RunWith(root func(c *Ctx) Node, opts ...Option) error {
 	return Run(root, BuildOptions(opts...))
+}
+
+// RunContext launches a Matrix TUI application with the given root component and cancels
+// cleanly when ctx is done.
+func RunContext(ctx context.Context, root func(c *Ctx) Node, opts ...Options) error {
+	o := DefaultOptions()
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	eng, err := runtime.NewEngine(root, o)
+	if err != nil {
+		return err
+	}
+	return eng.RunContext(ctx)
+}
+
+// RunWithContext launches a Matrix TUI application configured with functional options
+// and cancels cleanly when ctx is done.
+func RunWithContext(ctx context.Context, root func(c *Ctx) Node, opts ...Option) error {
+	return RunContext(ctx, root, BuildOptions(opts...))
 }
 
 // NewEngine creates a Matrix runtime Engine without immediately starting the terminal loop.
@@ -357,126 +454,166 @@ func StrictMode(children ...Node) *Element {
 
 // --- React & TUI Hooks ---
 
+// UseState manages typed component state paired with a thread-safe setter.
 func UseState[T any](c *Ctx, initial T) (T, func(T)) {
 	return fiber.UseState(c, initial)
 }
 
+// UseStateFunc manages typed component state paired with a functional updater func(prev T) T.
 func UseStateFunc[T any](c *Ctx, initial T) (T, func(func(T) T)) {
 	return fiber.UseStateFunc(c, initial)
 }
 
+// UseReducer manages state transitions via a pure reducer(state, action) function.
 func UseReducer[S, A any](c *Ctx, reducer func(S, A) S, initial S) (S, func(A)) {
 	return fiber.UseReducer(c, reducer, initial)
 }
 
+// UseRef returns a stable mutable *Ref[T] persisting across renders without causing re-renders.
 func UseRef[T any](c *Ctx, initial T) *Ref[T] {
 	return fiber.UseRef(c, initial)
 }
 
+// UseMemo caches an expensive derived value and recomputes only when deps change.
 func UseMemo[T any](c *Ctx, compute func() T, deps ...any) T {
 	return fiber.UseMemo(c, compute, deps...)
 }
 
+// UseCallback memoizes a callback value across renders while deps stay equal.
 func UseCallback[F any](c *Ctx, fn F, deps ...any) F {
 	return fiber.UseCallback(c, fn, deps...)
 }
 
+// UseEffect schedules a side effect to run asynchronously after frame paint.
+// Passing no deps runs on every render; pass [OnMount] for mount-only effects.
 func UseEffect(c *Ctx, create func() Cleanup, deps ...any) {
 	fiber.UseEffect(c, create, deps...)
 }
 
+// UseLayoutEffect schedules a synchronous side effect during the commit phase before paint.
 func UseLayoutEffect(c *Ctx, create func() Cleanup, deps ...any) {
 	fiber.UseLayoutEffect(c, create, deps...)
 }
 
+// UseContext reads the nearest ancestor [Provider] value for key, or key.DefaultValue().
 func UseContext[T any](c *Ctx, key ContextKey[T]) T {
 	return fiber.UseContext(c, key)
 }
 
+// UseTheme returns the active [*Theme] from [ThemeContext].
 func UseTheme(c *Ctx) *Theme {
 	return fiber.UseTheme(c)
 }
 
+// UseTransition returns (isPending, startTransition) so non-urgent updates run on an
+// interruptible transition lane and yield immediately to user input.
 func UseTransition(c *Ctx) (bool, func(func())) {
 	return fiber.UseTransition(c)
 }
 
+// UseDeferredValue defers updating a value to a transition lane so urgent UI interactions stay responsive.
 func UseDeferredValue[T any](c *Ctx, value T) T {
 	return fiber.UseDeferredValue(c, value)
 }
 
+// UseId returns a deterministic, unique string ID stable for the lifetime of this component instance.
 func UseId(c *Ctx) string {
 	return fiber.UseId(c)
 }
 
+// UseAsync runs an async task in the runtime's supervised worker pool without blocking the UI thread,
+// automatically canceling its context on unmount or when deps change.
 func UseAsync[T any](c *Ctx, task func(context.Context) (T, error), deps ...any) AsyncState[T] {
 	return fiber.UseAsync(c, task, deps...)
 }
 
+// NewResource starts a background loader goroutine and returns a [Suspense]-compatible [Resource].
 func NewResource[T any](ctx context.Context, load func(context.Context) (T, error)) *Resource[T] {
 	return fiber.NewResource(ctx, load)
 }
 
+// UseResource reads a [Resource] inside a component, suspending to the nearest [Suspense]
+// boundary until loading completes.
 func UseResource[T any](c *Ctx, res *Resource[T]) (T, error) {
 	return fiber.UseResource(c, res)
 }
 
+// UseStream subscribes to a Go channel off the UI thread with automatic frame coalescing.
 func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 	return fiber.UseStream(c, ch, deps...)
 }
 
+// UseInterval runs fn periodically via the runtime [Clock] with automatic cleanup on unmount
+// or interval change.
 func UseInterval(c *Ctx, d time.Duration, fn func()) {
 	fiber.UseInterval(c, d, fn)
 }
 
+// UseSpring animates a float64 smoothly toward target using damped spring physics at 60fps,
+// dropping to 0% CPU once settled.
 func UseSpring(c *Ctx, target float64, cfg anim.SpringConfig) float64 {
 	return fiber.UseSpring(c, target, cfg)
 }
 
+// UseWindowSize subscribes to terminal viewport dimensions and re-renders on resize.
 func UseWindowSize(c *Ctx) Rect {
 	return fiber.UseWindowSize(c)
 }
 
+// UseFocus registers a focusable element with the runtime focus manager.
 func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 	return fiber.UseFocus(c, opts)
 }
 
+// UseKey subscribes to global keyboard events.
 func UseKey(c *Ctx, fn func(*SyntheticKeyEvent)) {
 	fiber.UseKey(c, fn)
 }
 
+// UseScopedKey subscribes to keyboard events either globally or only when scopeID is focused.
 func UseScopedKey(c *Ctx, scopeID string, global bool, fn func(*SyntheticKeyEvent)) {
 	fiber.UseScopedKey(c, scopeID, global, fn)
 }
 
+// UseMeasure returns an OnLayout callback for [HostProps].OnLayout paired with the last measured [Rect].
 func UseMeasure(c *Ctx) (func(Rect), Rect) {
 	return fiber.UseMeasure(c)
 }
 
+// UseDebounce returns a debounced copy of value that updates only after delay elapses without changes.
 func UseDebounce[T any](c *Ctx, value T, delay time.Duration) T {
 	return fiber.UseDebounce(c, value, delay)
 }
 
+// UseThrottle returns a throttled copy of value updating at most once per interval with leading
+// and trailing edge semantics.
 func UseThrottle[T any](c *Ctx, value T, interval time.Duration) T {
 	return fiber.UseThrottle(c, value, interval)
 }
 
+// UseClipboard exposes terminal clipboard read and write operations to components.
 func UseClipboard(c *Ctx) ClipboardHandle {
 	return fiber.UseClipboard(c)
 }
 
+// UseMediaQuery evaluates a responsive [MediaQuery] and re-renders only when the match flips.
 func UseMediaQuery(c *Ctx, query MediaQuery) bool {
 	return fiber.UseMediaQuery(c, query)
 }
 
+// UseSyncExternalStore subscribes a component to an external concurrent store using subscribe
+// and getSnapshot callbacks.
 func UseSyncExternalStore[T any](c *Ctx, subscribe func(onStoreChange func()) Cleanup, getSnapshot func() T, deps ...any) T {
 	return fiber.UseSyncExternalStore(c, subscribe, getSnapshot, deps...)
 }
 
+// UseSyncExternalStoreWithEqual is like [UseSyncExternalStore] with a custom snapshot equality predicate.
 func UseSyncExternalStoreWithEqual[T any](c *Ctx, subscribe func(onStoreChange func()) Cleanup, getSnapshot func() T, equal func(a, b T) bool, deps ...any) T {
 	return fiber.UseSyncExternalStoreWithEqual(c, subscribe, getSnapshot, equal, deps...)
 }
 
+// UseApp returns an [AppHandle] wired to the active runtime engine for quitting, changing themes,
+// moving focus spatially, setting window titles, or toggling DevTools.
 func UseApp(c *Ctx) AppHandle {
 	return fiber.UseApp(c)
 }
