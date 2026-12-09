@@ -2,7 +2,7 @@
 
 A React Fiber-inspired Virtual DOM TUI framework for Go. Build interactive terminal UIs with typed hooks, Flexbox layout, and zero-allocation ANSI frame diffing.
 
-![Matrix Demo](docs/demos/demo.webm)
+![Matrix Demo](docs/demos/demo.gif)
 
 ## Why Matrix
 
@@ -73,7 +73,7 @@ func main() {
 
 See 1,000,000-rows get mutated live in a lock-free Virtual DOM (`go run ./examples/dom`).
 
-![Matrix DOM](docs/demos/dom.webm)
+![Matrix DOM](docs/demos/dom.gif)
 
 ## Demos
 

@@ -1,7 +1,7 @@
 # Matrix 1M-Row VDOM Engine — VHS Demo Tape
 # Render with: vhs docs/demos/dom.tape
 
-Output docs/demos/dom.webm
+Output docs/demos/dom.gif
 
 Set Shell "bash"
 Set FontSize 14
