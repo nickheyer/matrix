@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,12 +19,23 @@ import (
 	"github.com/nickheyer/matrix/term"
 )
 
-// A DevTools client attached to an application that stopped answering (paused in a debugger,
-// deadlocked, suspended - exactly when one reaches for DevTools) must get an error back, not
-// block forever: the standalone DevTools UI calls the client from its own UI and timer
-// goroutines, and a call that never returns freezes it for good.
+// Get temporary Unix socket path well under sockaddr path limit
+func shortTempSock(t *testing.T, name string) string {
+	t.Helper()
+	base := ""
+	if goruntime.GOOS != "windows" && len(os.TempDir()) > 64 {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "mtx-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
 func TestRemoteClientCallTimesOutOnSilentServer(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "silent.sock")
+	sock := shortTempSock(t, "silent.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +109,7 @@ func TestRemoteAppReconnectAndTeardownAreRaceFree(t *testing.T) {
 		}
 		return eng, srv
 	}
-	sock := filepath.Join(t.TempDir(), "dt.sock")
+	sock := shortTempSock(t, "dt.sock")
 	_, srv1 := startTarget(sock)
 
 	mem := term.NewMemoryTerminal(100, 30)
@@ -124,9 +137,9 @@ func TestRemoteAppReconnectAndTeardownAreRaceFree(t *testing.T) {
 			default:
 			}
 			x, y := 2+i%60, 2+(i/3)%26
-			mem.PushInput([]byte(fmt.Sprintf("\x1b[<35;%d;%dM", x, y)))
+			mem.PushInput(fmt.Appendf(nil, "\x1b[<35;%d;%dM", x, y))
 			if i%7 == 0 {
-				mem.PushInput([]byte(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", x, y, x, y)))
+				mem.PushInput(fmt.Appendf(nil, "\x1b[<0;%d;%dM\x1b[<0;%d;%dm", x, y, x, y))
 			}
 			time.Sleep(time.Millisecond)
 		}
@@ -148,13 +161,9 @@ func TestRemoteAppReconnectAndTeardownAreRaceFree(t *testing.T) {
 	}
 }
 
-// The Fiber and layout trees - and the state held in hooks - belong to the render goroutine. A
-// DevTools client that attaches while the application is still drawing its first frame (the
-// standalone DevTools window retries every 100ms, so it attaches the instant an app starts)
-// must be served from snapshots the render goroutine took itself, never by walking the live
-// tree and formatting live hook state from the socket goroutine. Run with -race.
+// Fiber and layout trees
 func TestRemoteSnapshotDuringStartupIsRaceFree(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "start.sock")
+	sock := shortTempSock(t, "start.sock")
 	var firstPaint atomic.Bool
 	app := func(c *matrix.Ctx) matrix.Node {
 		// State the render goroutine is entitled to touch without locks.
@@ -234,11 +243,8 @@ func TestRemoteSnapshotDuringStartupIsRaceFree(t *testing.T) {
 	}
 }
 
-// A client handed to RemoteApp without a socket path breaks for good after one failed or
-// timed-out exchange, like any other client. The session must replace it by dialing the socket
-// it came from instead of failing every later poll.
 func TestRemoteSessionReplacesBrokenSuppliedClient(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "redial.sock")
+	sock := shortTempSock(t, "redial.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
