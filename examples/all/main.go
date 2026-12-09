@@ -84,7 +84,7 @@ func defaultDemos() []Demo {
 			TagVariant: ui.VariantInfo,
 			Summary:    "Real-time 60Hz 3D software rasterizer projecting a shaded torus, cube, octahedron, and low-poly bunny onto a 2x4 subpixel Braille Canvas with spring zoom and mouse orbit.",
 			Highlights: []string{
-				"Sub-cell 2x4 Braille PixelCanvas with z-buffered wireframe/point rendering",
+				"Sub-cell 2x4 Braille Canvas with z-buffered wireframe/point rendering",
 				"Physics-based UseSpring zoom & smooth pointer-drag orbit rotation",
 				"0% idle CPU when paused; zero-alloc steady-state ANSI frame diffing",
 			},
@@ -138,6 +138,81 @@ func defaultDemos() []Demo {
 				"Full interactive suite: Inputs, PIN, Stepper, Range, Switch, Select, Dialog, Drawer, & Toasts",
 			},
 			Controls: "Click / Tab Navigate • Header: Mode / Light Direction • Ctrl+Q / Ctrl+C Quit",
+		},
+		{
+			ID:         "dock",
+			WorkDir:    "ext/dock",
+			Dir:        "./cmd/dock-demo",
+			Title:      "Dock IDE Workbench",
+			Category:   "IDE / Layout",
+			TagVariant: ui.VariantSecondary,
+			Summary:    "Tiling, tabbed and floating window manager with drag-and-drop docking, a minimize tray, and JSON layout save/load around panes that keep their state through every move.",
+			Highlights: []string{
+				"Nested splits and tab groups with live drop-zone previews for split, merge, tear-off and snap-to-edge",
+				"Activity-preserved panes: editor buffers, a ticking log, a counter and a file tree survive tab switches, float, dock and maximize",
+				"EncodeLayout / DecodeLayout persistence: save, reset, then load restores the exact arrangement",
+			},
+			Controls: "Drag tabs / ⊞ to dock • Ctrl+W m/f Max/Float • Ctrl+S/O/R Save/Load/Reset • Ctrl+K Commands • F1 Help • Ctrl+Q Quit",
+		},
+		{
+			ID:         "router",
+			WorkDir:    "ext/router",
+			Dir:        "./cmd/router-demo",
+			Title:      "Multi-Screen Router Tour",
+			Category:   "Navigation",
+			TagVariant: ui.VariantInfo,
+			Summary:    "Declarative multi-screen app with nested layouts, :id, ?query and *wildcard routes, an auth Guard, an unsaved-changes BeforeLeave dialog, KeepAlive screens and a JSON history you can save, reload and resume at next launch.",
+			Highlights: []string{
+				"TabRouter tabs, automatic Breadcrumbs and four levels of nested Outlet",
+				"Sign-in Guard redirect plus BeforeLeave Stay / Discard / Save & go on unsaved edits",
+				"KeepAlive Notes vs plain Scratch, Alt+←/→ history and EncodeState/RestoreState round-trip",
+			},
+			Controls: "1-7 Tabs • Alt+←/→ Back/Fwd • f Filter • Ctrl+S Save • Ctrl+O Load • Ctrl+Q Quit",
+		},
+		{
+			ID:         "syntax",
+			WorkDir:    "ext/syntax",
+			Dir:        "./cmd/syntax-demo",
+			Title:      "Syntax Highlighting Lab",
+			Category:   "Editor",
+			TagVariant: ui.VariantInfo,
+			Summary:    "Live CodeEditor and MarkdownWith highlighting for Go, JSON, TOML, Python and Markdown with switchable Tree-sitter/Chroma engines, Matrix themes vs. Chroma styles, and a caret-following syntax tree and query inspector.",
+			Highlights: []string{
+				"Auto / Tree-sitter / Chroma engines, with honest no-parser states (plain editor text, plain fences)",
+				"Matrix themes re-theme the whole app; 10 Chroma styles bring their own code canvas",
+				"Tree() inspector follows the caret; Query.Captures with a live custom S-expression query box",
+			},
+			Controls: "Alt+1-5 Sample • Alt+E Engine • Alt+C/T/S Colors/Theme/Style • Alt+I Inspector • F1 Keys • Ctrl+Q Quit",
+		},
+		{
+			ID:         "ssh",
+			WorkDir:    "ext/ssh",
+			Dir:        "./cmd/ssh-demo",
+			Title:      "Multi-User SSH Server",
+			Category:   "Networking",
+			TagVariant: ui.VariantInfo,
+			Summary:    "Serves a Matrix app over SSH to many users at once, each seeing their own session metadata, everyone online, and a shared live activity feed with chat.",
+			Highlights: []string{
+				"UseSession metadata (user, address, auth, TERM, live size) plus ActiveSessions() in every session",
+				"Chain middleware (connect log, per-user theme via SetEnv) with paired OnSessionStart/OnSessionEnd hooks",
+				"Ephemeral or persisted host key, none/password/authorized-keys auth, graceful Shutdown on Ctrl+C",
+			},
+			Controls: "Connect from another terminal with the printed ssh command • Enter Chat • t Theme • q Quit • Ctrl+C Stop Server",
+		},
+		{
+			ID:         "web",
+			WorkDir:    "ext/web",
+			Dir:        "./cmd/web-demo",
+			Title:      "Browser TUI Server",
+			Category:   "Networking",
+			TagVariant: ui.VariantInfo,
+			Summary:    "Serves a multi-user Matrix lobby to any browser over WebSocket and xterm.js, where each tab greets its ?user=, follows the page's light/dark preference, and watches the others join, wave, and leave live.",
+			Highlights: []string{
+				"web.UseSession ?user= greeting with live UseWindowSize and browser-reported cell pixels",
+				"WithAutoTheme follows prefers-color-scheme; SetTitle tab titles and a CopyClipboard invite link",
+				"Shared roster counted by ActiveSessions, wave toasts, and graceful Shutdown(ctx) on Ctrl+C",
+			},
+			Controls: "Open the printed URL in two tabs • c Copy Link • w Wave • q Leave • Ctrl+C Stop Server",
 		},
 		{
 			ID:         "counter",
@@ -296,7 +371,8 @@ func launcherComponent(c *matrix.Ctx, p LauncherProps) matrix.Node {
 			Run:        quitMenu,
 		},
 	}
-	for i := 0; i < len(p.Demos) && i < 9; i++ {
+	quickCount := min(9, len(p.Demos)) // digit keys reach the first nine
+	for i := 0; i < quickCount; i++ {
 		idx := i
 		num := fmt.Sprintf("%d", i+1)
 		bindings = append(bindings, keymap.Binding{
@@ -345,7 +421,7 @@ func launcherComponent(c *matrix.Ctx, p LauncherProps) matrix.Node {
 
 	demoList := ui.Panel(
 		ui.PanelProps{
-			Title:    fmt.Sprintf("Select Demo (1-%d / ↑↓)", len(p.Demos)),
+			Title:    fmt.Sprintf("Select Demo (1-%d / ↑↓)", quickCount),
 			Subtitle: "Enter launches in terminal",
 			Style:    listStyle,
 		},
@@ -502,7 +578,7 @@ func launcherComponent(c *matrix.Ctx, p LauncherProps) matrix.Node {
 		body,
 		ui.StatusBar(ui.StatusBarProps{
 			Left: []matrix.Node{
-				matrix.Text(fmt.Sprintf("1-%d Quick Launch", len(p.Demos)), style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true}),
+				matrix.Text(fmt.Sprintf("1-%d Quick Launch", quickCount), style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true}),
 			},
 			Hints: km.Hints(6),
 		}),

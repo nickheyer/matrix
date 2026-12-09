@@ -1,11 +1,13 @@
 package term
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/nickheyer/matrix/style"
 	"github.com/rivo/uniseg"
@@ -81,13 +83,11 @@ func (c Cell) isTint() bool {
 	return c.Rune == 0 && c.Width == 1 && c.Grapheme == "" && c.BG.IsSet() && !c.BG.IsOpaque()
 }
 
-// compositeOver composites src over dst like [style.Color.BlendOver], except that it knows
-// about offscreen layers: over an absent backdrop (a transparent layer cell) src stays as it
-// is, translucency included, and over a translucent backdrop the result is the translucent
-// colour that looks the same once it is finally composited over something opaque. Translucent
-// paint inside a layer is therefore resolved against the real backdrop when the layer is
-// blitted, not against a stand-in colour when it is drawn.
-func compositeOver(src, dst style.Color) style.Color {
+// compositeOver alpha-composites src over dst for a cell color. A dst that is not set stays
+// out of it: inside an offscreen layer it means "nothing here yet", and src is kept as it is
+// (translucent) until the layer is blitted over its backdrop. Everything else is
+// style.Color.BlendOverBackdrop, with backdrop standing for the terminal's default background.
+func compositeOver(src, dst, backdrop style.Color) style.Color {
 	if !src.IsSet() || (src.Kind == style.ColorRGB && src.A == 0) {
 		return dst
 	}
@@ -97,19 +97,20 @@ func compositeOver(src, dst style.Color) style.Color {
 	if dst.Kind == style.ColorNone {
 		return src
 	}
-	if dst.Kind != style.ColorRGB || dst.A == 255 {
-		return src.BlendOver(dst)
+	return src.BlendOverBackdrop(dst, backdrop)
+}
+
+// DefaultBackdrop is the color translucent colors are blended with where they lie over the
+// terminal's default background: the background the terminal reported (OSC 11), or failing
+// that a typical light or dark one, by what is known of it - dark when nothing is.
+func (c Capabilities) DefaultBackdrop() style.Color {
+	if c.BackgroundColor.Kind == style.ColorRGB {
+		return c.BackgroundColor.WithAlpha(255)
 	}
-	sa, da := uint32(src.A), uint32(dst.A)
-	rest := da * (255 - sa) // dst's contribution, scaled by 255
-	outA := sa*255 + rest   // result alpha, scaled by 255
-	if outA == 0 {
-		return style.NoColor
+	if c.HasBackground && !c.BackgroundIsDark {
+		return style.AssumedLightBackdrop
 	}
-	mix := func(s, d uint8) uint8 {
-		return uint8((uint32(s)*sa*255 + uint32(d)*rest + outA/2) / outA)
-	}
-	return style.RGBA(mix(src.R, dst.R), mix(src.G, dst.G), mix(src.B, dst.B), uint8((outA+127)/255))
+	return style.AssumedDarkBackdrop
 }
 
 // Equal reports whether two Cells have identical glyph, colors, attributes, width, and link ID.
@@ -215,11 +216,14 @@ func normalizeSourceRect(pb *PixelBuffer, src PixelRect) PixelRect {
 // Buffer is a 2D cell grid with clipping, alpha compositing, hyperlink interning,
 // native image placements, and dirty row tracking.
 type Buffer struct {
-	Width         int
-	Height        int
-	Cells         []Cell
-	DirtyRows     []bool
-	Caps          Capabilities
+	Width     int
+	Height    int
+	Cells     []Cell
+	DirtyRows []bool
+	Caps      Capabilities
+	// Images are the native (Kitty/Sixel) image placements of the frame. Add placements with
+	// DrawImage*, Blit or BlitRect rather than by appending here: pixels that come from a
+	// pixel pool (AcquirePixels) are tracked through those calls.
 	Images        []ImagePlacement
 	ExternalDirty bool // Set when an external post-paint pass (paint flashing) mutates cells anywhere; see Invalidate for one rectangle
 	opaque        bool // True when every cell is guaranteed opaque (e.g. after Clear with opaque BG)
@@ -240,6 +244,12 @@ type Buffer struct {
 	linkMap map[string]uint32
 
 	images imageIndex
+
+	// pixels recycles the PixelBuffers handed out by AcquirePixels; self is b's own weak
+	// pointer, by which pooled pixels remember the Buffers that show them.
+	pixels  pixelPool
+	self    weak.Pointer[Buffer]
+	selfSet bool
 }
 
 // NewBuffer allocates a Buffer of size w x h filled with blank cells.
@@ -483,6 +493,10 @@ func (b *Buffer) EndRegion() Rect {
 // BlitRect copies a sub-rectangle region directly from an opaque same-sized source Buffer
 // into b, marking ONLY the affected rows dirty. Used for O(damage) restoration of cached
 // background regions vacated or overlapped by floating overlays.
+//
+// Hyperlinks are carried over by target: a LinkID only means something in the Buffer that
+// interned it. A source holding native image placements is composited with Blit, clipped to
+// the region, since a raw cell copy would leave their cells without the images.
 func (b *Buffer) BlitRect(src *Buffer, region Rect) {
 	if src == nil || !src.opaque || src.Width != b.Width || src.Height != b.Height {
 		b.Blit(src, 0, 0)
@@ -492,6 +506,13 @@ func (b *Buffer) BlitRect(src *Buffer, region Rect) {
 	if vis.Empty() {
 		return
 	}
+	if len(src.Images) > 0 {
+		b.PushClip(vis)
+		b.Blit(src, 0, 0)
+		b.PopClip()
+		return
+	}
+	relink := len(src.links) > 0
 	// Expand by 1 cell left/right if region boundaries cut across a wide character.
 	x0, x1 := vis.X, vis.X+vis.W
 	if x0 > 0 {
@@ -503,6 +524,13 @@ func (b *Buffer) BlitRect(src *Buffer, region Rect) {
 	for y := vis.Y; y < vis.Y+vis.H; y++ {
 		rowBase := y * b.Width
 		copy(b.Cells[rowBase+x0:rowBase+x1], src.Cells[rowBase+x0:rowBase+x1])
+		if relink {
+			for i := rowBase + x0; i < rowBase+x1; i++ {
+				if c := &b.Cells[i]; c.LinkID != 0 {
+					c.LinkID = b.InternLink(src.LinkURL(c.LinkID))
+				}
+			}
+		}
 		// The widened copy keeps a cut wide glyph whole only where b and src agree just outside
 		// it; repair any half left without its partner at either copy boundary.
 		b.repairWideBoundary(rowBase, x0)
@@ -551,6 +579,7 @@ func (b *Buffer) Blit(src *Buffer, dstX, dstY int) {
 		return
 	}
 
+	backdrop := b.Caps.DefaultBackdrop()
 	for y := vis.Y; y < vis.Y+vis.H; y++ {
 		sy := y - dstY
 		srcRow := sy * src.Width
@@ -587,9 +616,9 @@ func (b *Buffer) Blit(src *Buffer, dstX, dstY int) {
 				if dst.IsTransparent() {
 					*dst = Cell{Width: 1, FG: style.NoColor, BG: c.BG}
 				} else {
-					dst.BG = compositeOver(c.BG, dst.BG)
+					dst.BG = compositeOver(c.BG, dst.BG, backdrop)
 					if dst.FG.IsSet() {
-						dst.FG = compositeOver(c.BG, dst.FG)
+						dst.FG = compositeOver(c.BG, dst.FG, backdrop)
 					}
 				}
 				continue
@@ -637,6 +666,7 @@ func (b *Buffer) Blit(src *Buffer, dstX, dstY int) {
 		cp.ZIndex = max(cp.ZIndex, idx.nextZIndex(b.Images, clipped))
 		b.Images = append(b.Images, cp)
 		idx.appended(b.Images)
+		notePixelHolder(cp.Pixels, b)
 	}
 }
 
@@ -745,14 +775,14 @@ func (b *Buffer) SetCell(x, y int, c Cell) {
 	if !c.BG.IsSet() {
 		c.BG = existing.BG
 	} else if !c.BG.IsOpaque() {
-		c.BG = compositeOver(c.BG, existing.BG)
+		c.BG = compositeOver(c.BG, existing.BG, b.Caps.DefaultBackdrop())
 	}
 	if !c.FG.IsSet() {
 		c.FG = existing.FG
 	} else if !c.FG.IsOpaque() && c.BG.IsOpaque() {
 		// A translucent glyph colour is resolved against the cell's final background. Inside a
 		// layer whose backdrop is not there yet it stays translucent until the layer is blitted.
-		c.FG = c.FG.BlendOver(c.BG)
+		c.FG = c.FG.BlendOverBackdrop(c.BG, b.Caps.DefaultBackdrop())
 	}
 
 	if c.Width == 0 && c.Rune == 0 && c.Grapheme == "" {
@@ -833,6 +863,7 @@ func (b *Buffer) FillRect(r Rect, bg style.Color, ch rune) {
 	if ch == 0 && !preserveGlyph {
 		ch = ' '
 	}
+	backdrop := b.Caps.DefaultBackdrop()
 	for y := ir.Y; y < ir.Y+ir.H; y++ {
 		rowBase := y * b.Width
 		b.DirtyRows[y] = true
@@ -848,9 +879,9 @@ func (b *Buffer) FillRect(r Rect, bg style.Color, ch rune) {
 					b.Cells[idx] = Cell{Width: 1, FG: style.NoColor, BG: bg}
 					continue
 				}
-				cur.BG = compositeOver(bg, cur.BG)
+				cur.BG = compositeOver(bg, cur.BG, backdrop)
 				if cur.FG.IsSet() {
-					cur.FG = compositeOver(bg, cur.FG)
+					cur.FG = compositeOver(bg, cur.FG, backdrop)
 				}
 				b.Cells[idx] = cur
 				continue
@@ -864,7 +895,7 @@ func (b *Buffer) FillRect(r Rect, bg style.Color, ch rune) {
 			if !bg.IsSet() {
 				cell.BG = b.Cells[idx].BG
 			} else if !bg.IsOpaque() {
-				cell.BG = compositeOver(bg, b.Cells[idx].BG)
+				cell.BG = compositeOver(bg, b.Cells[idx].BG, backdrop)
 			}
 			b.Cells[idx] = cell
 		}
@@ -1101,10 +1132,14 @@ func narrowWidth(s string) (width int, ok bool) {
 }
 
 // DrawGradientText draws a single line of text smoothly interpolating FG between from and to.
-func (b *Buffer) DrawGradientText(x, y, maxW int, s string, from, to, bg style.Color, attrs style.TextAttr) int {
+func (b *Buffer) DrawGradientText(x, y, maxW int, s string, from, to, bg, ulColor style.Color, attrs style.TextAttr, linkURL string) int {
 	totalW := StringWidth(s)
 	if totalW <= 0 || maxW <= 0 {
 		return 0
+	}
+	var linkID uint32
+	if linkURL != "" {
+		linkID = b.InternLink(linkURL)
 	}
 	if totalW > maxW {
 		totalW = maxW
@@ -1127,11 +1162,13 @@ func (b *Buffer) DrawGradientText(x, y, maxW int, s string, from, to, bg style.C
 		fg := from.Lerp(to, t)
 		r, rLen := utf8.DecodeRuneInString(cluster)
 		cell := Cell{
-			Rune:  r,
-			Width: uint8(w),
-			FG:    fg,
-			BG:    bg,
-			Attrs: attrs,
+			Rune:           r,
+			Width:          uint8(w),
+			FG:             fg,
+			BG:             bg,
+			Attrs:          attrs,
+			UnderlineColor: ulColor,
+			LinkID:         linkID,
 		}
 		if rLen != len(cluster) {
 			cell.Grapheme = cluster
@@ -1197,6 +1234,12 @@ func (b *Buffer) DrawBorder(r Rect, kind style.BorderKind, sides style.BorderSid
 			case style.TextRight:
 				tx = endX - tw
 			}
+			// The title stays between the corners (startX..endX) however it is aligned: a
+			// left-aligned title starts one cell in, and one that fills the whole edge would
+			// otherwise run one cell past it, over the top-right corner glyph.
+			if tx+tw > endX+1 {
+				tx = endX + 1 - tw
+			}
 			if tx < startX {
 				tx = startX
 			}
@@ -1204,7 +1247,7 @@ func (b *Buffer) DrawBorder(r Rect, kind style.BorderKind, sides style.BorderSid
 			if !tfg.IsSet() {
 				tfg = fg
 			}
-			b.DrawText(tx, y0, avail, padded, tfg, bg, style.NoColor, style.AttrBold, "")
+			b.DrawText(tx, y0, endX-tx+1, padded, tfg, bg, style.NoColor, style.AttrBold, "")
 		}
 	}
 
@@ -1551,6 +1594,7 @@ func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *PixelBuffer, preHa
 		Src:      src,
 	})
 	idx.appended(b.Images)
+	notePixelHolder(img, b)
 }
 
 // imageIndex answers the two questions asked for every placement added to Buffer.Images - is
@@ -1825,7 +1869,9 @@ var tintCache = struct {
 	m     map[tintCacheKey]*tintCacheEntry
 	bytes int
 	clock uint64
-}{m: make(map[tintCacheKey]*tintCacheEntry, 64)}
+	// Limits (tintCacheMaxEntries and tintCacheMaxBytes; lowered by tests).
+	maxEntries, maxBytes int
+}{m: make(map[tintCacheKey]*tintCacheEntry, 64), maxEntries: tintCacheMaxEntries, maxBytes: tintCacheMaxBytes}
 
 // tintedPixels returns src with the tint color alpha-blended over region (copy-on-write) plus a
 // derived identity hash for the result.
@@ -1890,28 +1936,44 @@ func tintedPixels(src *PixelBuffer, srcHash uint64, region PixelRect, tr, tg, tb
 		tintCache.Unlock()
 		return pb, hash
 	}
+	if len(cp.Pix) > tintCache.maxBytes {
+		// A variant bigger than the whole budget is handed out without being kept: cached, it
+		// would hold the cache over its limit for good and have every later insertion evict
+		// everything else. Its identity comes from the recipe, so it is the same every time.
+		tintCache.Unlock()
+		return cp, h
+	}
 	tintCache.m[key] = &tintCacheEntry{pb: cp, hash: h, stamp: tintCache.clock}
 	tintCache.bytes += len(cp.Pix)
-	if len(tintCache.m) > tintCacheMaxEntries || tintCache.bytes > tintCacheMaxBytes {
-		evictTintCacheLocked()
+	if len(tintCache.m) > tintCache.maxEntries || tintCache.bytes > tintCache.maxBytes {
+		evictTintCacheLocked(key)
 	}
 	tintCache.Unlock()
 	return cp, h
 }
 
-// evictTintCacheLocked drops the least recently used half of the tint cache.
-func evictTintCacheLocked() {
-	stamps := make([]uint64, 0, len(tintCache.m))
-	for _, e := range tintCache.m {
-		stamps = append(stamps, e.stamp)
+// evictTintCacheLocked drops least recently used entries until the cache is down to half of
+// both its limits - the entry count and the byte size. Halving only the count would leave a
+// cache of few large and many small variants over its byte limit, to be evicted again (and
+// sorted again) on every insertion. keep, the entry just added, is never dropped.
+func evictTintCacheLocked(keep tintCacheKey) {
+	type aged struct {
+		key   tintCacheKey
+		stamp uint64
 	}
-	slices.Sort(stamps)
-	cutoff := stamps[len(stamps)/2]
+	order := make([]aged, 0, len(tintCache.m))
 	for k, e := range tintCache.m {
-		if e.stamp < cutoff {
-			tintCache.bytes -= len(e.pb.Pix)
-			delete(tintCache.m, k)
+		if k != keep {
+			order = append(order, aged{key: k, stamp: e.stamp})
 		}
+	}
+	slices.SortFunc(order, func(a, b aged) int { return cmp.Compare(a.stamp, b.stamp) })
+	for _, o := range order {
+		if len(tintCache.m) <= tintCache.maxEntries/2 && tintCache.bytes <= tintCache.maxBytes/2 {
+			break
+		}
+		tintCache.bytes -= len(tintCache.m[o.key].pb.Pix)
+		delete(tintCache.m, o.key)
 	}
 }
 

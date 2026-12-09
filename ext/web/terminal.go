@@ -87,16 +87,24 @@ type WebTerminal struct {
 	peerClosed     atomic.Bool
 	readWG         sync.WaitGroup
 
-	readMu  sync.Mutex
+	readMu  sync.Mutex // input side only: never held together with writeMu or mu
 	readRem []byte
 
-	modeMu sync.Mutex
+	// Lock order: writeMu, then mu. writeMu is held across WebSocket writes - putting
+	// messages on the wire in the order of the state changes they report is its purpose - and
+	// is taken with a deadline (lockWrite). mu guards the fields below and is never held
+	// across I/O.
+	writeMu chan struct{}
 
-	mu                 sync.Mutex
-	w, h               int
-	caps               term.Capabilities
-	altScreen          bool
-	raw                bool
+	mu        sync.Mutex
+	w, h      int
+	caps      term.Capabilities
+	altScreen bool
+	raw       bool
+	// What EnterRaw switched on, so that Restore undoes exactly that whatever the settings
+	// and capabilities say by then.
+	altEntered         bool
+	mouseEnabled       bool
 	kittyPushed        bool
 	schemeNotifyPushed bool
 	clipboard          string
@@ -157,6 +165,7 @@ func NewWebTerminal(conn *websocket.Conn, cfg ...WebTerminalConfig) (*WebTermina
 		inCh:         make(chan []byte, c.InputBuffer),
 		resizeCh:     make(chan term.ResizeEvent, defaultResizeBuffer),
 		doneCh:       make(chan struct{}),
+		writeMu:      make(chan struct{}, 1),
 		w:            c.Cols,
 		h:            c.Rows,
 		caps:         caps,
@@ -312,29 +321,92 @@ func clampCellDimension(v int) int {
 	return v
 }
 
-func (t *WebTerminal) writeFrame(typ websocket.MessageType, payload []byte) error {
-	if err := t.ctx.Err(); err != nil {
+// lockWrite takes writeMu, giving up when ctx ends first.
+func (t *WebTerminal) lockWrite(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(t.ctx, t.writeTimeout)
+	select {
+	case t.writeMu <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t *WebTerminal) unlockWrite() { <-t.writeMu }
+
+// writeContext bounds one message: the wait for writeMu and the write itself.
+func (t *WebTerminal) writeContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(t.ctx, t.writeTimeout)
+}
+
+func (t *WebTerminal) isClosing() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closing || t.closed
+}
+
+// send puts one message on the wire unless the terminal is closing. Whether it may go out is
+// decided under writeMu, at the moment it would, so nothing follows the goodbye of Close;
+// record, when non-nil, runs under mu at that moment too.
+func (t *WebTerminal) send(typ websocket.MessageType, payload []byte, record func()) error {
+	if t.isClosing() {
+		return net.ErrClosed
+	}
+	ctx, cancel := t.writeContext()
 	defer cancel()
+	if err := t.lockWrite(ctx); err != nil {
+		if t.isClosing() {
+			return net.ErrClosed
+		}
+		return err
+	}
+	defer t.unlockWrite()
+
+	t.mu.Lock()
+	if t.closing || t.closed {
+		t.mu.Unlock()
+		return net.ErrClosed
+	}
+	if record != nil {
+		record()
+	}
+	t.mu.Unlock()
 	return t.conn.Write(ctx, typ, payload)
 }
 
-func (t *WebTerminal) sendControl(msg ControlMessage) error {
+func (t *WebTerminal) sendControl(msg ControlMessage, record func()) error {
 	data, err := encodeControl(msg)
 	if err != nil {
 		return err
 	}
-	return t.writeFrame(websocket.MessageText, data)
+	return t.send(websocket.MessageText, data, record)
 }
 
 // EnterRaw transitions the browser terminal into application mode by emitting
 // alternate-screen, hidden cursor, bracketed paste, focus, mouse, and optional
 // Kitty/Mode 2031 enable sequences.
 func (t *WebTerminal) EnterRaw() error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
+	t.mu.Lock()
+	closing, raw := t.closing || t.closed, t.raw
+	t.mu.Unlock()
+	if closing {
+		return net.ErrClosed
+	}
+	if raw {
+		return nil
+	}
+
+	ctx, cancel := t.writeContext()
+	defer cancel()
+	if err := t.lockWrite(ctx); err != nil {
+		if t.isClosing() {
+			return net.ErrClosed
+		}
+		return err
+	}
+	defer t.unlockWrite()
 
 	t.mu.Lock()
 	if t.closing || t.closed {
@@ -346,30 +418,34 @@ func (t *WebTerminal) EnterRaw() error {
 		return nil
 	}
 	t.raw = true
+	t.altEntered = t.altScreen
+	// Mouse reporting belongs to the alternate screen: an inline program cannot map reports
+	// to its block and would only take text selection away from the terminal.
+	t.mouseEnabled = t.caps.MouseSGR && t.altScreen
+	t.kittyPushed = t.caps.KittyKeyboard
+	t.schemeNotifyPushed = t.caps.ColorSchemeNotify
 
 	var seq string
-	if t.altScreen {
+	if t.altEntered {
 		seq += term.SeqEnterAltScreen
 	}
 	seq += term.SeqHideCursor + term.SeqEnableBracketPaste + term.SeqEnableFocus
-	// Mouse reporting belongs to the alternate screen: an inline program cannot map reports
-	// to its block and would only take text selection away from the terminal.
-	if t.caps.MouseSGR && t.altScreen {
+	if t.mouseEnabled {
 		seq += term.SeqEnableMouse
 	}
-	if t.caps.KittyKeyboard {
+	if t.kittyPushed {
 		seq += term.SeqPushKittyKeyboard
-		t.kittyPushed = true
 	}
-	if t.caps.ColorSchemeNotify {
+	if t.schemeNotifyPushed {
 		seq += term.SeqEnableColorSchemeNotify
-		t.schemeNotifyPushed = true
 	}
 	t.mu.Unlock()
 
-	if err := t.writeFrame(websocket.MessageBinary, []byte(seq)); err != nil {
+	if err := t.conn.Write(ctx, websocket.MessageBinary, []byte(seq)); err != nil {
 		t.mu.Lock()
 		t.raw = false
+		t.altEntered = false
+		t.mouseEnabled = false
 		t.kittyPushed = false
 		t.schemeNotifyPushed = false
 		t.mu.Unlock()
@@ -381,12 +457,27 @@ func (t *WebTerminal) EnterRaw() error {
 // Restore exits raw application modes and restores cursor visibility and normal
 // screen buffer state on the browser terminal.
 func (t *WebTerminal) Restore() error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-	return t.restoreLocked()
+	t.mu.Lock()
+	idle := t.closed || !t.raw
+	t.mu.Unlock()
+	if idle {
+		return nil
+	}
+
+	ctx, cancel := t.writeContext()
+	defer cancel()
+	if err := t.lockWrite(ctx); err != nil {
+		if t.isClosing() {
+			return nil // Close restores the modes
+		}
+		return err
+	}
+	defer t.unlockWrite()
+	return t.restoreLocked(ctx)
 }
 
-func (t *WebTerminal) restoreLocked() error {
+// restoreLocked undoes what EnterRaw switched on. The caller holds writeMu.
+func (t *WebTerminal) restoreLocked(ctx context.Context) error {
 	t.mu.Lock()
 	if t.closed || !t.raw {
 		t.mu.Unlock()
@@ -397,27 +488,29 @@ func (t *WebTerminal) restoreLocked() error {
 	var seq string
 	if t.schemeNotifyPushed {
 		seq += term.SeqDisableColorSchemeNotify
-		t.schemeNotifyPushed = false
 	}
 	if t.kittyPushed {
 		seq += term.SeqPopKittyKeyboard
-		t.kittyPushed = false
 	}
 	seq += term.SeqDisableFocus + term.SeqDisableBracketPaste
-	if t.caps.MouseSGR && t.altScreen {
+	if t.mouseEnabled {
 		seq += term.SeqDisableMouse
 	}
 	seq += term.SeqResetSGR + term.SeqShowCursor
-	if t.altScreen {
+	if t.altEntered {
 		seq += term.SeqExitAltScreen
 	}
+	t.altEntered = false
+	t.mouseEnabled = false
+	t.kittyPushed = false
+	t.schemeNotifyPushed = false
 	peerGone := t.peerClosed.Load()
 	t.mu.Unlock()
 
 	if peerGone {
 		return nil
 	}
-	return t.writeFrame(websocket.MessageBinary, []byte(seq))
+	return t.conn.Write(ctx, websocket.MessageBinary, []byte(seq))
 }
 
 // SetAltScreen toggles whether [WebTerminal.EnterRaw] and [WebTerminal.Restore]
@@ -458,9 +551,6 @@ func (t *WebTerminal) Capabilities() term.Capabilities {
 // ApplyCapabilities updates active terminal capabilities and synchronizes dynamic
 // input mode sequences when already in raw mode.
 func (t *WebTerminal) ApplyCapabilities(caps term.Capabilities) {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-
 	t.mu.Lock()
 	if caps.CellWidthPx == 0 && t.caps.CellWidthPx > 0 {
 		caps.CellWidthPx = t.caps.CellWidthPx
@@ -472,30 +562,45 @@ func (t *WebTerminal) ApplyCapabilities(caps term.Capabilities) {
 		caps.TerminalName = t.caps.TerminalName
 	}
 	t.caps = caps
+	live := t.raw && !t.closing && !t.closed && !t.peerClosed.Load()
+	t.mu.Unlock()
+	if !live {
+		return // EnterRaw reads the capabilities when it switches the modes on
+	}
+
+	ctx, cancel := t.writeContext()
+	defer cancel()
+	if t.lockWrite(ctx) != nil {
+		return
+	}
+	defer t.unlockWrite()
+
+	// The modes follow the capabilities as they are now, which a later call may have
+	// changed again in the meantime.
+	t.mu.Lock()
 	if !t.raw || t.closing || t.closed || t.peerClosed.Load() {
 		t.mu.Unlock()
 		return
 	}
-
 	var seq string
-	if caps.KittyKeyboard && !t.kittyPushed {
+	if t.caps.KittyKeyboard && !t.kittyPushed {
 		seq += term.SeqPushKittyKeyboard
 		t.kittyPushed = true
-	} else if !caps.KittyKeyboard && t.kittyPushed {
+	} else if !t.caps.KittyKeyboard && t.kittyPushed {
 		seq += term.SeqPopKittyKeyboard
 		t.kittyPushed = false
 	}
-	if caps.ColorSchemeNotify && !t.schemeNotifyPushed {
+	if t.caps.ColorSchemeNotify && !t.schemeNotifyPushed {
 		seq += term.SeqEnableColorSchemeNotify
 		t.schemeNotifyPushed = true
-	} else if !caps.ColorSchemeNotify && t.schemeNotifyPushed {
+	} else if !t.caps.ColorSchemeNotify && t.schemeNotifyPushed {
 		seq += term.SeqDisableColorSchemeNotify
 		t.schemeNotifyPushed = false
 	}
 	t.mu.Unlock()
 
 	if seq != "" {
-		_ = t.writeFrame(websocket.MessageBinary, []byte(seq))
+		_ = t.conn.Write(ctx, websocket.MessageBinary, []byte(seq))
 	}
 }
 
@@ -561,16 +666,13 @@ func (t *WebTerminal) consumeChunkLocked(p, chunk []byte) int {
 
 // Write transmits raw ANSI/UTF-8 terminal output bytes as a binary WebSocket frame.
 func (t *WebTerminal) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	closed := t.closing || t.closed
-	t.mu.Unlock()
-	if closed {
-		return 0, net.ErrClosed
-	}
 	if len(p) == 0 {
+		if t.isClosing() {
+			return 0, net.ErrClosed
+		}
 		return 0, nil
 	}
-	if err := t.writeFrame(websocket.MessageBinary, p); err != nil {
+	if err := t.send(websocket.MessageBinary, p, nil); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -578,17 +680,9 @@ func (t *WebTerminal) Write(p []byte) (int, error) {
 
 // SetTitle sends a JSON title control frame to update the browser document title.
 func (t *WebTerminal) SetTitle(title string) error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-
-	t.mu.Lock()
-	if t.closing || t.closed {
-		t.mu.Unlock()
-		return net.ErrClosed
-	}
-	t.title = title
-	t.mu.Unlock()
-	return t.sendControl(ControlMessage{Type: MsgTitle, Title: title})
+	return t.sendControl(ControlMessage{Type: MsgTitle, Title: title}, func() {
+		t.title = title
+	})
 }
 
 // Title returns the most recently set terminal window title.
@@ -601,18 +695,10 @@ func (t *WebTerminal) Title() string {
 // CopyClipboard stores text locally and sends a JSON clipboard control frame to
 // write text to the browser clipboard.
 func (t *WebTerminal) CopyClipboard(text string) error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-
-	t.mu.Lock()
-	if t.closing || t.closed {
-		t.mu.Unlock()
-		return net.ErrClosed
-	}
-	t.clipboard = text
-	t.hasClipboard = true
-	t.mu.Unlock()
-	return t.sendControl(ControlMessage{Type: MsgClipboard, Text: text})
+	return t.sendControl(ControlMessage{Type: MsgClipboard, Text: text}, func() {
+		t.clipboard = text
+		t.hasClipboard = true
+	})
 }
 
 // ReadClipboard returns the most recent clipboard text received from the browser
@@ -628,41 +714,40 @@ func (t *WebTerminal) ReadClipboard() (string, error) {
 
 // SendPing transmits a JSON ping control frame to the client.
 func (t *WebTerminal) SendPing() error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-
-	t.mu.Lock()
-	closed := t.closing || t.closed
-	t.mu.Unlock()
-	if closed {
-		return net.ErrClosed
-	}
-	return t.sendControl(ControlMessage{Type: MsgPing})
+	return t.sendControl(ControlMessage{Type: MsgPing}, nil)
 }
 
 // SendPong transmits a JSON pong control frame in response to a client ping.
 func (t *WebTerminal) SendPong() error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-
-	t.mu.Lock()
-	closed := t.closing || t.closed
-	t.mu.Unlock()
-	if closed {
-		return net.ErrClosed
-	}
-	return t.sendControl(ControlMessage{Type: MsgPong})
+	return t.sendControl(ControlMessage{Type: MsgPong}, nil)
 }
 
 // SendExit transmits a JSON exit control frame to notify the browser that the
 // Matrix session has ended. Subsequent calls are no-ops.
 func (t *WebTerminal) SendExit(code int, reason string) error {
-	t.modeMu.Lock()
-	defer t.modeMu.Unlock()
-	return t.sendExitLocked(code, reason)
+	if !t.exitPending() {
+		return nil
+	}
+	ctx, cancel := t.writeContext()
+	defer cancel()
+	if err := t.lockWrite(ctx); err != nil {
+		if !t.exitPending() {
+			return nil
+		}
+		return err
+	}
+	defer t.unlockWrite()
+	return t.sendExitLocked(ctx, code, reason)
 }
 
-func (t *WebTerminal) sendExitLocked(code int, reason string) error {
+func (t *WebTerminal) exitPending() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.closed && !t.exitSent && !t.peerClosed.Load()
+}
+
+// sendExitLocked sends the exit frame unless one went out already. The caller holds writeMu.
+func (t *WebTerminal) sendExitLocked(ctx context.Context, code int, reason string) error {
 	t.mu.Lock()
 	if t.closed || t.exitSent || t.peerClosed.Load() {
 		t.mu.Unlock()
@@ -670,7 +755,11 @@ func (t *WebTerminal) sendExitLocked(code int, reason string) error {
 	}
 	t.exitSent = true
 	t.mu.Unlock()
-	return t.sendControl(ControlMessage{Type: MsgExit, Code: code, Reason: reason})
+	data, err := encodeControl(ControlMessage{Type: MsgExit, Code: code, Reason: reason})
+	if err != nil {
+		return err
+	}
+	return t.conn.Write(ctx, websocket.MessageText, data)
 }
 
 // abort drops the connection at once, without restoring modes or a closing handshake. It is
@@ -684,8 +773,22 @@ func (t *WebTerminal) abort() {
 	go func() { _ = t.conn.CloseNow() }()
 }
 
+// sayGoodbye restores the modes and sends the exit frame, within ctx.
+func (t *WebTerminal) sayGoodbye(ctx context.Context) error {
+	if err := t.lockWrite(ctx); err != nil {
+		return err
+	}
+	defer t.unlockWrite()
+	if err := t.restoreLocked(ctx); err != nil {
+		return err
+	}
+	return t.sendExitLocked(ctx, 0, "session closed")
+}
+
 // Close gracefully restores terminal modes, sends an exit control frame if not
 // already sent, closes the WebSocket connection, and waits for the read loop to exit.
+// Once Close has begun, output is refused with [net.ErrClosed]. A browser that does not
+// take the closing frames within a short grace period has its connection dropped.
 func (t *WebTerminal) Close() error {
 	var closeErr error
 	t.closeOnce.Do(func() {
@@ -693,36 +796,34 @@ func (t *WebTerminal) Close() error {
 		t.closing = true
 		t.mu.Unlock()
 
-		t.modeMu.Lock()
-		if !t.peerClosed.Load() {
-			_ = t.restoreLocked()
-			_ = t.sendExitLocked(0, "session closed")
-		}
+		// The goodbye (mode reset, exit frame) and the closing handshake are a courtesy to a
+		// browser that is still listening; the session is over either way. A tab that is
+		// frozen, asleep or gone does not take them - its connection backs up, or it never
+		// answers the handshake, which the WebSocket library waits five seconds for with no
+		// way to interrupt the wait. So all of it shares the close grace period: the goodbye
+		// gives up when that is over, and the handshake runs on the side, the library
+		// finishing the teardown on its own.
+		grace, cancelGrace := context.WithTimeout(t.ctx, closeGracePeriod)
+		defer cancelGrace()
+		saidGoodbye := !t.peerClosed.Load() && t.sayGoodbye(grace) == nil
+
 		t.mu.Lock()
 		t.closed = true
 		t.mu.Unlock()
-		t.modeMu.Unlock()
 
 		t.markInputClosed()
 
-		if t.peerClosed.Load() {
+		if !saidGoodbye || t.peerClosed.Load() {
 			t.cancel()
 			closeErr = t.conn.CloseNow()
 		} else {
-			// The closing handshake only completes if the peer answers it. A browser tab that
-			// is frozen, asleep or gone never does, and the WebSocket library waits five
-			// seconds for it with no way to interrupt the wait. So the handshake runs on the
-			// side: once the grace period is over the session counts as closed - it is over
-			// either way - and the library finishes tearing the connection down on its own.
 			done := make(chan error, 1)
 			go func() {
 				done <- t.conn.Close(websocket.StatusNormalClosure, "session closed")
 			}()
-			timer := time.NewTimer(closeGracePeriod)
 			select {
 			case closeErr = <-done:
-				timer.Stop()
-			case <-timer.C:
+			case <-grace.Done():
 			}
 			t.cancel()
 		}

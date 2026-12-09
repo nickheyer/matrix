@@ -164,7 +164,7 @@ func TestVirtualTableProResizeReorderPinningAndInlineEdit(t *testing.T) {
 	}
 
 	// 2. Draggable column resize on "name" grip: drag +4 cells right!
-	grip := h.FindByTestID("col-resize-name")
+	grip := h.FindByTestID("pro-table-col-resize-name")
 	if grip == nil {
 		t.Fatalf("col-resize-name grip not found")
 	}
@@ -174,8 +174,8 @@ func TestVirtualTableProResizeReorderPinningAndInlineEdit(t *testing.T) {
 	}
 
 	// 3. Draggable column reorder: drag "name" header onto "region" header!
-	nameHdr := h.FindByTestID("col-hdr-name")
-	regHdr := h.FindByTestID("col-hdr-region")
+	nameHdr := h.FindByTestID("pro-table-col-hdr-name")
+	regHdr := h.FindByTestID("pro-table-col-hdr-region")
 	if nameHdr == nil || regHdr == nil {
 		t.Fatalf("expected name & region headers found")
 	}

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/fiber"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 )
@@ -78,12 +77,12 @@ type imageScaleCache struct {
 	lastMoveTime time.Time
 	inDraft      bool
 	refineGen    uint64
-	cancelRefine fiber.Cleanup
+	cancelRefine matrix.Cleanup
 }
 
-func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
-	idStr := fiber.UseId(c)
-	imgID := fiber.UseMemo(c, func() uint32 {
+func imageComponent(c *matrix.Ctx, p ImageProps) matrix.Node {
+	idStr := matrix.UseId(c)
+	imgID := matrix.UseMemo(c, func() uint32 {
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(idStr))
 		v := h.Sum32()
@@ -94,7 +93,7 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 	}, idStr)
 
 	// Convert image.Image -> *term.PixelBuffer once per Source pointer change.
-	pb := fiber.UseMemo(c, func() *term.PixelBuffer {
+	pb := matrix.UseMemo(c, func() *term.PixelBuffer {
 		if p.Pixels != nil {
 			return p.Pixels
 		}
@@ -104,11 +103,11 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 		return term.PixelBufferFromImage(p.Source)
 	}, p.Pixels, p.Source)
 
-	_, setRefineTick := fiber.UseStateFunc(c, 0)
-	cacheRef := fiber.UseRef(c, &imageScaleCache{})
+	_, setRefineTick := matrix.UseStateFunc(c, 0)
+	cacheRef := matrix.UseRef(c, &imageScaleCache{})
 	svc := c.Services()
 
-	fiber.UseEffect(c, func() fiber.Cleanup {
+	matrix.UseEffect(c, func() matrix.Cleanup {
 		return func() {
 			cache := cacheRef.Current
 			cache.mu.Lock()
@@ -119,7 +118,7 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 				cancel()
 			}
 		}
-	}, fiber.OnMount)
+	}, matrix.OnMount)
 
 	st := p.Style
 	if st.Width.IsAuto() && st.Height.IsAuto() && st.FlexGrow == 0 {
@@ -204,7 +203,7 @@ func imageComponent(c *fiber.Ctx, p ImageProps) matrix.Node {
 		// 110ms after the drag pauses or ends. Single resizes and mount always render full-res!
 		useDraft := false
 		if resolved == term.GraphicsHalfBlock {
-			var clk fiber.Clock
+			var clk matrix.Clock
 			if svc != nil {
 				clk = svc.Clock()
 			}

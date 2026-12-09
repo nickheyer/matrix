@@ -204,7 +204,12 @@ func MixSRGB(a, b OKLCHColor, ratio float64) OKLCHColor {
 	}
 	ar, ag, ab, aa := a.toSRGBRaw()
 	br, bg, bb, ba := b.toSRGBRaw()
+	return mixRawSRGB(ar, ag, ab, aa, br, bg, bb, ba, t)
+}
 
+// mixRawSRGB is the body of [MixSRGB] for 0 < t < 1, on colors already converted with
+// toSRGBRaw.
+func mixRawSRGB(ar, ag, ab, aa, br, bg, bb, ba, t float64) OKLCHColor {
 	w1 := 1.0 - t
 	w2 := t
 	outA := aa*w1 + ba*w2
@@ -215,6 +220,33 @@ func MixSRGB(a, b OKLCHColor, ratio float64) OKLCHColor {
 	outG := (ag*aa*w1 + bg*ba*w2) / outA
 	outB := (ab*aa*w1 + bb*ba*w2) / outA
 	return fromSRGBRaw(outR, outG, outB, outA)
+}
+
+// srgbMix is [MixSRGB] for one fixed pair of colors, both converted to sRGB once: loops
+// that mix the same pair at many ratios pay only for the conversion of each result.
+type srgbMix struct {
+	a, b           OKLCHColor
+	ar, ag, ab, aa float64
+	br, bg, bb, ba float64
+}
+
+func newSRGBMix(a, b OKLCHColor) srgbMix {
+	m := srgbMix{a: a, b: b}
+	m.ar, m.ag, m.ab, m.aa = a.toSRGBRaw()
+	m.br, m.bg, m.bb, m.ba = b.toSRGBRaw()
+	return m
+}
+
+// at returns MixSRGB(a, b, ratio).
+func (m *srgbMix) at(ratio float64) OKLCHColor {
+	t := clamp01(ratio)
+	if t <= 0 {
+		return m.a
+	}
+	if t >= 1 {
+		return m.b
+	}
+	return mixRawSRGB(m.ar, m.ag, m.ab, m.aa, m.br, m.bg, m.bb, m.ba, t)
 }
 
 // BlendOver performs Porter-Duff source-over compositing of c over dst in sRGB space.

@@ -45,18 +45,10 @@ func hitTestNode(n *Node, x, y int) *Node {
 	}
 
 	if len(n.Children) > 0 {
-		needsSort := false
-		for _, ch := range n.Children {
-			if ch.Style.ZIndex != 0 || ch.Style.Position == style.PositionSticky {
-				needsSort = true
-				break
-			}
-		}
 		children := n.Children
-		if needsSort {
-			children = make([]*Node, len(n.Children))
-			copy(children, n.Children)
-			slices.SortStableFunc(children, compareStackOrder)
+		var backing [stackOrderInline]*Node
+		if needsStackOrder(children) {
+			children = stackOrdered(children, &backing)
 		}
 		// Reverse paint order: topmost child wins.
 		for i := len(children) - 1; i >= 0; i-- {

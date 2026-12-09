@@ -527,7 +527,7 @@ func TestSetStateAfterUnmountIsInert(t *testing.T) {
 	setShow(false)
 	settle(t, rec)
 
-	rec.OnSchedule = func(Lanes) { scheduled.Add(1) }
+	rec.SetOnSchedule(func(Lanes) { scheduled.Add(1) })
 	leaked(42)
 	if scheduled.Load() != 0 || rec.HasPendingWork() {
 		t.Fatalf("setState on an unmounted component scheduled work (schedules=%d, pending=%v)", scheduled.Load(), rec.HasPendingWork())

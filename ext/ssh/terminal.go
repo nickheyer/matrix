@@ -15,8 +15,10 @@ const (
 	defaultTermHeight = 24
 	maxTermCols       = 1024
 	maxTermRows       = 512
-	maxTermCells      = maxTermCols * maxTermRows
 	maxTermPixelDim   = 16384
+
+	// maxTermNameLen bounds the TERM a client may request; terminal type names are short.
+	maxTermNameLen = 256
 
 	// Bounds on the environment a client may forward with `env` requests. Every accepted
 	// variable is kept for the whole session; OpenSSH likewise refuses env requests past
@@ -543,6 +545,8 @@ func (t *SSHTerminal) updateSizeLocked(width, height, widthPx, heightPx int, all
 			height = defaultTermHeight
 		}
 	}
+	// Both dimensions are clamped above and t.w, t.h only ever take clamped values, so the
+	// terminal never exceeds maxTermCols x maxTermRows cells.
 	newW, newH := t.w, t.h
 	updated := false
 	if width > 0 {
@@ -552,20 +556,6 @@ func (t *SSHTerminal) updateSizeLocked(width, height, widthPx, heightPx int, all
 	if height > 0 {
 		newH = height
 		updated = true
-	}
-	if newW > 0 && newH > 0 && int64(newW)*int64(newH) > maxTermCells {
-		if width > 0 && height <= 0 {
-			newW = maxTermCells / newH
-		} else if height > 0 && width <= 0 {
-			newH = maxTermCells / newW
-		} else {
-			if newW > maxTermCols {
-				newW = maxTermCols
-			}
-			if newH > maxTermRows {
-				newH = maxTermRows
-			}
-		}
 	}
 	t.w, t.h = newW, newH
 	if widthPx > 0 && heightPx > 0 && t.w > 0 && t.h > 0 {
@@ -624,6 +614,11 @@ func (t *SSHTerminal) handlePTYReqPayload(payload []byte) bool {
 	if err := ssh.Unmarshal(payload, &msg); err != nil {
 		return false
 	}
+	// The TERM is kept for the session and forwarded as Session.Term; only the transport's
+	// packet size would bound it otherwise.
+	if len(msg.Term) > maxTermNameLen {
+		return false
+	}
 	t.SetPTY(
 		msg.Term,
 		clampUint32(msg.Columns, maxTermCols),
@@ -637,6 +632,9 @@ func (t *SSHTerminal) handlePTYReqPayload(payload []byte) bool {
 func (t *SSHTerminal) handleEnvPayload(payload []byte) bool {
 	var msg envRequestMsg
 	if err := ssh.Unmarshal(payload, &msg); err != nil {
+		return false
+	}
+	if msg.Name == "TERM" && len(msg.Value) > maxTermNameLen {
 		return false
 	}
 	return t.setEnv(msg.Name, msg.Value, true)

@@ -183,7 +183,7 @@ func paintHighlight(buf *term.Buffer, r term.Rect) {
 	hlBG := style.RGBA(122, 162, 247, 70)
 	hlFG := style.RGB(122, 162, 247)
 	buf.FillRect(r, hlBG, 0)
-	occludeBorderEdges(buf, r, style.BorderAll)
+	occludeBorderEdges(buf, r, style.BorderAll, buf.Clip())
 	buf.DrawBorder(r, style.BorderSingle, style.BorderAll, hlFG, style.NoColor, "", style.TextLeft, hlFG)
 }
 
@@ -195,7 +195,7 @@ func collectOverlayBounds(n *Node, clip, covered term.Rect, out *[]term.Rect) {
 	if n == nil || (n.Rect.Empty() && !n.childOverflow) {
 		return
 	}
-	if paintExtent(n).Intersect(clip).Empty() && n.Style.ZIndex == 0 && !n.childOverflow {
+	if paintExtent(n).Intersect(clip).Empty() && !n.childOverflow {
 		return // paintNode skips the whole subtree
 	}
 	layer := n.Style.Layer && (!n.Style.BG.IsSet() || n.Style.BG.IsOpaque())
@@ -281,7 +281,7 @@ func occludeOverlayTree(buf *term.Buffer, n *Node) {
 		case opaqueBG || n.Kind == KindCanvas || (n.Kind == KindText && n.Text != ""):
 			buf.OccludeImagesInRect(vis)
 		case n.Style.Border != style.BorderNone:
-			occludeBorderEdges(buf, vis, n.Style.BorderSides)
+			occludeBorderEdges(buf, n.Rect, n.Style.BorderSides, vis)
 		}
 	}
 	for _, ch := range n.Children {
@@ -289,21 +289,41 @@ func occludeOverlayTree(buf *term.Buffer, n *Node) {
 	}
 }
 
-func occludeBorderEdges(buf *term.Buffer, r term.Rect, sides style.BorderSides) {
+// occludeBorderEdges cuts native image placements out from under the border glyphs of the box
+// r, as far as they lie inside clip. The cells are exactly those term.Buffer.DrawBorder draws
+// into: the top row, the bottom row of a box more than one row high, and the vertical edges
+// over the rows in between - which reach the first or last row of the box where it has no top
+// or bottom border, and exist in a box of one or two rows as well. r is the whole box: its
+// edges are where the border is, also when only part of the box is visible.
+func occludeBorderEdges(buf *term.Buffer, r term.Rect, sides style.BorderSides, clip term.Rect) {
 	if buf == nil || len(buf.Images) == 0 || r.Empty() {
 		return
 	}
+	cut := func(e term.Rect) {
+		if e = e.Intersect(clip); !e.Empty() {
+			buf.OccludeImagesInRect(e)
+		}
+	}
+	x1, y1 := r.X+r.W-1, r.Y+r.H-1
+	startY, endY := r.Y, y1
 	if sides.HasTop() {
-		buf.OccludeImagesInRect(term.Rect{X: r.X, Y: r.Y, W: r.W, H: 1})
+		cut(term.Rect{X: r.X, Y: r.Y, W: r.W, H: 1})
+		startY++
 	}
-	if sides.HasBottom() && r.H > 1 {
-		buf.OccludeImagesInRect(term.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1})
+	if sides.HasBottom() {
+		if y1 > r.Y {
+			cut(term.Rect{X: r.X, Y: y1, W: r.W, H: 1})
+		}
+		endY--
 	}
-	if sides.HasLeft() && r.H > 2 {
-		buf.OccludeImagesInRect(term.Rect{X: r.X, Y: r.Y + 1, W: 1, H: r.H - 2})
+	if endY < startY {
+		return
 	}
-	if sides.HasRight() && r.W > 1 && r.H > 2 {
-		buf.OccludeImagesInRect(term.Rect{X: r.X + r.W - 1, Y: r.Y + 1, W: 1, H: r.H - 2})
+	if sides.HasLeft() {
+		cut(term.Rect{X: r.X, Y: startY, W: 1, H: endY - startY + 1})
+	}
+	if sides.HasRight() && x1 > r.X {
+		cut(term.Rect{X: x1, Y: startY, W: 1, H: endY - startY + 1})
 	}
 }
 
@@ -311,7 +331,10 @@ func paintLayerSurface(n *Node, buf *term.Buffer, res *PaintResult, isRoot bool,
 	if n == nil || n.Rect.Empty() {
 		return
 	}
-	if !isRoot && paintExtent(n).Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 {
+	// Nothing of the layer lies inside the clip (a layer draws nothing outside its own rect
+	// and shadow): neither its surface nor the blit is needed. A z-index makes no difference
+	// to that - it orders a node among its siblings, it does not move it.
+	if !isRoot && paintExtent(n).Intersect(buf.Clip()).Empty() {
 		return
 	}
 
@@ -440,7 +463,11 @@ func paintNode(n *Node, buf *term.Buffer, res *PaintResult, skipLayer bool) {
 		paintLayerSurface(n, buf, res, false, style.NoColor)
 		return
 	}
-	if paintExtent(n).Intersect(buf.Clip()).Empty() && n.Style.ZIndex == 0 && !n.childOverflow {
+	// Entirely outside the clip, with no descendant drawing outside n: nothing to paint. This
+	// is what keeps an incremental paint proportional to its damage, so it must hold for every
+	// node - one with a z-index included (its canvas would otherwise be drawn again by every
+	// paint of any region of the screen).
+	if paintExtent(n).Intersect(buf.Clip()).Empty() && !n.childOverflow {
 		return
 	}
 
@@ -551,7 +578,7 @@ func paintText(n *Node, buf *term.Buffer) {
 			}
 		}
 		if hasGrad {
-			buf.DrawGradientText(x, y, cr.W, line, n.Style.GradientFrom, n.Style.GradientTo, style.NoColor, n.Style.Attrs)
+			buf.DrawGradientText(x, y, cr.W, line, n.Style.GradientFrom, n.Style.GradientTo, style.NoColor, n.Style.UnderlineColor, n.Style.Attrs, n.Style.LinkURL)
 		} else {
 			buf.DrawText(x, y, cr.W, line, fg, style.NoColor, n.Style.UnderlineColor, n.Style.Attrs, n.Style.LinkURL)
 		}
@@ -577,13 +604,8 @@ func paintText(n *Node, buf *term.Buffer) {
 		}
 	}
 
-	if n.Style.TextWrap == style.WrapNone || n.Style.TextWrap == style.WrapTruncate {
-		for _, raw := range strings.Split(text, "\n") {
-			if term.StringWidth(raw) > cr.W {
-				n.Truncated = true
-				break
-			}
-		}
+	if (n.Style.TextWrap == style.WrapNone || n.Style.TextWrap == style.WrapTruncate) && widestLine(text) > cr.W {
+		n.Truncated = true
 	}
 
 	lines := term.WrapText(text, cr.W, n.Style.TextWrap)
@@ -688,30 +710,59 @@ func paintChildren(parent *Node, buf *term.Buffer, res *PaintResult) {
 	if len(parent.Children) == 0 {
 		return
 	}
-	needsSort := false
-	for _, ch := range parent.Children {
-		if ch.Style.ZIndex != 0 || ch.Style.Position == style.PositionSticky {
-			needsSort = true
-			break
-		}
-	}
-	if !needsSort {
+	if !needsStackOrder(parent.Children) {
 		for _, ch := range parent.Children {
 			paintNode(ch, buf, res, false)
 		}
 		return
 	}
-	ordered := make([]*Node, len(parent.Children))
-	copy(ordered, parent.Children)
-	slices.SortStableFunc(ordered, compareStackOrder)
-	for _, ch := range ordered {
+	var backing [stackOrderInline]*Node
+	for _, ch := range stackOrdered(parent.Children, &backing) {
 		paintNode(ch, buf, res, false)
 	}
 }
 
+// needsStackOrder reports whether children are painted in an order other than tree order:
+// one of them has a z-index or is sticky.
+func needsStackOrder(children []*Node) bool {
+	for _, ch := range children {
+		if ch.Style.ZIndex != 0 || ch.Style.Position == style.PositionSticky {
+			return true
+		}
+	}
+	return false
+}
+
+// stackOrderInline is the number of children that are put into paint order without
+// allocating. Paint and hit-testing recurse, so the array lives once per level of the tree.
+const stackOrderInline = 16
+
+// stackOrdered returns children in paint order (compareStackOrder, ties in tree order) without
+// touching the child list itself. Up to stackOrderInline children are ordered in backing, an
+// array on the caller's stack, by insertion - stable, and with no closure or generic sort to
+// make the array escape; longer lists are copied to the heap and sorted there.
+func stackOrdered(children []*Node, backing *[stackOrderInline]*Node) []*Node {
+	if len(children) > len(backing) {
+		ordered := make([]*Node, len(children))
+		copy(ordered, children)
+		slices.SortStableFunc(ordered, compareStackOrder)
+		return ordered
+	}
+	ordered := backing[:len(children)]
+	for i, ch := range children {
+		j := i
+		for j > 0 && compareStackOrder(ordered[j-1], ch) > 0 {
+			ordered[j] = ordered[j-1]
+			j--
+		}
+		ordered[j] = ch
+	}
+	return ordered
+}
+
 func compareStackOrder(a, b *Node) int {
-	if a.Style.ZIndex != b.Style.ZIndex {
-		return a.Style.ZIndex - b.Style.ZIndex
+	if c := cmp.Compare(a.Style.ZIndex, b.Style.ZIndex); c != 0 {
+		return c
 	}
 	// Per CSS Positioned Layout, PositionSticky paints above non-positioned normal-flow siblings.
 	sa, sb := 0, 0

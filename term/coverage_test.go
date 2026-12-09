@@ -245,10 +245,10 @@ func TestBufferPrimitivesBordersTextAndImages(t *testing.T) {
 	if w2 := b.DrawText(0, 1, 1, "界", style.Default, style.NoColor, style.NoColor, 0, ""); w2 != 0 {
 		t.Fatalf("wide char in maxW=1 should consume 0 cols, got %d", w2)
 	}
-	if gw := b.DrawGradientText(0, 2, 0, "abc", style.RGB(255, 0, 0), style.RGB(0, 0, 255), style.NoColor, 0); gw != 0 {
+	if gw := b.DrawGradientText(0, 2, 0, "abc", style.RGB(255, 0, 0), style.RGB(0, 0, 255), style.NoColor, style.NoColor, 0, ""); gw != 0 {
 		t.Fatalf("expected maxW=0 gradient=0, got %d", gw)
 	}
-	gw := b.DrawGradientText(0, 2, 6, "e\u0301界XYZZ", style.RGB(255, 0, 0), style.RGB(0, 0, 255), style.NoColor, style.AttrBold)
+	gw := b.DrawGradientText(0, 2, 6, "e\u0301界XYZZ", style.RGB(255, 0, 0), style.RGB(0, 0, 255), style.NoColor, style.NoColor, style.AttrBold, "")
 	if gw != 6 {
 		t.Fatalf("expected gradient width=6, got %d", gw)
 	}

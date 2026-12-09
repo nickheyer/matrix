@@ -702,8 +702,17 @@ func passwordInputComponent(c *matrix.Ctx, p PasswordInputProps) matrix.Node {
 }
 
 // PinInputProps configures a segmented morphonic [PinInput] (e.g. OTP/2FA code entry).
+//
+// Like [Input], a PinInput is controlled - it shows Value, and typing only reports the new
+// code through OnChange - when Controlled is set, when Value is not empty, or when OnChange
+// is set without a DefaultValue. A controlled PinInput shows an empty Value as empty cells,
+// whatever was typed. Otherwise it keeps the code itself, starting from DefaultValue.
 type PinInputProps struct {
-	Value      string
+	Value string
+	// DefaultValue is the starting code of an uncontrolled PinInput.
+	DefaultValue string
+	// Controlled makes Value authoritative even when it is "" and OnChange is not set.
+	Controlled bool
 	Count      int
 	Groups     int
 	Separator  string
@@ -741,7 +750,13 @@ func pinInputComponent(c *matrix.Ctx, p PinInputProps) matrix.Node {
 	total := count * groups
 
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus && !p.Disabled})
-	valState, setValState := matrix.UseState(c, p.Value)
+	initVal := p.Value
+	if initVal == "" {
+		initVal = p.DefaultValue
+	}
+	// The same rule as Input: an empty Value is still the value of a controlled field.
+	isControlled := p.Controlled || p.Value != "" || (p.OnChange != nil && p.DefaultValue == "")
+	valState, setValState := matrix.UseState(c, initVal)
 	prevProp := matrix.UseRef(c, p.Value)
 	if p.Value != prevProp.Current {
 		prevProp.Current = p.Value
@@ -749,7 +764,7 @@ func pinInputComponent(c *matrix.Ctx, p PinInputProps) matrix.Node {
 		setValState(p.Value)
 	}
 	curVal := valState
-	if p.Value != "" {
+	if isControlled {
 		curVal = p.Value
 	}
 
@@ -840,6 +855,11 @@ func pinInputComponent(c *matrix.Ctx, p PinInputProps) matrix.Node {
 			emit(next, activeIdx)
 		case ev.Key == term.KeyRune && !ev.Mod.Has(term.ModCtrl) && !ev.Mod.Has(term.ModAlt):
 			ev.StopPropagation()
+			// A control character or white space would sit invisibly in a cell and still
+			// count toward completing the code (pasted text skips them too).
+			if unicode.IsControl(ev.Rune) || unicode.IsSpace(ev.Rune) {
+				return
+			}
 			next := make([]rune, total)
 			copy(next, cells)
 			next[activeIdx] = ev.Rune
@@ -1071,11 +1091,17 @@ func numberStepComponent(c *matrix.Ctx, p NumberStepProps) matrix.Node {
 			TestID:        p.TestID,
 			Handlers: matrix.EventHandlers{
 				OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
+					// - + and = step on their own (Shift apart, which + needs on most layouts):
+					// with Ctrl, Alt or Super they are other keys, left to the application.
+					sign := rune(0)
+					if ev.Key == term.KeyRune && ev.Mod&^term.ModShift == 0 {
+						sign = ev.Rune
+					}
 					switch {
-					case ev.Key == term.KeyLeft || ev.Key == term.KeyDown || (ev.Key == term.KeyRune && ev.Rune == '-'):
+					case ev.Key == term.KeyLeft || ev.Key == term.KeyDown || sign == '-':
 						ev.StopPropagation()
 						applyDelta(-step)
-					case ev.Key == term.KeyRight || ev.Key == term.KeyUp || (ev.Key == term.KeyRune && (ev.Rune == '+' || ev.Rune == '=')):
+					case ev.Key == term.KeyRight || ev.Key == term.KeyUp || sign == '+' || sign == '=':
 						ev.StopPropagation()
 						applyDelta(step)
 					}
@@ -1113,13 +1139,18 @@ func numberStepComponent(c *matrix.Ctx, p NumberStepProps) matrix.Node {
 
 // SwitchProps configures a morphonic pill toggle [Switch].
 type SwitchProps struct {
-	Checked   bool
-	Label     string
-	Disabled  bool
-	ReadOnly  bool
-	Loading   bool
-	Color     ColorRole
-	Tinted    bool
+	Checked  bool
+	Label    string
+	Disabled bool
+	ReadOnly bool
+	Loading  bool
+	Color    ColorRole
+	// Tinted lays the rail on the tinted material, the page colour mixed 2% toward the
+	// switch's colour (Color, else the text colour), as a Tinted [Surface] is.
+	Tinted bool
+	// Elevation sets how deep the rail is carved, 1 to 3 (clamped to the shallow range). The
+	// rail is always carved: a negative elevation is the same depth as its positive (the
+	// reference draws the rail at -|elevation|). 0 is the default depth, 2.
 	Elevation int
 	FocusID   string
 	TestID    string
@@ -1162,9 +1193,10 @@ func switchComponent(c *matrix.Ctx, p SwitchProps) matrix.Node {
 
 	// Reference NeoSwitchButton: 1.8x the line height wide; four cells hold the 37.2:18 rail at
 	// every common cell aspect and still give the text fallback two knob positions.
+	depth := controlDepth(p.Elevation, switchDefaultDepth)
 	track := matrix.Canvas(
 		func(buf *term.Buffer, rect term.Rect) {
-			paintMorphSwitch(buf, rect, checkedState, focus.Focused, p.Disabled, p.Color, &th.Palette, th.Source, th.RenderMode)
+			paintMorphSwitch(buf, rect, checkedState, focus.Focused, p.Disabled, p.Color, depth, p.Tinted, &th.Palette, th.Source, th.RenderMode)
 		},
 		matrix.HostProps{
 			Style: style.Style{Width: style.Cells(4), Height: style.Cells(1), NoShrink: true},
@@ -1559,10 +1591,18 @@ type RangeProps struct {
 	Step      float64
 	Label     string
 	ShowValue *bool
-	Ticks     bool
-	Disabled  bool
-	ReadOnly  bool
-	Color     ColorRole
+	// Ticks marks every step along the track, where the handle stands at that step: faint
+	// dots beyond the value, dots in the range's colour up to it (reference NeoRange ticks).
+	// There are (Max-Min)/Step steps; one step or none draws no marks. In text mode a mark
+	// takes a cell (┝ ┿ ┥), and the marks are drawn only when each has a cell to itself with
+	// a plain one between.
+	Ticks    bool
+	Disabled bool
+	ReadOnly bool
+	Color    ColorRole
+	// Elevation sets how deep the track is carved, 1 to 3 (clamped to the shallow range). The
+	// track is always carved: a negative elevation is the same depth as its positive (the
+	// reference draws the track at -|elevation|). 0 is the default depth, 2.
 	Elevation int
 	Width     style.Dimension
 	FocusID   string
@@ -1629,10 +1669,17 @@ func rangeComponent(c *matrix.Ctx, p RangeProps) matrix.Node {
 	if wDim.IsAuto() {
 		wDim = style.Cells(24)
 	}
+	depth := controlDepth(p.Elevation, rangeDefaultDepth)
+	steps := 0
+	if p.Ticks {
+		// Reference: Math.round((max - min) / step) steps. Beyond a few thousand the marks
+		// are a solid band at any width, so the count stops there.
+		steps = int(min(math.Round((maxV-minV)/step), 4096))
+	}
 
 	trackCanvas := matrix.Canvas(
 		func(buf *term.Buffer, rect term.Rect) {
-			paintMorphRange(buf, rect, ratio, focus.Focused, accentOK, &th.Palette, th.Source, th.RenderMode)
+			paintMorphRange(buf, rect, ratio, focus.Focused, accentOK, depth, steps, &th.Palette, th.Source, th.RenderMode)
 		},
 		matrix.HostProps{
 			FocusID:   focus.ID,
@@ -1642,6 +1689,9 @@ func rangeComponent(c *matrix.Ctx, p RangeProps) matrix.Node {
 			Style:     style.Style{Width: wDim, Height: style.Cells(1), NoShrink: true},
 			Handlers: matrix.EventHandlers{
 				OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+					if ev.Button != term.MouseLeft {
+						return // the slider acts on the left mouse button only
+					}
 					ev.StopPropagation()
 					if p.Disabled || p.ReadOnly {
 						return
@@ -1790,14 +1840,36 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 	if hiIdx >= len(filtered) {
 		hiIdx = max(0, len(filtered)-1)
 	}
+	// The highlight rests on an option that can be chosen: a disabled one hands it to the
+	// nearest enabled option after it, else before it; a list with none has no highlight.
+	if hiIdx < len(filtered) && filtered[hiIdx].Disabled {
+		if i := selectEnabledFrom(filtered, hiIdx, 1); i >= 0 {
+			hiIdx = i
+		} else {
+			hiIdx = selectEnabledFrom(filtered, hiIdx, -1)
+		}
+	}
+	// moveHi steps the highlight to the next enabled option in direction dir, staying put
+	// when there is none.
+	moveHi := func(dir int) {
+		if i := selectEnabledFrom(filtered, hiIdx+dir, dir); i >= 0 {
+			setHiIdx(i)
+		}
+	}
+
+	// closeMenu closes the list without choosing. The filter goes with it, so the list opens
+	// unfiltered the next time.
+	closeMenu := func() {
+		setOpen(false)
+		setQuery("")
+	}
 
 	choose := func(opt SelectOption) {
 		if opt.Disabled {
 			return
 		}
 		setValState(opt.Value)
-		setOpen(false)
-		setQuery("")
+		closeMenu()
 		if p.OnChange != nil {
 			p.OnChange(opt.Value)
 		}
@@ -1808,8 +1880,7 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 			return
 		}
 		setValState("")
-		setQuery("")
-		setOpen(false)
+		closeMenu()
 		if p.OnChange != nil {
 			p.OnChange("")
 		}
@@ -1822,17 +1893,13 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 		switch ev.Key {
 		case term.KeyEscape:
 			ev.StopPropagation()
-			setOpen(false)
+			closeMenu()
 		case term.KeyUp:
 			ev.StopPropagation()
-			if hiIdx > 0 {
-				setHiIdx(hiIdx - 1)
-			}
+			moveHi(-1)
 		case term.KeyDown:
 			ev.StopPropagation()
-			if hiIdx < len(filtered)-1 {
-				setHiIdx(hiIdx + 1)
-			}
+			moveHi(1)
 		case term.KeyEnter:
 			ev.StopPropagation()
 			if hiIdx >= 0 && hiIdx < len(filtered) {
@@ -1906,8 +1973,12 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
-					if !p.Disabled {
-						setOpen(!open)
+					switch {
+					case p.Disabled:
+					case open:
+						closeMenu()
+					default:
+						setOpen(true)
 					}
 				},
 				OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
@@ -2031,7 +2102,11 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 				TestID: testIDWithSuffix(p.TestID, "opt-"+o.Value),
 				Style:  style.Style{BG: rowBG, Height: style.Cells(1), Padding: style.PadXY(1, 0), Gap: 2, JustifyContent: style.JustifySpaceBetween, NoShrink: true},
 				Handlers: matrix.EventHandlers{
-					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) { setHiIdx(idx) },
+					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
+						if !o.Disabled {
+							setHiIdx(idx)
+						}
+					},
 					OnClick: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()
 						choose(o)
@@ -2062,13 +2137,24 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 			menuNodes: menuNodes,
 			filtered:  filtered,
 			hiIdx:     hiIdx,
-			setOpen:   setOpen,
-			setHiIdx:  setHiIdx,
+			close:     closeMenu,
+			move:      moveHi,
 			choose:    choose,
 		}),
 	)
 
 	return matrix.Fragment(base, portal)
+}
+
+// selectEnabledFrom returns the index of the first enabled option at or after i stepping by
+// dir (+1 or -1), or -1 when there is none.
+func selectEnabledFrom(opts []SelectOption, i, dir int) int {
+	for ; i >= 0 && i < len(opts); i += dir {
+		if !opts[i].Disabled {
+			return i
+		}
+	}
+	return -1
 }
 
 type selectOverlayProps struct {
@@ -2079,8 +2165,8 @@ type selectOverlayProps struct {
 	menuNodes []matrix.Node
 	filtered  []SelectOption
 	hiIdx     int
-	setOpen   func(bool)
-	setHiIdx  func(int)
+	close     func()    // closes the list without choosing
+	move      func(int) // steps the highlight to the next enabled option (+1) or the previous one (-1)
 	choose    func(SelectOption)
 }
 
@@ -2091,7 +2177,7 @@ func selectOverlayComponent(c *matrix.Ctx, sp selectOverlayProps) matrix.Node {
 		matrix.HostProps{
 			Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)},
 			Handlers: matrix.EventHandlers{
-				OnMouseDown: func(_ *matrix.SyntheticMouseEvent) { sp.setOpen(false) },
+				OnMouseDown: func(_ *matrix.SyntheticMouseEvent) { sp.close() },
 			},
 		},
 		Surface(
@@ -2115,28 +2201,24 @@ func selectOverlayComponent(c *matrix.Ctx, sp selectOverlayProps) matrix.Node {
 					// The wheel walks the highlight, which scrolls a long list.
 					OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()
-						switch {
-						case ev.Action == term.MouseWheelUp && sp.hiIdx > 0:
-							sp.setHiIdx(sp.hiIdx - 1)
-						case ev.Action == term.MouseWheelDown && sp.hiIdx < len(sp.filtered)-1:
-							sp.setHiIdx(sp.hiIdx + 1)
+						switch ev.Action {
+						case term.MouseWheelUp:
+							sp.move(-1)
+						case term.MouseWheelDown:
+							sp.move(1)
 						}
 					},
 					OnKeyDown: func(ev *matrix.SyntheticKeyEvent) {
 						switch ev.Key {
 						case term.KeyEscape:
 							ev.StopPropagation()
-							sp.setOpen(false)
+							sp.close()
 						case term.KeyUp:
 							ev.StopPropagation()
-							if sp.hiIdx > 0 {
-								sp.setHiIdx(sp.hiIdx - 1)
-							}
+							sp.move(-1)
 						case term.KeyDown:
 							ev.StopPropagation()
-							if sp.hiIdx < len(sp.filtered)-1 {
-								sp.setHiIdx(sp.hiIdx + 1)
-							}
+							sp.move(1)
 						case term.KeyEnter:
 							ev.StopPropagation()
 							if sp.hiIdx >= 0 && sp.hiIdx < len(sp.filtered) {

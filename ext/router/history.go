@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nickheyer/matrix"
 )
@@ -233,11 +234,10 @@ type History struct {
 	onBlocked   func(reason string, to Location)
 	focusReader func() string
 
-	routerToken      uint64
-	routerMatcher    *Matcher
-	routerOnNavigate func(from, to Location)
-	routerOnBlocked  func(reason string, to Location)
-	routerFocusRead  func() string
+	// The Router component bound to this history (routerToken names it), and what it
+	// currently contributes: see routerBinding.
+	routerToken uint64
+	router      *routerBinding
 
 	subsMu sync.Mutex
 	subs   map[uint64]func()
@@ -332,9 +332,10 @@ func (h *History) Go(delta int) bool {
 		return false
 	}
 	action := NavGo
-	if delta == -1 {
+	switch delta {
+	case -1:
 		action = NavBack
-	} else if delta == 1 {
+	case 1:
 		action = NavForward
 	}
 
@@ -620,14 +621,38 @@ func (h *History) storeSnapshot() historyStoreState {
 	}
 }
 
-func (h *History) bindRouter(token uint64, matcher *Matcher, onNav func(Location, Location), onBlk func(string, Location), focusRead func() string) {
+// routerState is what a mounted Router contributes to its History: the compiled routes
+// navigations are resolved against, the Router's callbacks and the reader of the focused
+// element (saved with a history entry, to restore focus on the way back).
+type routerState struct {
+	matcher    *Matcher
+	onNavigate func(from, to Location)
+	onBlocked  func(reason string, to Location)
+	focusRead  func() string
+}
+
+// routerBinding is the Router's standing connection to its History. The History is handed
+// the binding once, under its lock, when the Router mounts; from then on every render of the
+// Router publishes its current state through it with one atomic store. A navigation - on
+// whatever goroutine it runs - reads a state that one render published whole, and the Router
+// does not take the History's lock to render.
+type routerBinding struct {
+	state atomic.Pointer[routerState]
+}
+
+func (b *routerBinding) load() *routerState {
+	if b == nil {
+		return nil
+	}
+	return b.state.Load()
+}
+
+func (h *History) bindRouter(token uint64, binding *routerBinding) {
 	h.mu.Lock()
 	h.routerToken = token
-	h.routerMatcher = matcher
-	h.routerOnNavigate = onNav
-	h.routerOnBlocked = onBlk
-	h.routerFocusRead = focusRead
-	needSync := !h.initialSynced && matcher != nil
+	h.router = binding
+	st := binding.load()
+	needSync := !h.initialSynced && st != nil && st.matcher != nil
 	h.mu.Unlock()
 
 	// The Router binds while rendering and reads the resolved entry right after, but
@@ -641,24 +666,21 @@ func (h *History) unbindRouter(token uint64) {
 	h.mu.Lock()
 	if h.routerToken == token {
 		h.routerToken = 0
-		h.routerMatcher = nil
-		h.routerOnNavigate = nil
-		h.routerOnBlocked = nil
-		h.routerFocusRead = nil
+		h.router = nil
 	}
 	h.mu.Unlock()
 }
 
 func (h *History) activeMatcherLocked() *Matcher {
-	if h.routerMatcher != nil {
-		return h.routerMatcher
+	if st := h.router.load(); st != nil && st.matcher != nil {
+		return st.matcher
 	}
 	return h.matcher
 }
 
 func (h *History) activeFocusReaderLocked() func() string {
-	if h.routerFocusRead != nil {
-		return h.routerFocusRead
+	if st := h.router.load(); st != nil && st.focusRead != nil {
+		return st.focusRead
 	}
 	return h.focusReader
 }
@@ -668,8 +690,8 @@ func (h *History) navigateCallbacksLocked() []func(Location, Location) {
 	if h.onNavigate != nil {
 		out = append(out, h.onNavigate)
 	}
-	if h.routerOnNavigate != nil {
-		out = append(out, h.routerOnNavigate)
+	if st := h.router.load(); st != nil && st.onNavigate != nil {
+		out = append(out, st.onNavigate)
 	}
 	return out
 }
@@ -679,8 +701,8 @@ func (h *History) blockedCallbacksLocked() []func(string, Location) {
 	if h.onBlocked != nil {
 		out = append(out, h.onBlocked)
 	}
-	if h.routerOnBlocked != nil {
-		out = append(out, h.routerOnBlocked)
+	if st := h.router.load(); st != nil && st.onBlocked != nil {
+		out = append(out, st.onBlocked)
 	}
 	return out
 }
@@ -918,7 +940,7 @@ func (h *History) evaluateTransition(action NavAction, from, target Location, ma
 	if matcher == nil {
 		return cur, "", false, "", false
 	}
-	fromMatches, _ := matcher.Match(from.Path)
+	fromMatches, _ := matcher.matchCompiled(from.Path)
 	return resolveNavigation(action, from, fromMatches, cur, matcher)
 }
 
@@ -935,7 +957,11 @@ const redirectLimitReason = "router: redirect limit exceeded"
 // Any redirect (from BeforeLeave, a Guard or Route.Redirect) changes the destination and starts
 // the next round, so a redirect can never carry the navigation out of a route whose BeforeLeave
 // was not consulted. At most maxRedirects redirects are followed.
-func resolveNavigation(action NavAction, from Location, fromMatches []Match, cur Location, matcher *Matcher) (finalLoc Location, title string, redirected bool, blockedReason string, blocked bool) {
+func resolveNavigation(action NavAction, from Location, fromCompiled []compiledMatch, cur Location, matcher *Matcher) (finalLoc Location, title string, redirected bool, blockedReason string, blocked bool) {
+	fromMatches := make([]Match, len(fromCompiled))
+	for i, cm := range fromCompiled {
+		fromMatches[i] = cm.match
+	}
 	asked := make([]bool, len(fromMatches))
 	hops := 0
 	// follow moves the destination to `to` resolved against base, keeping the entry key.
@@ -952,7 +978,11 @@ func resolveNavigation(action NavAction, from Location, fromMatches []Match, cur
 	}
 
 	for {
-		toMatches, _ := matcher.Match(cur.Path)
+		toCompiled, _ := matcher.matchCompiled(cur.Path)
+		toMatches := make([]Match, len(toCompiled))
+		for i, cm := range toCompiled {
+			toMatches[i] = cm.match
+		}
 
 		leftByRedirect := false
 		for i := len(fromMatches) - 1; i >= 0 && !leftByRedirect; i-- {
@@ -960,8 +990,11 @@ func resolveNavigation(action NavAction, from Location, fromMatches []Match, cur
 			if asked[i] || fm.Route.BeforeLeave == nil {
 				continue
 			}
-			// Routes that stay matched at the same place are not being left.
-			if i < len(toMatches) && toMatches[i].Pattern == fm.Pattern && toMatches[i].Path == fm.Path {
+			// Routes that stay matched at the same place are not being left. The route is told
+			// by its key, not by its pattern: sibling routes can have the same pattern (two
+			// layouts at "/", each with its own children), and going from one to the other
+			// leaves the first.
+			if i < len(toCompiled) && toCompiled[i].node.routeKey == fromCompiled[i].node.routeKey && toMatches[i].Path == fm.Path {
 				continue
 			}
 			asked[i] = true

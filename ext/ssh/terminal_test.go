@@ -183,8 +183,8 @@ func TestSSHTerminalPTYEnvAndCapabilities(t *testing.T) {
 		t.Fatal("expected oversized pty-req payload to parse cleanly")
 	}
 	w, h, _ = st.Size()
-	if w != maxTermCols || h != maxTermRows || w*h > maxTermCells {
-		t.Fatalf("expected clamped pty-req dims <= %dx%d (%d cells), got %dx%d", maxTermCols, maxTermRows, maxTermCells, w, h)
+	if w != maxTermCols || h != maxTermRows {
+		t.Fatalf("expected clamped pty-req dims <= %dx%d, got %dx%d", maxTermCols, maxTermRows, w, h)
 	}
 
 	winHuge := ssh.Marshal(&windowChangeMsg{
@@ -197,7 +197,7 @@ func TestSSHTerminalPTYEnvAndCapabilities(t *testing.T) {
 		t.Fatal("expected oversized window-change payload to parse cleanly")
 	}
 	w, h, _ = st.Size()
-	if w != maxTermCols || h != maxTermRows || w*h > maxTermCells {
+	if w != maxTermCols || h != maxTermRows {
 		t.Fatalf("expected clamped window-change dims <= %dx%d, got %dx%d", maxTermCols, maxTermRows, w, h)
 	}
 	if st.Capabilities().CellWidthPx != 16 || st.Capabilities().CellHeightPx != 32 {

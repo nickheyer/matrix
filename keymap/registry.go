@@ -215,6 +215,20 @@ func (r *Registry) With(bindings ...Binding) (*Registry, error) {
 	return out, nil
 }
 
+// focusSensitive reports whether which bindings are active can depend on the focused element:
+// some binding has a Scope, or a When predicate (which is given the focus to decide by).
+func (r *Registry) focusSensitive() bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.entries {
+		if b := &r.entries[i].binding; b.Scope != "" || b.When != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Bindings returns a shallow copy of all registered bindings in declaration order.
 func (r *Registry) Bindings() []Binding {
 	if r == nil {

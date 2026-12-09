@@ -139,14 +139,14 @@ func TestSelectPopupClosesWhenFocusLeaves(t *testing.T) {
 	}
 	defer h.Close()
 	h.ClickTestID("sel")
-	if h.FindByTestID("select-popup") == nil {
+	if h.FindByTestID("sel-select-popup") == nil {
 		t.Fatal("popup did not open")
 	}
 	h.Press(term.KeyTab)
 	if focus := h.Engine().ActiveFocusID(); focus != "next" {
 		t.Fatalf("Tab moved focus to %q, want %q", focus, "next")
 	}
-	if h.FindByTestID("select-popup") != nil {
+	if h.FindByTestID("sel-select-popup") != nil {
 		t.Fatalf("focus moved to the next field but the Select popup is still open:\n%s", h.ScreenText())
 	}
 }

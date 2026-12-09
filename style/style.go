@@ -353,8 +353,8 @@ type Style struct {
 	AlignSelf      AlignItems // 0 (AlignStretch) inherits parent unless explicitly overridden via HasAlignSelf
 	HasAlignSelf   bool
 	FlexGrow       float64
-	FlexShrink     float64 // 0 defaults to 1 if FlexShrinkSet is false; use NoShrink: true to disable shrinking
-	NoShrink       bool
+	FlexShrink     float64 // Shrink factor; 0 (unset) means the CSS default of 1. Zero cannot be asked for here: set NoShrink instead
+	NoShrink       bool    // Never shrink below the flex base size (flex-shrink: 0); overrides FlexShrink
 	FlexBasis      Dimension
 	Gap            int
 	RowGap         int
@@ -489,6 +489,193 @@ func (s Style) Equal(o Style) bool {
 		s.TextAlign == o.TextAlign &&
 		s.TextWrap == o.TextWrap &&
 		s.LinkURL == o.LinkURL
+}
+
+// Merge returns s with every property that over sets laid over it: the way a widget combines
+// the style it would have by default (s) with the Style its caller passed (over). A property
+// is set when it differs from its zero value - a Dimension other than Auto, a Color other than
+// NoColor, a non-empty string or track list, a non-nil offset, true. So a caller can change
+// any default but cannot ask for a zero value in place of one (Overflow back to visible, Gap
+// back to 0, NoShrink off): a zero in over means "as the widget has it".
+//
+// Padding and Margin are each taken as a whole (all four edges), and AlignSelf and JustifySelf
+// together with the HasAlignSelf / HasJustifySelf that makes them count.
+func (s Style) Merge(over Style) Style {
+	if !over.Width.IsAuto() {
+		s.Width = over.Width
+	}
+	if !over.Height.IsAuto() {
+		s.Height = over.Height
+	}
+	if over.MinWidth != 0 {
+		s.MinWidth = over.MinWidth
+	}
+	if over.MaxWidth != 0 {
+		s.MaxWidth = over.MaxWidth
+	}
+	if over.MinHeight != 0 {
+		s.MinHeight = over.MinHeight
+	}
+	if over.MaxHeight != 0 {
+		s.MaxHeight = over.MaxHeight
+	}
+	if over.Display != 0 {
+		s.Display = over.Display
+	}
+	if over.FlexDirection != 0 {
+		s.FlexDirection = over.FlexDirection
+	}
+	if over.FlexWrap != 0 {
+		s.FlexWrap = over.FlexWrap
+	}
+	if over.JustifyContent != 0 {
+		s.JustifyContent = over.JustifyContent
+	}
+	if over.AlignItems != 0 {
+		s.AlignItems = over.AlignItems
+	}
+	if over.HasAlignSelf {
+		s.AlignSelf, s.HasAlignSelf = over.AlignSelf, true
+	}
+	if over.FlexGrow != 0 {
+		s.FlexGrow = over.FlexGrow
+	}
+	if over.FlexShrink != 0 {
+		s.FlexShrink = over.FlexShrink
+	}
+	if over.NoShrink {
+		s.NoShrink = true
+	}
+	if !over.FlexBasis.IsAuto() {
+		s.FlexBasis = over.FlexBasis
+	}
+	if over.Gap != 0 {
+		s.Gap = over.Gap
+	}
+	if over.RowGap != 0 {
+		s.RowGap = over.RowGap
+	}
+	if over.ColGap != 0 {
+		s.ColGap = over.ColGap
+	}
+	if len(over.GridTemplateColumns) > 0 {
+		s.GridTemplateColumns = over.GridTemplateColumns
+	}
+	if len(over.GridTemplateRows) > 0 {
+		s.GridTemplateRows = over.GridTemplateRows
+	}
+	if over.GridAutoColumns != (GridTrack{}) {
+		s.GridAutoColumns = over.GridAutoColumns
+	}
+	if over.GridAutoRows != (GridTrack{}) {
+		s.GridAutoRows = over.GridAutoRows
+	}
+	if over.GridAutoFlow != 0 {
+		s.GridAutoFlow = over.GridAutoFlow
+	}
+	if over.GridColumn != 0 {
+		s.GridColumn = over.GridColumn
+	}
+	if over.GridRow != 0 {
+		s.GridRow = over.GridRow
+	}
+	if over.ColSpan != 0 {
+		s.ColSpan = over.ColSpan
+	}
+	if over.RowSpan != 0 {
+		s.RowSpan = over.RowSpan
+	}
+	if over.JustifyItems != 0 {
+		s.JustifyItems = over.JustifyItems
+	}
+	if over.HasJustifySelf {
+		s.JustifySelf, s.HasJustifySelf = over.JustifySelf, true
+	}
+	if over.Padding != (Edges{}) {
+		s.Padding = over.Padding
+	}
+	if over.Margin != (Edges{}) {
+		s.Margin = over.Margin
+	}
+	if over.Position != 0 {
+		s.Position = over.Position
+	}
+	if over.Top != nil {
+		s.Top = over.Top
+	}
+	if over.Right != nil {
+		s.Right = over.Right
+	}
+	if over.Bottom != nil {
+		s.Bottom = over.Bottom
+	}
+	if over.Left != nil {
+		s.Left = over.Left
+	}
+	if over.ZIndex != 0 {
+		s.ZIndex = over.ZIndex
+	}
+	if over.Overflow != 0 {
+		s.Overflow = over.Overflow
+	}
+	if over.PointerEvents != 0 {
+		s.PointerEvents = over.PointerEvents
+	}
+	if over.MouseShape != 0 {
+		s.MouseShape = over.MouseShape
+	}
+	if over.Layer {
+		s.Layer = true
+	}
+	if over.Border != 0 {
+		s.Border = over.Border
+	}
+	if over.BorderSides != 0 {
+		s.BorderSides = over.BorderSides
+	}
+	if over.BorderColor.IsSet() {
+		s.BorderColor = over.BorderColor
+	}
+	if over.BorderTitle != "" {
+		s.BorderTitle = over.BorderTitle
+	}
+	if over.BorderTitleAlign != 0 {
+		s.BorderTitleAlign = over.BorderTitleAlign
+	}
+	if over.FG.IsSet() {
+		s.FG = over.FG
+	}
+	if over.BG.IsSet() {
+		s.BG = over.BG
+	}
+	if over.Attrs != 0 {
+		s.Attrs = over.Attrs
+	}
+	if over.UnderlineColor.IsSet() {
+		s.UnderlineColor = over.UnderlineColor
+	}
+	if over.GradientFrom.IsSet() {
+		s.GradientFrom = over.GradientFrom
+	}
+	if over.GradientTo.IsSet() {
+		s.GradientTo = over.GradientTo
+	}
+	if over.Shadow {
+		s.Shadow = true
+	}
+	if over.ShadowColor.IsSet() {
+		s.ShadowColor = over.ShadowColor
+	}
+	if over.TextAlign != 0 {
+		s.TextAlign = over.TextAlign
+	}
+	if over.TextWrap != 0 {
+		s.TextWrap = over.TextWrap
+	}
+	if over.LinkURL != "" {
+		s.LinkURL = over.LinkURL
+	}
+	return s
 }
 
 // EffectiveShrink returns the effective flex-shrink factor (CSS default is 1.0 unless NoShrink is set).

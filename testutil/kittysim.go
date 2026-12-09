@@ -445,10 +445,10 @@ func (s *KittySim) Feed(raw string) {
 				s.applyGraphics(body[1:])
 			}
 		case ']', 'P':
-			if raw[i+1] == 'P' {
+			rest := raw[i+2:]
+			if raw[i+1] == 'P' && isSixelDCS(rest) {
 				s.Stats.SixelImages++
 			}
-			rest := raw[i+2:]
 			st := strings.Index(rest, "\x1b\\")
 			bel := -1
 			if raw[i+1] == ']' {
@@ -470,6 +470,21 @@ func (s *KittySim) Feed(raw string) {
 		// Outside synchronized output every Feed call is one frame.
 		s.closeFrame(!s.feedSync)
 	}
+}
+
+// isSixelDCS reports whether a device control string (what follows ESC P) is a Sixel image:
+// numeric parameters, then the introducer q - "0;1;0q...". Other control strings travel as DCS
+// too and are not images: a DECRQSS request ("$q..."), an XTGETTCAP query ("+q..."), tmux
+// passthrough ("tmux;..."), the legacy synchronized-update marks ("=1s", "=2s").
+func isSixelDCS(body string) bool {
+	for i := 0; i < len(body); i++ {
+		switch c := body[i]; {
+		case c >= '0' && c <= '9', c == ';':
+		default:
+			return c == 'q'
+		}
+	}
+	return false
 }
 
 func (s *KittySim) applyCSI(params string, final byte) {

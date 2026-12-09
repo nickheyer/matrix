@@ -259,7 +259,7 @@ func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
 		setHeavy(500)
 	})
 	yieldedOnce := false
-	rec.ShouldYield = func() bool {
+	rec.SetShouldYield(func() bool {
 		if !yieldedOnce {
 			yieldedOnce = true
 			// Simulate urgent SyncLane user keypress arriving mid-transition!
@@ -269,7 +269,7 @@ func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
 			return true
 		}
 		return false
-	}
+	})
 
 	committed, more := rec.PerformWork(50 * time.Millisecond)
 	if committed || !more {
@@ -277,7 +277,7 @@ func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
 	}
 
 	// Next PerformWork MUST immediately pick SyncLane and commit "urgent:keypress!" BEFORE finishing heavy 500!
-	rec.ShouldYield = nil
+	rec.SetShouldYield(nil)
 	committed2, more2 := rec.PerformWork(50 * time.Millisecond)
 	if !committed2 {
 		t.Fatalf("expected SyncLane urgent update to commit immediately")

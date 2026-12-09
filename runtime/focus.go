@@ -109,8 +109,10 @@ func (fm *FocusManager) Unregister(id string) {
 	changed := false
 	if fm.activeID == id {
 		if len(fm.order) > 0 {
+			// idx is -1 when id was never registered (focus was handed to it with SetFocus,
+			// or it is unregistered a second time after focus came back to it).
 			nextIdx := idx
-			if nextIdx >= len(fm.order) {
+			if nextIdx < 0 || nextIdx >= len(fm.order) {
 				nextIdx = 0
 			}
 			fm.activeID = fm.order[nextIdx]
@@ -171,7 +173,7 @@ func (fm *FocusManager) repair(root *layout.Node, portals []*layout.Node) {
 	if exists || findFocusedNode(root, portals, id) != nil {
 		return
 	}
-	candidates := collectFocusableIDs(root, portals)
+	candidates, trapped := collectFocusableIDs(root, portals)
 	fm.mu.Lock()
 	if fm.activeID != id {
 		fm.mu.Unlock()
@@ -180,6 +182,9 @@ func (fm *FocusManager) repair(root *layout.Node, portals []*layout.Node) {
 	switch {
 	case len(candidates) > 0:
 		fm.activeID = candidates[0]
+	case trapped:
+		// A focus trap with nothing to focus holds focus on nothing; it does not let it out.
+		fm.activeID = ""
 	case len(fm.order) > 0:
 		fm.activeID = fm.order[0]
 	default:
@@ -189,11 +194,14 @@ func (fm *FocusManager) repair(root *layout.Node, portals []*layout.Node) {
 	fm.notify()
 }
 
-// Cycle advances focus forward (delta=+1) or backward (delta=-1), respecting active Portal FocusTraps.
+// Cycle advances focus forward (delta=+1) or backward (delta=-1) in Tab order: elements with a
+// positive FocusTabIndex first, in ascending order, then the rest in tree order; elements with
+// a negative FocusTabIndex are skipped. The cycle stays inside the active FocusTrap (see
+// focusScope) - if that trap holds nothing to focus, focus does not move at all.
 func (fm *FocusManager) Cycle(root *layout.Node, portals []*layout.Node, delta int) {
-	candidates := collectFocusableIDs(root, portals)
+	candidates, trapped := collectFocusableIDs(root, portals)
 	fm.mu.Lock()
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && !trapped {
 		candidates = fm.order
 	}
 	if len(candidates) == 0 {
@@ -219,7 +227,7 @@ func (fm *FocusManager) Cycle(root *layout.Node, portals []*layout.Node, delta i
 }
 
 // MoveSpatial moves keyboard focus geometrically in dir (Up, Down, Left, Right) using
-// visible host node bounding Rects, respecting active Portal FocusTraps.
+// visible host node bounding Rects, staying inside the active FocusTrap (see focusScope).
 // Returns true if focus moved to a different focusable node.
 func (fm *FocusManager) MoveSpatial(root *layout.Node, portals []*layout.Node, dir fiber.FocusDirection) bool {
 	nodes := collectFocusableNodes(root, portals)
@@ -364,21 +372,55 @@ func sortedPortals(portals []*layout.Node) []*layout.Node {
 	return ordered
 }
 
-func collectFocusableNodes(root *layout.Node, portals []*layout.Node) []*layout.Node {
+// focusScope returns the subtrees keyboard focus may move within, and whether a focus trap
+// confines it to them.
+//
+// A trap is a Portal with PortalProps.FocusTrap or any host element with HostProps.FocusTrap.
+// The active trap is the topmost one: portals are searched from the highest ZIndex down, then
+// the main tree, and within one tree the last trap in tree order wins, a nested trap before
+// the one around it. While a trap is active nothing outside it is a candidate - not even when
+// the trap itself contains nothing focusable: a modal without controls still must not let Tab
+// reach the page behind it.
+func focusScope(root *layout.Node, portals []*layout.Node) (scope []*layout.Node, trapped bool) {
 	ordered := sortedPortals(portals)
 	for i := len(ordered) - 1; i >= 0; i-- {
-		if ordered[i] != nil && ordered[i].FocusTrap {
-			var trapped []*layout.Node
-			walkFocusableNodes(ordered[i], &trapped)
-			if len(trapped) > 0 {
-				return trapped
-			}
+		if trap := lastFocusTrap(ordered[i]); trap != nil {
+			return []*layout.Node{trap}, true
 		}
 	}
+	if trap := lastFocusTrap(root); trap != nil {
+		return []*layout.Node{trap}, true
+	}
+	scope = make([]*layout.Node, 0, len(ordered)+1)
+	scope = append(scope, root)
+	scope = append(scope, ordered...)
+	return scope, false
+}
+
+// lastFocusTrap returns the last FocusTrap node of the subtree in tree order, preferring a
+// nested trap to the one that contains it.
+func lastFocusTrap(n *layout.Node) *layout.Node {
+	if n == nil {
+		return nil
+	}
+	for i := len(n.Children) - 1; i >= 0; i-- {
+		if trap := lastFocusTrap(n.Children[i]); trap != nil {
+			return trap
+		}
+	}
+	if n.FocusTrap {
+		return n
+	}
+	return nil
+}
+
+// collectFocusableNodes returns the visible focusable nodes of the active focus scope in tree
+// order (spatial navigation; FocusTabIndex only orders the Tab cycle).
+func collectFocusableNodes(root *layout.Node, portals []*layout.Node) []*layout.Node {
+	scope, _ := focusScope(root, portals)
 	var out []*layout.Node
-	walkFocusableNodes(root, &out)
-	for _, p := range ordered {
-		walkFocusableNodes(p, &out)
+	for _, n := range scope {
+		walkFocusableNodes(n, &out)
 	}
 	return out
 }
@@ -395,35 +437,53 @@ func walkFocusableNodes(n *layout.Node, out *[]*layout.Node) {
 	}
 }
 
-func collectFocusableIDs(root *layout.Node, portals []*layout.Node) []string {
-	ordered := sortedPortals(portals)
-	// If any portal has FocusTrap enabled, restrict Tab cycle strictly to the topmost trapped portal!
-	for i := len(ordered) - 1; i >= 0; i-- {
-		if ordered[i] != nil && ordered[i].FocusTrap {
-			var trapped []string
-			walkFocusables(ordered[i], &trapped)
-			if len(trapped) > 0 {
-				return trapped
-			}
+// collectFocusableIDs returns the focus IDs of the active focus scope in Tab order, and
+// whether a focus trap confines focus to them.
+func collectFocusableIDs(root *layout.Node, portals []*layout.Node) (ids []string, trapped bool) {
+	scope, trapped := focusScope(root, portals)
+	var stops []tabStop
+	for _, n := range scope {
+		walkTabStops(n, &stops)
+	}
+	if len(stops) == 0 {
+		return nil, trapped
+	}
+	// Positive tab indexes come first, in ascending order; everything else keeps tree order.
+	slices.SortStableFunc(stops, func(a, b tabStop) int {
+		switch {
+		case a.index > 0 && b.index > 0:
+			return cmp.Compare(a.index, b.index)
+		case a.index > 0:
+			return -1
+		case b.index > 0:
+			return 1
 		}
+		return 0
+	})
+	ids = make([]string, len(stops))
+	for i, st := range stops {
+		ids[i] = st.id
 	}
-	var ids []string
-	walkFocusables(root, &ids)
-	for _, p := range ordered {
-		walkFocusables(p, &ids)
-	}
-	return ids
+	return ids, trapped
 }
 
-func walkFocusables(n *layout.Node, out *[]string) {
+type tabStop struct {
+	id    string
+	index int
+}
+
+// walkTabStops collects the elements Tab stops at: focusable, and not taken out of the Tab
+// order by a negative FocusTabIndex (such an element still takes focus from a click, SetFocus
+// or spatial navigation).
+func walkTabStops(n *layout.Node, out *[]tabStop) {
 	if n == nil {
 		return
 	}
-	if n.Focusable && n.FocusID != "" {
-		*out = append(*out, n.FocusID)
+	if n.Focusable && n.FocusID != "" && n.FocusTabIndex >= 0 {
+		*out = append(*out, tabStop{id: n.FocusID, index: n.FocusTabIndex})
 	}
 	for _, ch := range n.Children {
-		walkFocusables(ch, out)
+		walkTabStops(ch, out)
 	}
 }
 

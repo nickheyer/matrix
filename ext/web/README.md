@@ -70,6 +70,16 @@ func main() {
 }
 ```
 
+## Demo
+
+[`cmd/web-demo`](cmd/web-demo) is a small multi-user lobby: it greets `?user=`, shows the live window size, follows the browser's light/dark preference, sets the tab title, copies an invite link to the clipboard, and lists everyone online. Open it in two tabs.
+
+```bash
+cd ext/web
+go run ./cmd/web-demo                # http://localhost:8080/?user=alice
+go run ./cmd/web-demo -addr :8080    # serve your network
+```
+
 ## Verification
 
 ```bash

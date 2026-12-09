@@ -547,16 +547,20 @@ func (l Layout) RestoreMaximize() Layout {
 
 // ToggleMaximize toggles maximized mode for paneID (or the active pane when paneID is empty).
 func (l Layout) ToggleMaximize(paneID string) Layout {
+	// Decided on the normalized layout: a layout put together by hand or read from storage
+	// may name no active pane (Normalize picks one) or a maximized pane that is not there
+	// any more (Normalize drops it), and the toggle acts on what such a layout means.
+	out := l.Normalize()
 	if paneID == "" {
-		paneID = l.ActivePaneID
+		paneID = out.ActivePaneID
 	}
 	if paneID == "" {
-		return l.Normalize()
+		return out
 	}
-	if l.MaximizedPaneID == paneID {
-		return l.RestoreMaximize()
+	if out.MaximizedPaneID == paneID {
+		return out.RestoreMaximize()
 	}
-	return l.MaximizePane(paneID)
+	return out.MaximizePane(paneID)
 }
 
 // CyclePane moves focus across visible pane groups and non-minimized floating windows by delta.

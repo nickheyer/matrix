@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"html/template"
 	"net"
 	"net/http"
@@ -88,7 +89,11 @@ type Config struct {
 	BaseOptions []matrix.Option
 	// OnSessionStart is invoked synchronously before the Matrix runtime starts.
 	OnSessionStart func(sess *Session)
-	// OnSessionEnd is invoked after the Matrix runtime exits for a session.
+	// OnSessionEnd is invoked after the Matrix runtime exits for a session, once the session's
+	// connection has been closed and it no longer counts in [Handler.ActiveSessions]. err is
+	// what the runtime returned, or describes the panic that crashed it (the browser is then
+	// sent a non-zero exit code, and the panic continues to the HTTP server once
+	// OnSessionEnd has returned).
 	OnSessionEnd func(sess *Session, err error)
 }
 
@@ -116,7 +121,7 @@ type Handler struct {
 	fn       HandlerFunc
 	cfg      Config
 	wsPath   string
-	pageTmpl *template.Template
+	pageHTML []byte // rendered once: it depends on nothing but the configuration
 	clientJS []byte
 	hosts    hostMatcher
 
@@ -180,6 +185,10 @@ func NewHandler(fn HandlerFunc, cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	var page bytes.Buffer
+	if err := pageTmpl.Execute(&page, pageTemplateData{PageTitle: cfg.PageTitle, WSPath: wsPath}); err != nil {
+		return nil, err
+	}
 	clientJS, err := embeddedAssets.ReadFile("assets/client.js")
 	if err != nil {
 		return nil, err
@@ -190,7 +199,7 @@ func NewHandler(fn HandlerFunc, cfg Config) (*Handler, error) {
 		fn:         fn,
 		cfg:        cfg,
 		wsPath:     wsPath,
-		pageTmpl:   pageTmpl,
+		pageHTML:   page.Bytes(),
 		clientJS:   clientJS,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
@@ -244,20 +253,11 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
-	var buf bytes.Buffer
-	err := h.pageTmpl.Execute(&buf, pageTemplateData{
-		PageTitle: h.cfg.PageTitle,
-		WSPath:    h.wsPath,
-	})
-	if err != nil {
-		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-		return
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(buf.Bytes())
+		_, _ = w.Write(h.pageHTML)
 	}
 }
 
@@ -290,12 +290,13 @@ func (h *Handler) tryAcquireSession() bool {
 	return true
 }
 
-func (h *Handler) releaseSession() {
+// endActive stops counting a session as active. Shutdown keeps waiting for it (h.wg) until
+// its OnSessionEnd has returned.
+func (h *Handler) endActive() {
 	h.mu.Lock()
 	h.activeCount--
 	h.mu.Unlock()
 	h.active.Add(-1)
-	h.wg.Done()
 }
 
 func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +304,15 @@ func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
-	defer h.releaseSession()
+	defer h.wg.Done()
+	counted := true
+	endActive := func() {
+		if counted {
+			counted = false
+			h.endActive()
+		}
+	}
+	defer endActive()
 
 	acceptOpts := &websocket.AcceptOptions{
 		InsecureSkipVerify: h.cfg.InsecureSkipOriginVerify,
@@ -325,10 +334,14 @@ func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.trackTerminal(wt)
-	defer func() {
+	// The session is over once its connection is closed: from then on it no longer counts as
+	// active, and only then does OnSessionEnd run.
+	endSession := func() {
 		_ = wt.Close()
 		h.untrackTerminal(wt)
-	}()
+		endActive()
+	}
+	defer endSession()
 
 	sess := &Session{
 		Request:    r,
@@ -350,24 +363,45 @@ func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
 		h.cfg.OnSessionStart(sess)
 	}
 
-	var runErr error
+	crash, runErr := h.runSession(sessionCtx, sess, wt, conn, root, sessionOpts)
+	if crash != nil {
+		_ = wt.SendExit(1, "session crashed")
+	}
+	endSession()
+	if h.cfg.OnSessionEnd != nil {
+		h.cfg.OnSessionEnd(sess, runErr)
+	}
+	if crash != nil {
+		panic(crash) // on to net/http, which recovers and logs it
+	}
+}
+
+// runSession runs the Matrix runtime of a session until it ends. A panic out of the runtime
+// (an error the application does not catch) ends the session as well: it is returned as crash,
+// together with an error describing it.
+func (h *Handler) runSession(ctx context.Context, sess *Session, wt *WebTerminal, conn *websocket.Conn,
+	root func(*matrix.Ctx) matrix.Node, sessionOpts []matrix.Option) (crash any, runErr error) {
 	defer func() {
-		if h.cfg.OnSessionEnd != nil {
-			h.cfg.OnSessionEnd(sess, runErr)
+		if p := recover(); p != nil {
+			crash = p
+			if err, ok := p.(error); ok {
+				runErr = fmt.Errorf("web: session crashed: %w", err)
+			} else {
+				runErr = fmt.Errorf("web: session crashed: %v", p)
+			}
 		}
 	}()
 
 	opts := h.buildEngineOptions(wt, sessionOpts)
 	eng, err := matrix.NewEngine(wrapSessionRoot(sess, root), opts)
 	if err != nil {
-		runErr = err
 		_ = wt.SendExit(1, err.Error())
-		return
+		return nil, err
 	}
 
-	var pingWG sync.WaitGroup
 	if h.cfg.PingInterval > 0 {
-		pingCtx, pingCancel := context.WithCancel(sessionCtx)
+		var pingWG sync.WaitGroup
+		pingCtx, pingCancel := context.WithCancel(ctx)
 		defer func() {
 			pingCancel()
 			pingWG.Wait()
@@ -394,7 +428,7 @@ func (h *Handler) serveWS(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	runErr = eng.RunContext(sessionCtx)
+	return nil, eng.RunContext(ctx)
 }
 
 func (h *Handler) buildEngineOptions(wt *WebTerminal, sessionOpts []matrix.Option) matrix.Options {

@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +31,7 @@ type RemoteFiberNode struct {
 	Key              string               `json:"key,omitempty"`
 	Hidden           bool                 `json:"hidden,omitempty"`
 	Strict           bool                 `json:"strict,omitempty"`
+	DevTools         bool                 `json:"devtools,omitempty"`
 	HookCount        int                  `json:"hook_count"`
 	Hooks            []fiber.HookSnapshot `json:"hooks,omitempty"`
 	RenderCount      uint64               `json:"renders"`
@@ -61,6 +66,7 @@ type rpcResponse struct {
 type RemoteServer struct {
 	eng      *runtime.Engine
 	sockPath string
+	sockInfo os.FileInfo // the socket file this server bound, to tell it from a successor's
 	ln       net.Listener
 	closeCh  chan struct{}
 	once     sync.Once
@@ -68,29 +74,62 @@ type RemoteServer struct {
 	mu       sync.Mutex
 	conns    map[net.Conn]struct{}
 	closed   bool
+	limits   remoteLimits // fixed once the server is made
+}
+
+// remoteLimits are the limits of a server. A DevTools socket has a handful of clients at most,
+// each asking a few times a second; anything far from that is a client that went wrong, and
+// must not be able to tie up the application it is attached to. A zero field is its default.
+type remoteLimits struct {
+	// maxConns is how many clients can be attached at once (default 16). Further ones are
+	// told so and hung up on.
+	maxConns int
+	// idleTimeout is how long a connection may go without a complete request before the
+	// server closes it (default 5 minutes; a client that was suspended or lost: without this,
+	// such clients would hold on to the connection limit for good). A client finds out with
+	// its next request and connects again.
+	idleTimeout time.Duration
+	// writeTimeout bounds the sending of one response (default 5 seconds). A client that asks
+	// but does not read would otherwise block its handler as soon as the socket buffer is full.
+	writeTimeout time.Duration
+}
+
+func (l remoteLimits) withDefaults() remoteLimits {
+	if l.maxConns <= 0 {
+		l.maxConns = 16
+	}
+	if l.idleTimeout <= 0 {
+		l.idleTimeout = 5 * time.Minute
+	}
+	if l.writeTimeout <= 0 {
+		l.writeTimeout = 5 * time.Second
+	}
+	return l
 }
 
 // ServeUnix starts a Unix-domain-socket DevTools Pro server attached to eng.
 func ServeUnix(eng *runtime.Engine, sockPath string) (*RemoteServer, error) {
+	return serveUnix(eng, sockPath, remoteLimits{})
+}
+
+func serveUnix(eng *runtime.Engine, sockPath string, limits remoteLimits) (*RemoteServer, error) {
 	if eng == nil {
 		return nil, errors.New("devtools: nil engine")
 	}
 	if sockPath == "" {
 		return nil, errors.New("devtools: empty unix socket path")
 	}
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	ln, info, err := listenUnix(sockPath)
 	if err != nil {
-		if len(sockPath) >= 104 {
-			return nil, fmt.Errorf("devtools: listen unix %q (path length %d exceeds OS sun_path limit of 103 bytes; use a shorter path): %w", sockPath, len(sockPath), err)
-		}
-		return nil, fmt.Errorf("devtools: listen unix %q: %w", sockPath, err)
+		return nil, err
 	}
 	eng.SetCommitProfiling(true)
 
 	s := &RemoteServer{
 		eng:      eng,
 		sockPath: sockPath,
+		sockInfo: info,
+		limits:   limits.withDefaults(),
 		ln:       ln,
 		closeCh:  make(chan struct{}),
 		conns:    make(map[net.Conn]struct{}),
@@ -100,13 +139,131 @@ func ServeUnix(eng *runtime.Engine, sockPath string) (*RemoteServer, error) {
 	return s, nil
 }
 
+// listenUnix binds sockPath for a DevTools server and returns the listener together with the
+// identity of the socket file it made.
+//
+// A socket left at the path by an earlier server is replaced - also that of a server still
+// running: the application started last takes the path over (a launcher handing over to the
+// demo it started), and an attached DevTools follows it. Anything else at the path is not
+// ours to delete: a path that names a file or a directory is refused.
+//
+// The socket is only ever reachable with owner-only permissions (0600): what it serves is the
+// application's component tree and hook state. So that there is no moment in which it is
+// reachable with whatever the umask allows, it is bound inside a private directory, restricted
+// there, and then moved into place - which also replaces an old socket atomically. Where that
+// detour is not possible (Windows; a path so close to the sun_path limit that the temporary
+// name does not fit) the socket is bound in place and restricted right after.
+func listenUnix(sockPath string) (net.Listener, os.FileInfo, error) {
+	switch fi, err := os.Lstat(sockPath); {
+	case err == nil && fi.Mode()&fs.ModeSocket == 0:
+		return nil, nil, fmt.Errorf("devtools: %q exists and is not a socket; refusing to replace it", sockPath)
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return nil, nil, fmt.Errorf("devtools: stat %q: %w", sockPath, err)
+	}
+	// A socket address holds a path of limited length. Checked here, because moving a socket
+	// into place (below) would happily give it a name no client could then connect to.
+	if limit := sunPathMax(); len(sockPath) > limit {
+		return nil, nil, fmt.Errorf("devtools: listen unix %q: path length %d exceeds the OS sun_path limit of %d bytes; use a shorter path", sockPath, len(sockPath), limit)
+	}
+
+	ln, err := listenUnixPrivately(sockPath)
+	if err != nil {
+		ln, err = listenUnixInPlace(sockPath)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("devtools: listen unix %q: %w", sockPath, err)
+	}
+	// The path is removed by Close, and only while it still is this server's socket. (Left to
+	// the listener it would be unlinked whatever it has become - by now maybe the socket of
+	// the application that took the path over.)
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	info, err := os.Lstat(sockPath)
+	if err != nil {
+		_ = ln.Close()
+		return nil, nil, fmt.Errorf("devtools: stat %q: %w", sockPath, err)
+	}
+	return ln, info, nil
+}
+
+// sunPathMax is the longest socket path the OS takes: sun_path is 108 bytes on Linux and
+// Windows and 104 on the BSDs and macOS, one of them for the terminating NUL.
+func sunPathMax() int {
+	switch goruntime.GOOS {
+	case "linux", "android", "windows":
+		return 107
+	}
+	return 103
+}
+
+// listenUnixPrivately binds a socket in a directory only the owner can enter, restricts it to
+// the owner and moves it to sockPath.
+func listenUnixPrivately(sockPath string) (net.Listener, error) {
+	if goruntime.GOOS == "windows" {
+		return nil, errors.New("devtools: not available on windows")
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(sockPath), ".mdt-") // mode 0700
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	tmp := filepath.Join(dir, "s")
+	ln, err := net.Listen("unix", tmp)
+	if err != nil {
+		return nil, err
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	if err = os.Chmod(tmp, 0o600); err == nil {
+		err = os.Rename(tmp, sockPath)
+	}
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return ln, nil
+}
+
+// listenUnixInPlace binds sockPath itself (removing the old socket the caller found there)
+// and restricts the new one to the owner.
+func listenUnixInPlace(sockPath string) (net.Listener, error) {
+	if fi, err := os.Lstat(sockPath); err == nil && fi.Mode()&fs.ModeSocket != 0 {
+		if err := os.Remove(sockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, err
+	}
+	return ln, nil
+}
+
+// removeSocket removes the server's socket file - if the path still is that file. An
+// application that has since taken the path over keeps its socket.
+func (s *RemoteServer) removeSocket() {
+	if cur, err := os.Lstat(s.sockPath); err == nil && os.SameFile(cur, s.sockInfo) {
+		_ = os.Remove(s.sockPath)
+	}
+}
+
 // Addr returns the Unix socket path this server is listening on.
 func (s *RemoteServer) Addr() string {
 	return s.sockPath
 }
 
 // Close shuts down the Unix socket listener, closes all active client connections,
-// and removes the socket file.
+// and removes the socket file (unless another server has taken the path over since).
 func (s *RemoteServer) Close() error {
 	var err error
 	s.once.Do(func() {
@@ -119,7 +276,7 @@ func (s *RemoteServer) Close() error {
 		}
 		s.mu.Unlock()
 		s.wg.Wait()
-		_ = os.Remove(s.sockPath)
+		s.removeSocket()
 	})
 	return err
 }
@@ -142,6 +299,15 @@ func (s *RemoteServer) acceptLoop() {
 			_ = conn.Close()
 			return
 		}
+		if len(s.conns) >= s.limits.maxConns {
+			s.mu.Unlock()
+			// Told why, briefly, and hung up on - without a goroutine of its own, so that
+			// connecting in a loop costs the application nothing that adds up.
+			_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			_ = json.NewEncoder(conn).Encode(rpcResponse{OK: false, Error: errTooManyConns})
+			_ = conn.Close()
+			continue
+		}
 		s.conns[conn] = struct{}{}
 		s.mu.Unlock()
 
@@ -159,44 +325,83 @@ func (s *RemoteServer) acceptLoop() {
 	}
 }
 
+// failNotingReader notes the error a read failed with.
+type failNotingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (f *failNotingReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err != nil {
+		f.err = err
+	}
+	return n, err
+}
+
+// errTooManyConns is what a client beyond the connection limit is told.
+const errTooManyConns = "devtools: too many connections"
+
 func (s *RemoteServer) handleConn(conn net.Conn) {
-	sc := bufio.NewScanner(conn)
+	limits := s.limits.withDefaults()
+	in := &failNotingReader{r: conn}
+	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(conn)
-	for sc.Scan() {
-		var req rpcRequest
-		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
-			_ = enc.Encode(rpcResponse{OK: false, Error: err.Error()})
-			continue
+	// respond sends one response within the write timeout. A response that could not be sent
+	// whole leaves half of one in the stream: the connection is of no use after that.
+	respond := func(resp rpcResponse) bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(limits.writeTimeout))
+		return enc.Encode(resp) == nil
+	}
+	for {
+		// The next request has to arrive, complete, within the idle timeout.
+		_ = conn.SetReadDeadline(time.Now().Add(limits.idleTimeout))
+		if !sc.Scan() {
+			break
 		}
-		switch req.Cmd {
-		case "ping":
-			_ = enc.Encode(rpcResponse{OK: true})
-		case "snapshot":
-			snap := &RemoteSnapshot{
-				Metrics:       s.eng.MetricsSnapshot(),
-				Tree:          remoteFiberFromSnapshot(s.treeSnapshot()),
-				PaintFlashing: s.eng.PaintFlashing(),
-				WindowSize:    s.eng.WindowSize(),
+		if in.err != nil && in.err != io.EOF {
+			// What the scanner hands out after a failed read is the unfinished line it was
+			// left with (the idle deadline passed in the middle of a request): not a request.
+			break
+		}
+		var req rpcRequest
+		var resp rpcResponse
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+			resp = rpcResponse{OK: false, Error: err.Error()}
+		} else {
+			switch req.Cmd {
+			case "ping":
+				resp = rpcResponse{OK: true}
+			case "snapshot":
+				resp = rpcResponse{OK: true, Snapshot: &RemoteSnapshot{
+					Metrics:       s.eng.MetricsSnapshot(),
+					Tree:          remoteFiberFromSnapshot(s.treeSnapshot()),
+					PaintFlashing: s.eng.PaintFlashing(),
+					WindowSize:    s.eng.WindowSize(),
+				}}
+			case "set_paint_flashing":
+				s.eng.SetPaintFlashing(req.Enabled)
+				resp = rpcResponse{OK: true}
+			case "set_highlight":
+				s.eng.SetHighlightRect(req.Rect)
+				resp = rpcResponse{OK: true}
+			case "clear_highlight":
+				s.eng.SetHighlightRect(nil)
+				resp = rpcResponse{OK: true}
+			default:
+				resp = rpcResponse{OK: false, Error: "unknown cmd: " + req.Cmd}
 			}
-			_ = enc.Encode(rpcResponse{OK: true, Snapshot: snap})
-		case "set_paint_flashing":
-			s.eng.SetPaintFlashing(req.Enabled)
-			_ = enc.Encode(rpcResponse{OK: true})
-		case "set_highlight":
-			s.eng.SetHighlightRect(req.Rect)
-			_ = enc.Encode(rpcResponse{OK: true})
-		case "clear_highlight":
-			s.eng.SetHighlightRect(nil)
-			_ = enc.Encode(rpcResponse{OK: true})
-		default:
-			_ = enc.Encode(rpcResponse{OK: false, Error: "unknown cmd: " + req.Cmd})
+		}
+		if !respond(resp) {
+			return
 		}
 	}
 	// A request the scanner gave up on (longer than its 4 MiB limit) ends the connection; the
-	// client is told why instead of just being hung up on.
-	if err := sc.Err(); err != nil {
-		_ = enc.Encode(rpcResponse{OK: false, Error: err.Error()})
+	// client is told why instead of just being hung up on. (A connection that timed out idle
+	// has nobody waiting for an answer.)
+	if err := sc.Err(); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		respond(rpcResponse{OK: false, Error: err.Error()})
 	}
 }
 
@@ -224,9 +429,6 @@ func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
 	if s.HasBounds {
 		r := s.Bounds
 		rect = &r
-	} else if s.Rect != nil {
-		r := s.Rect.Rect
-		rect = &r
 	}
 	n := &RemoteFiberNode{
 		ID:               s.ID,
@@ -234,6 +436,7 @@ func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
 		Key:              s.Key,
 		Hidden:           s.Hidden,
 		Strict:           s.Strict,
+		DevTools:         s.DevTools,
 		HookCount:        s.HookCount,
 		Hooks:            s.Hooks,
 		RenderCount:      s.RenderCount,
@@ -259,6 +462,7 @@ func inspectFromRemote(r *RemoteFiberNode) *inspectNode {
 		Key:              r.Key,
 		Hidden:           r.Hidden,
 		Strict:           r.Strict,
+		DevTools:         r.DevTools,
 		HookCount:        r.HookCount,
 		Hooks:            r.Hooks,
 		RenderCount:      r.RenderCount,
@@ -406,25 +610,51 @@ type remoteSession struct {
 	owns     bool // The session dialed the client itself and closes it
 	sockPath string
 	closed   bool
-	hlSeq    atomic.Uint64 // Latest highlight request; older ones still queued are skipped
+	hlSeq    atomic.Uint64                                // Latest highlight request; older ones still queued are skipped
+	polling  sync.Mutex                                   // Held by the poll in progress: polls run one after the other
+	dial     func(sockPath string) (*RemoteClient, error) // ConnectUnix when nil (tests stand in for it)
 }
 
-// get returns the current client, dialing sockPath when there is none.
+// get returns the current client, dialing sockPath when there is none. The dial is made
+// without holding the session's lock: it can take as long as the dial timeout, and closing the
+// session (the UI goroutine, on unmount) or a command must not have to wait for it.
 func (s *remoteSession) get() (*RemoteClient, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, errRemoteBroken
 	}
 	if s.client != nil {
-		return s.client, nil
+		cl := s.client
+		s.mu.Unlock()
+		return cl, nil
 	}
-	if s.sockPath == "" {
+	path := s.sockPath
+	s.mu.Unlock()
+	if path == "" {
 		return nil, errors.New("no socket path")
 	}
-	cl, err := ConnectUnix(s.sockPath)
+
+	dial := s.dial
+	if dial == nil {
+		dial = ConnectUnix
+	}
+	cl, err := dial(path)
 	if err != nil {
 		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closed:
+		// Closed while the dial was under way: nobody is left to use or close the connection.
+		_ = cl.Close()
+		return nil, errRemoteBroken
+	case s.client != nil:
+		// Another goroutine connected in the meantime; one connection is enough.
+		_ = cl.Close()
+		return s.client, nil
 	}
 	s.client, s.owns = cl, true
 	return cl, nil
@@ -482,6 +712,12 @@ func remoteDevToolsComponent(c *matrix.Ctx, p remoteAppProps) matrix.Node {
 	connErr, setConnErr := matrix.UseState(c, "waiting for app...")
 
 	poll := func() {
+		// One poll at a time: the timer, the first poll after mounting and the one after a
+		// command can coincide, and a snapshot fetched earlier must not land after a later one.
+		// (They wait for each other rather than skip: whoever polls has, when it returns,
+		// published a snapshot at least as new as its call.)
+		sess.polling.Lock()
+		defer sess.polling.Unlock()
 		cl, err := sess.get()
 		if err != nil {
 			setConnErr("waiting for " + p.sockPath + "...")
@@ -517,7 +753,11 @@ func remoteDevToolsComponent(c *matrix.Ctx, p remoteAppProps) matrix.Node {
 
 	matrix.UseEffect(c, func() matrix.Cleanup {
 		sess.open()
-		poll()
+		// The first poll, like every other exchange with the target, runs off the UI
+		// goroutine: dialing and waiting for the first snapshot can each take seconds (a target
+		// stopped in a debugger accepts and never answers), and the window must come up and
+		// take input meanwhile.
+		background(poll)
 		return sess.close
 	}, matrix.OnMount)
 

@@ -23,10 +23,10 @@
 
 - **Complete Morphonic Component Suite:**
   - **Buttons (`buttons.go`):** `Button` (`Text`, `Flat`, `Raised`, `Filled`, `Solid`, `Toggle`, `Loading`, `Skeleton`, `Coalesce`, `Pulse`), `ButtonGroup`, `CloseButton`, `ArrowButton`, `SwitchButton`, `CheckboxButton`, `RadioButton`.
-  - **Cards & Badges (`cards.go`):** `Card`, `Divider` (flat hairline by default, recessed groove at negative elevations), `Pill`, `Badge` (8 anchor placements).
-  - **Inputs & Forms (`inputs.go`, `form.go`):** `Input`, `PasswordInput`, `PinInput`, `NumberStep`, `Switch`, `Checkbox` (with indeterminate), `Radio` / `RadioGroup`, `Range` (draggable slider), `Select` (Portal dropdown), `Form`, and `FieldSet`.
+  - **Cards & Badges (`cards.go`):** `Card`, `Divider` (flat hairline by default, recessed groove at negative elevations), `Pill`, `Badge` (8 anchor placements; `Rounded` shapes the pixel orb's corners).
+  - **Inputs & Forms (`inputs.go`, `form.go`):** `Input`, `PasswordInput`, `PinInput`, `NumberStep`, `Switch` (`Tinted`, carved `Elevation`), `Checkbox` (with indeterminate), `Radio` / `RadioGroup`, `Range` (draggable slider; step `Ticks`, carved `Elevation`), `Select` (Portal dropdown), `Form`, and `FieldSet`.
   - **Navigation & Workflows (`nav.go`, `collapse.go`, `stepper.go`):** `Tabs` / `TabPanel`, `Collapse` / `CollapseGroup` / `Accordion`, `Stepper`.
-  - **Feedback, Text & Overlays (`progress.go`, `loading.go`, `text.go`, `floating.go`, `icons.go`):** `Progress` / `ProgressBar`, `LoadingMatrix` (3x3 wave loader), `SkeletonText` / `SkeletonContainer`, `Typewriter`, `Mark`, `Ellipsis`, `Dialog` / `DialogConfirm`, `Drawer`, `NotificationProvider` / `UseNotifications` / `NotificationStack`, `Tooltip`, and `Menu`.
+  - **Feedback, Text & Overlays (`progress.go`, `loading.go`, `text.go`, `floating.go`, `icons.go`):** `Progress` / `ProgressBar` (carved or raised `Elevation`; `Track: false` for the bars alone), `LoadingMatrix` (3x3 wave loader), `SkeletonText` / `SkeletonContainer`, `Typewriter`, `Mark`, `Ellipsis`, `Dialog` / `DialogConfirm`, `Drawer`, `NotificationProvider` / `UseNotifications` / `NotificationStack`, `Tooltip`, and `Menu`.
 
 ## Running Tests & Demo
 

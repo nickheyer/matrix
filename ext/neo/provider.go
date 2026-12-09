@@ -58,6 +58,10 @@ var ThemeContext = matrix.NewContext("NeoTheme", defaultThemeHandle())
 var NeoContext = ThemeContext
 
 // ThemeProviderProps configures a [ThemeProvider] root or scoped theme island.
+//
+// SyncRuntimeTheme makes the palette (as [Palette.ToMatrixTheme]) the application's runtime
+// theme and keeps it so while the palette changes. It may be switched on and off while the
+// provider is mounted; switching it off leaves the runtime theme as it was last set.
 type ThemeProviderProps struct {
 	InitialMode        Mode
 	Mode               *Mode
@@ -245,13 +249,17 @@ func themeProviderComponent(c *matrix.Ctx, tp themeProviderComponentProps) matri
 		},
 	}
 
-	if p.SyncRuntimeTheme {
-		app := matrix.UseApp(c)
-		matrix.UseEffect(c, func() matrix.Cleanup {
+	// The hooks run on every render and SyncRuntimeTheme only decides what the effect does: the
+	// prop may change while the provider is mounted. The effect runs when sync is switched on
+	// and whenever the palette is rebuilt, so every palette change reaches the runtime.
+	app := matrix.UseApp(c)
+	syncTheme := p.SyncRuntimeTheme
+	matrix.UseEffect(c, func() matrix.Cleanup {
+		if syncTheme {
 			app.SetTheme(matTheme)
-			return nil
-		}, curMode, pal.BG, pal.FG, intensity)
-	}
+		}
+		return nil
+	}, syncTheme, live.Current.palette.builds)
 
 	rootStyle := p.Style
 	if rootStyle.Width.IsAuto() {
@@ -324,6 +332,8 @@ type themePaletteMemo struct {
 	valid bool
 	in    themePaletteInputs
 	pal   Palette
+	// builds counts the palettes built, a cheap stand-in for the palette as an effect dependency.
+	builds uint64
 }
 
 func (m *themePaletteMemo) resolve(in themePaletteInputs, opts PaletteOptions) (pal Palette, rebuilt bool) {
@@ -331,6 +341,7 @@ func (m *themePaletteMemo) resolve(in themePaletteInputs, opts PaletteOptions) (
 		m.in = in
 		m.pal = BuildPalette(opts)
 		m.valid = true
+		m.builds++
 		return m.pal, true
 	}
 	return m.pal, false

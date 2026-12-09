@@ -527,3 +527,36 @@ func TestOccludeProtocolImagesInRectFiltersByProtocol(t *testing.T) {
 		t.Fatalf("Kitty cut must split the Kitty placement too, have %d", len(b.Images))
 	}
 }
+
+// A placement whose visible part resolves to no pixels at all is neither registered as stored
+// nor placed: no command names an image the terminal was never sent.
+func TestKittyStoreSkipsPlacementsThatResolveToNothing(t *testing.T) {
+	k := &kittyStore{}
+	// Wider than the terminal accepts, so only the visible crop is uploaded - and that crop
+	// lies outside the pixels.
+	wide := NewPixelBuffer(kittyMaxImageDimension+1, 1)
+	bad := ImagePlacement{
+		ID: 5, Rect: Rect{X: 1, Y: 1, W: 4, H: 1}, Protocol: GraphicsKitty,
+		Pixels: wide, Hash: 0xBAD, Src: PixelRect{X: 2 * kittyMaxImageDimension, Y: 0, W: 8, H: 1},
+	}
+	good := NewPixelBuffer(4, 4)
+	fill(good, 255)
+	ok := ImagePlacement{ID: 6, Rect: Rect{X: 1, Y: 3, W: 2, H: 1}, Protocol: GraphicsKitty, Pixels: good, Hash: good.ContentHash()}
+
+	out, emitted := k.encode(nil, []ImagePlacement{bad}, DefaultKittyStoreBudget, time.Unix(0, 0), nil)
+	if len(out) != 0 || emitted {
+		t.Fatalf("a placement with nothing to show produced %d bytes (emitted=%v): %q", len(out), emitted, out)
+	}
+	if len(k.images) != 0 || len(k.slots) != 0 || k.bytes != 0 {
+		t.Fatalf("store recorded %d images, %d slots, %d bytes for it", len(k.images), len(k.slots), k.bytes)
+	}
+
+	// It does not get in the way of the placements around it.
+	out, emitted = k.encode(nil, []ImagePlacement{bad, ok}, DefaultKittyStoreBudget, time.Unix(1, 0), nil)
+	if !emitted || strings.Count(string(out), "\x1b_Ga=t,") != 1 || strings.Count(string(out), "\x1b_Ga=p,") != 1 {
+		t.Fatalf("expected exactly one upload and one put for the valid placement: %q", out)
+	}
+	if len(k.images) != 1 || len(k.slots) != 1 {
+		t.Fatalf("store holds %d images and %d slots, want 1 and 1", len(k.images), len(k.slots))
+	}
+}

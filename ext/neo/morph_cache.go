@@ -1,7 +1,6 @@
 package neo
 
 import (
-	"encoding/binary"
 	"hash/maphash"
 	"math"
 	"sync"
@@ -158,57 +157,78 @@ var (
 	paletteHashSeed2 = maphash.MakeSeed()
 )
 
-func putCanonicalFloat(buf []byte, off int, f float64) (int, bool) {
-	if math.IsNaN(f) {
-		return off, false
-	}
-	var bits uint64
-	if f != 0 {
-		bits = math.Float64bits(f)
-	}
-	binary.LittleEndian.PutUint64(buf[off:off+8], bits)
-	return off + 8, true
-}
-
-func putCanonicalColor(buf []byte, off int, c OKLCHColor) (int, bool) {
-	var ok bool
-	for _, f := range [4]float64{c.L, c.C, c.H, c.A} {
-		if off, ok = putCanonicalFloat(buf, off, f); !ok {
-			return off, false
-		}
-	}
-	return off, true
+// recentPaletteKeys remembers the keys of the last few palettes keyed. Every surface and
+// widget of a frame keys the same one or two palettes (the theme's, and its disabled-border
+// variant), and telling a palette apart with == costs a fraction of encoding and hashing it.
+// Palettes that are == always have the same key: the encoding writes -0 as +0 (the one
+// difference == does not see), and a palette holding a NaN is == to nothing, nor is it kept.
+var recentPaletteKeys struct {
+	mu   sync.RWMutex
+	pals [4]Palette
+	keys [4]paletteKey
+	used int // slots filled
+	next int // slot the next palette keyed takes
 }
 
 // paletteKeyOf returns the cache identity of *p, depending only on its field values at the
 // time of the call (with -0 normalized to +0 and any NaN component marked uncacheable).
 func paletteKeyOf(p *Palette) paletteKey {
-	var buf [230 * 8]byte
-	binary.LittleEndian.PutUint64(buf[0:8], uint64(p.Mode))
-	off := 8
-	var ok bool
-	if off, ok = putCanonicalFloat(buf[:], off, p.ShadowIntensity); !ok {
-		return paletteKey{nan: math.NaN()}
+	r := &recentPaletteKeys
+	r.mu.RLock()
+	for i := 0; i < r.used; i++ {
+		if r.pals[i] == *p {
+			k := r.keys[i]
+			r.mu.RUnlock()
+			return k
+		}
 	}
-	colors := [57]OKLCHColor{
-		p.BG, p.BGHover, p.BGTinted, p.BGTintedHover, p.BGSecondary, p.BGSecondaryHover, p.BGInset, p.Backdrop, p.BackdropFilled,
-		p.ShadowLight, p.ShadowDark,
-		p.FG, p.FGInverse, p.FGHighlight, p.FGSecondary, p.FGHover, p.FGDisabled, p.FGHighlightBG,
-		p.FGHighlightStrong, p.FGActive, p.FGHoverActive, p.FGSecondaryHover, p.FGSecondaryHighlight,
-		p.Border, p.BorderFocused, p.BorderHighlight, p.BorderDisabled,
-		p.GlassBG, p.GlassBGHover, p.GlassBGTinted, p.GlassBGTintedHover, p.GlassShadowLight, p.GlassShadowDark, p.GlassBorder, p.GlassBorderFlat, p.GlassBorderFlatHighlight, p.FilledBorder,
-		p.Primary, p.Primary50, p.Secondary, p.Error, p.Error50, p.Warning, p.Success, p.Success50, p.Default, p.Error75, p.ErrorHighlight, p.SuccessHighlight,
-		p.Close, p.CloseHover, p.CloseFocused, p.CloseBGHover, p.CloseBGFocused,
-		p.Skeleton, p.GlassSkeleton, p.Scrollbar,
+	r.mu.RUnlock()
+	k := encodePaletteKey(p)
+	if k.cacheable() {
+		r.mu.Lock()
+		r.pals[r.next], r.keys[r.next] = *p, k
+		r.next = (r.next + 1) % len(r.pals)
+		r.used = min(r.used+1, len(r.pals))
+		r.mu.Unlock()
 	}
-	for _, c := range colors {
-		if off, ok = putCanonicalColor(buf[:], off, c); !ok {
+	return k
+}
+
+// encodePaletteKey hashes the canonical encoding of *p's fields: one word per scalar, a
+// float as its IEEE bits with -0 written as +0.
+func encodePaletteKey(p *Palette) paletteKey {
+	colors := [...]*OKLCHColor{
+		&p.BG, &p.BGHover, &p.BGTinted, &p.BGTintedHover, &p.BGSecondary, &p.BGSecondaryHover, &p.BGInset, &p.Backdrop, &p.BackdropFilled,
+		&p.ShadowLight, &p.ShadowDark,
+		&p.FG, &p.FGInverse, &p.FGHighlight, &p.FGSecondary, &p.FGHover, &p.FGDisabled, &p.FGHighlightBG,
+		&p.FGHighlightStrong, &p.FGActive, &p.FGHoverActive, &p.FGSecondaryHover, &p.FGSecondaryHighlight,
+		&p.Border, &p.BorderFocused, &p.BorderHighlight, &p.BorderDisabled,
+		&p.GlassBG, &p.GlassBGHover, &p.GlassBGTinted, &p.GlassBGTintedHover, &p.GlassShadowLight, &p.GlassShadowDark, &p.GlassBorder, &p.GlassBorderFlat, &p.GlassBorderFlatHighlight, &p.FilledBorder,
+		&p.Primary, &p.Primary50, &p.Secondary, &p.Error, &p.Error50, &p.Warning, &p.Success, &p.Success50, &p.Default, &p.Error75, &p.ErrorHighlight, &p.SuccessHighlight,
+		&p.Close, &p.CloseHover, &p.CloseFocused, &p.CloseBGHover, &p.CloseBGFocused,
+		&p.Skeleton, &p.GlassSkeleton, &p.Scrollbar,
+	}
+	var w [2 + 4*len(colors)]uint64
+	w[0] = uint64(p.Mode)
+	w[1] = math.Float64bits(p.ShadowIntensity)
+	for i, c := range colors {
+		w[2+4*i] = math.Float64bits(c.L)
+		w[3+4*i] = math.Float64bits(c.C)
+		w[4+4*i] = math.Float64bits(c.H)
+		w[5+4*i] = math.Float64bits(c.A)
+	}
+	const signBit, expBits, fracBits = 1 << 63, 0x7FF << 52, 1<<52 - 1
+	for i := 1; i < len(w); i++ {
+		switch b := w[i]; {
+		case b == signBit:
+			w[i] = 0
+		case b&expBits == expBits && b&fracBits != 0:
 			return paletteKey{nan: math.NaN()}
 		}
 	}
 	return paletteKey{
-		h1: maphash.Bytes(paletteHashSeed1, buf[:off]),
-		h2: maphash.Bytes(paletteHashSeed2, buf[:off]),
+		h1: maphash.Comparable(paletteHashSeed1, w),
+		h2: maphash.Comparable(paletteHashSeed2, w),
 	}
 }
 

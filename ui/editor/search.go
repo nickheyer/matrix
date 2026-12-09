@@ -4,6 +4,7 @@ import (
 	"errors"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -101,11 +102,46 @@ func FindAll(doc *Document, q SearchQuery) ([]Match, error) {
 	return matches, nil
 }
 
-func canMatchNewline(pattern string) bool {
-	return strings.Contains(pattern, `\n`) ||
-		strings.Contains(pattern, `\s`) ||
-		strings.Contains(pattern, `(?s`) ||
-		strings.Contains(pattern, "\n")
+// spansLines reports whether q has to be matched against the document as a whole rather than
+// one line at a time: a match of it can contain a line break, or it uses \A or \z, which mean
+// the start and end of the document and would match on every line if each were a text of its
+// own.
+//
+// The answer is read off the parsed expression - the one that is actually compiled, flags and
+// whole-word wrapping included - not guessed from its spelling: [^x], \W, \D, [[:space:]], \pC,
+// \x0a, a '.' under (?s) in any of its spellings and many more can all match a newline, and a
+// literal query containing the two characters \s cannot.
+func spansLines(q SearchQuery) bool {
+	re, err := syntax.Parse(searchPattern(q), syntax.Perl)
+	if err != nil {
+		// Not this function's error to report; matching against the whole document is correct
+		// for every pattern.
+		return true
+	}
+	return regexpSpansLines(re)
+}
+
+func regexpSpansLines(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpLiteral:
+		if slices.Contains(re.Rune, '\n') {
+			return true
+		}
+	case syntax.OpCharClass:
+		for i := 0; i+1 < len(re.Rune); i += 2 {
+			if re.Rune[i] <= '\n' && '\n' <= re.Rune[i+1] {
+				return true
+			}
+		}
+	case syntax.OpAnyChar, syntax.OpBeginText, syntax.OpEndText:
+		return true
+	}
+	for _, sub := range re.Sub {
+		if regexpSpansLines(sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // lineCols incrementally converts ascending byte offsets inside text into (line, runeCol) pairs in
@@ -150,8 +186,8 @@ func scanMatches(doc *Document, q SearchQuery, withSub bool, fn func(m Match, ct
 		return err
 	}
 	// Line-by-line scan for single-line patterns avoids materializing a 10MB contiguous string unless
-	// the pattern can match across '\n' (contains '\n', "(?s)", `\s`, etc.).
-	if !canMatchNewline(q.Pattern) {
+	// the pattern can match across '\n' or is anchored to the document (see spansLines).
+	if !spansLines(q) {
 		lineCount := doc.LineCount()
 		for ln := 0; ln < lineCount; ln++ {
 			ls, le := doc.pt.LineBounds(ln)
@@ -274,7 +310,7 @@ func matchReplacement(doc *Document, q SearchQuery, m Match, replacement string)
 		pre = m.Start - doc.pt.PrevRuneOffset(m.Start)
 	}
 	ctxEnd := doc.pt.Len()
-	if !canMatchNewline(q.Pattern) && !(!q.Regex && strings.ContainsRune(q.Pattern, '\n')) {
+	if !spansLines(q) {
 		line, _ := doc.pt.PositionAt(m.Start)
 		_, ctxEnd = doc.pt.LineBounds(line)
 		if m.End > ctxEnd {

@@ -41,6 +41,10 @@ const (
 	defaultEventQueueLimit = 4 << 20
 	// eventBaseWeight is what an event costs in the queue besides its payload.
 	eventBaseWeight = 48
+	// eventQueueCompactMin is the consumed prefix below which pop does not bother to compact.
+	eventQueueCompactMin = 1024
+	// eventQueueKeepCap is the largest buffer the queue keeps once a burst is over.
+	eventQueueKeepCap = 4096
 )
 
 func newEventQueue() *eventQueue {
@@ -88,6 +92,12 @@ func (q *eventQueue) offer(ev term.Event, stop <-chan struct{}, patience time.Du
 		select {
 		case <-q.space:
 			q.mu.Lock()
+			if q.taken != taken {
+				// The consumer is alive: patience counts from its latest take, not from when
+				// this offer began to wait. (A token left over from a take before the wait
+				// proves nothing and leaves the timer running.)
+				timer.Reset(patience)
+			}
 			continue
 		case <-stop:
 			return false
@@ -153,9 +163,11 @@ func (q *eventQueue) pop() (term.Event, bool) {
 		q.items = q.items[:0]
 		q.head = 0
 		q.weight = 0
-		if cap(q.items) > 4096 {
+		if cap(q.items) > eventQueueKeepCap {
 			q.items = nil // a burst is over: do not keep its buffer
 		}
+	} else if q.head >= eventQueueCompactMin && q.head*2 >= len(q.items) {
+		q.compactLocked()
 	}
 	q.taken++
 	q.mu.Unlock()
@@ -164,6 +176,26 @@ func (q *eventQueue) pop() (term.Event, bool) {
 	default:
 	}
 	return ev, true
+}
+
+// compactLocked moves the queued events to the front of the buffer, giving up the slots of
+// the events already taken. A queue that is never found empty - input keeps arriving a little
+// faster than, or exactly as fast as, it is consumed - would otherwise drag every event it ever
+// carried along: append only ever grows the buffer. It runs when at least half the buffer is
+// consumed prefix, so each event is moved at most once per pop on average.
+func (q *eventQueue) compactLocked() {
+	live := len(q.items) - q.head
+	if cap(q.items) > eventQueueKeepCap && live <= cap(q.items)/4 {
+		// What is left of a burst fits a much smaller buffer.
+		fresh := make([]term.Event, live, max(2*live, eventQueueCompactMin))
+		copy(fresh, q.items[q.head:])
+		q.items = fresh
+	} else {
+		copy(q.items, q.items[q.head:])
+		clear(q.items[live:])
+		q.items = q.items[:live]
+	}
+	q.head = 0
 }
 
 // drain takes every queued event, in arrival order.

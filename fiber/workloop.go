@@ -85,6 +85,11 @@ type effectError struct {
 	stack string
 }
 
+// sliceClockStride is how many units of work a time-sliced render may process between clock
+// readings when none of them rendered a component (host fibers cost well under a microsecond
+// each, so the deadline overshoot this allows is negligible).
+const sliceClockStride = 16
+
 const (
 	// Internal element types of the two children of a Suspense boundary. The primary child is
 	// an Activity-like boundary holding the real content: while the boundary is suspended it is
@@ -98,10 +103,17 @@ const (
 type Reconciler struct {
 	mu sync.Mutex
 
-	root        *fiberRoot
-	Services    RuntimeServices
-	OnSchedule  func(Lanes)
-	ShouldYield func() bool
+	root *fiberRoot
+	// Services is the runtime the hooks talk to. It is fixed when the Reconciler is created
+	// and must not be reassigned afterwards: renders and effects read it without locking.
+	Services RuntimeServices
+	// Callbacks and settings that may be changed while other goroutines schedule updates or
+	// the work loop runs; set through SetOnSchedule, SetShouldYield, SetStrictMode and
+	// SetSlowThreshold. onSchedule, shouldYield and strictMode are guarded by mu.
+	onSchedule    func(Lanes)
+	shouldYield   func() bool
+	strictMode    bool
+	slowThreshold atomic.Int64 // time.Duration; a component render slower than this is reported
 
 	// Thread-safe inbox of updates dispatched from any goroutine; drained on the reconciler goroutine
 	// so Fiber structs are NEVER mutated concurrently across goroutines!
@@ -110,6 +122,14 @@ type Reconciler struct {
 	pendingErrors    []effectError
 
 	// Active concurrent WIP state (preserved across time slices!)
+	// pendingMirror mirrors root.pendingLanes (which is guarded by mu) so the concurrent work
+	// loop can look for urgent work before every unit without taking the lock.
+	pendingMirror atomic.Uint32
+	// sliceNow is the most recent clock reading taken during the slice in progress. A component
+	// render refreshes it for free (it is timed anyway); the work loop otherwise samples the
+	// clock once every sliceClockStride units instead of once per fiber.
+	sliceNow time.Time
+
 	wipRoot        *Fiber
 	wip            *Fiber
 	wipRenderLanes Lanes
@@ -135,10 +155,15 @@ type Reconciler struct {
 	updateScratch []stateUpdate
 	oneChild      [1]vdom.Node
 
-	transitionDepth  atomic.Int32
-	transitionLane   atomic.Uint32
-	urgentDepth      atomic.Int32
-	nextTransLaneBit atomic.Uint32
+	// Lane scopes opened by RunWithUrgentLane and StartTransition, innermost last. A scope is
+	// removed by identity rather than popped, so scopes opened from different goroutines may
+	// close in any order without leaving a stale lane behind. scopeLane mirrors the lane of the
+	// innermost open scope (NoLanes when none is open) for the lock-free RequestUpdateLane.
+	scopeMu          sync.Mutex
+	scopes           []laneScope
+	scopeSeq         uint64
+	scopeLane        atomic.Uint32
+	nextTransLaneBit uint32
 
 	// Context stack during render phase
 	contextStack []contextEntry
@@ -165,11 +190,6 @@ type Reconciler struct {
 	fatal      *effectError
 	unmounting atomic.Bool
 
-	// StrictMode enables double-invoking pure render functions and double-mounting effects.
-	StrictMode bool
-
-	// Watchdog threshold for slow-render profiling
-	SlowThreshold        time.Duration
 	lastStats            RenderStats
 	starvationPromotions atomic.Uint64
 	commitSeq            uint64
@@ -190,11 +210,46 @@ func NewReconciler(container *layout.Node, services RuntimeServices) *Reconciler
 	}
 	hostRoot.StateNode = root
 
-	return &Reconciler{
-		root:          root,
-		Services:      services,
-		SlowThreshold: 8 * time.Millisecond,
+	r := &Reconciler{
+		root:     root,
+		Services: services,
 	}
+	r.slowThreshold.Store(int64(8 * time.Millisecond))
+	return r
+}
+
+// SetOnSchedule installs the callback that is told the lane of every update as it is
+// scheduled (from whichever goroutine scheduled it), typically to wake the frame loop.
+// Safe to call from any goroutine, at any time.
+func (r *Reconciler) SetOnSchedule(fn func(Lanes)) {
+	r.mu.Lock()
+	r.onSchedule = fn
+	r.mu.Unlock()
+}
+
+// SetShouldYield installs the predicate a time-sliced render asks before every unit of work
+// whether it should give its slice up (pending input, say). It takes effect with the next
+// PerformWork call. Safe to call from any goroutine, at any time.
+func (r *Reconciler) SetShouldYield(fn func() bool) {
+	r.mu.Lock()
+	r.shouldYield = fn
+	r.mu.Unlock()
+}
+
+// SetStrictMode turns StrictMode for the whole tree on or off: pure render functions are
+// invoked twice and effects mounted twice. It takes effect with the next render pass, for
+// whatever that pass renders. Safe to call from any goroutine, at any time.
+func (r *Reconciler) SetStrictMode(on bool) {
+	r.mu.Lock()
+	r.strictMode = on
+	r.mu.Unlock()
+}
+
+// SetSlowThreshold sets the duration above which a component render is reported in
+// RenderStats.SlowComponents (default 8ms); zero or less turns the report off. Safe to call
+// from any goroutine, at any time.
+func (r *Reconciler) SetSlowThreshold(d time.Duration) {
+	r.slowThreshold.Store(int64(d))
 }
 
 // Container returns the root host layout container managed by this Reconciler.
@@ -210,6 +265,13 @@ func (r *Reconciler) Portals() []*layout.Node {
 }
 
 // Snapshot returns a read-only FiberSnapshot of the currently committed Fiber tree.
+//
+// Reconciler goroutine only: building the snapshot walks live fibers, hook state and layout
+// nodes, all of which PerformWork, layout and effects mutate without locking. A caller on
+// another goroutine cannot be serialized against that work by a mutex here (the render phase
+// deliberately runs lock-free); it must be handed a snapshot taken by the goroutine that
+// drives the reconciler, as runtime.Engine.FiberTreeSnapshot does. The snapshot returned is
+// an immutable deep copy and may then be shared freely.
 func (r *Reconciler) Snapshot() *FiberSnapshot {
 	r.mu.Lock()
 	cur := r.root.current
@@ -218,48 +280,122 @@ func (r *Reconciler) Snapshot() *FiberSnapshot {
 	return snapshotTreeWithSeq(cur, seq)
 }
 
+// VisitHostNodes calls fn with the live layout node of every committed host fiber (elements,
+// text, canvases and Portal roots) in Fiber tree order - the order FiberSnapshot lists them -
+// skipping hidden Activity content, until fn returns false. Reconciler goroutine only: the
+// nodes are the live layout tree.
+func (r *Reconciler) VisitHostNodes(fn func(*layout.Node) bool) {
+	r.mu.Lock()
+	cur := r.root.current
+	r.mu.Unlock()
+	visitHostNodes(cur, fn)
+}
+
+func visitHostNodes(f *Fiber, fn func(*layout.Node) bool) bool {
+	if f == nil || f.Hidden {
+		return true
+	}
+	if hn, ok := f.StateNode.(*layout.Node); ok && hn != nil {
+		if !fn(hn) {
+			return false
+		}
+	}
+	for ch := f.Child; ch != nil; ch = ch.Sibling {
+		if !visitHostNodes(ch, fn) {
+			return false
+		}
+	}
+	return true
+}
+
 // Render schedules a root VDOM element update on SyncLane.
 func (r *Reconciler) Render(el vdom.Node) {
 	r.mu.Lock()
 	r.root.rootElement = el
 	r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{fiber: nil, lane: SyncLane})
 	r.markRootUpdated(SyncLane)
-	cb := r.OnSchedule
+	cb := r.onSchedule
 	r.mu.Unlock()
 	if cb != nil {
 		cb(SyncLane)
 	}
 }
 
-// RunWithUrgentLane executes fn so any SetState calls inside use SyncLane.
+// RunWithUrgentLane executes fn so any SetState calls inside use SyncLane, unless fn opens a
+// narrower scope of its own with StartTransition.
 func (r *Reconciler) RunWithUrgentLane(fn func()) {
-	r.urgentDepth.Add(1)
-	defer r.urgentDepth.Add(-1)
+	id := r.pushLaneScope(SyncLane, false)
+	defer r.popLaneScope(id)
 	fn()
 }
 
 // StartTransition executes fn so any SetState calls inside use an interruptible TransitionLane.
 // Every update made inside one StartTransition call shares a single lane, so they are rendered
-// and committed together: the screen never shows a transition half applied.
+// and committed together: the screen never shows a transition half applied. A transition
+// started inside another one joins it.
+//
+// The innermost scope decides: a transition started from an event handler (which the runtime
+// runs inside RunWithUrgentLane) is a transition, and an urgent scope opened inside a
+// transition is urgent.
 func (r *Reconciler) StartTransition(fn func()) {
-	if r.transitionDepth.Add(1) == 1 {
-		idx := (r.nextTransLaneBit.Add(1) - 1) % 4
-		r.transitionLane.Store(uint32(TransitionLane1 << idx))
-	}
-	defer r.transitionDepth.Add(-1)
+	id := r.pushLaneScope(NoLanes, true)
+	defer r.popLaneScope(id)
 	fn()
 }
 
-// RequestUpdateLane determines the priority lane for a newly dispatched state update.
-func (r *Reconciler) RequestUpdateLane() Lanes {
-	if r.urgentDepth.Load() > 0 {
-		return SyncLane
-	}
-	if r.transitionDepth.Load() > 0 {
-		if lane := Lanes(r.transitionLane.Load()); lane != NoLanes {
-			return lane
+// laneScope is one open RunWithUrgentLane or StartTransition call.
+type laneScope struct {
+	id         uint64
+	lane       Lanes
+	transition bool
+}
+
+// pushLaneScope opens a scope and returns its identity for popLaneScope. A transition scope
+// takes the lane of the nearest transition scope that is still open, or the next transition
+// lane in rotation when there is none.
+func (r *Reconciler) pushLaneScope(lane Lanes, transition bool) uint64 {
+	r.scopeMu.Lock()
+	defer r.scopeMu.Unlock()
+	if transition {
+		for i := len(r.scopes) - 1; i >= 0; i-- {
+			if r.scopes[i].transition {
+				lane = r.scopes[i].lane
+				break
+			}
 		}
-		return TransitionLane1
+		if lane == NoLanes {
+			lane = TransitionLane1 << (r.nextTransLaneBit % 4)
+			r.nextTransLaneBit++
+		}
+	}
+	r.scopeSeq++
+	id := r.scopeSeq
+	r.scopes = append(r.scopes, laneScope{id: id, lane: lane, transition: transition})
+	r.scopeLane.Store(uint32(lane))
+	return id
+}
+
+func (r *Reconciler) popLaneScope(id uint64) {
+	r.scopeMu.Lock()
+	defer r.scopeMu.Unlock()
+	for i := len(r.scopes) - 1; i >= 0; i-- {
+		if r.scopes[i].id == id {
+			r.scopes = append(r.scopes[:i], r.scopes[i+1:]...)
+			break
+		}
+	}
+	top := NoLanes
+	if n := len(r.scopes); n > 0 {
+		top = r.scopes[n-1].lane
+	}
+	r.scopeLane.Store(uint32(top))
+}
+
+// RequestUpdateLane determines the priority lane for a newly dispatched state update: the lane
+// of the innermost open RunWithUrgentLane/StartTransition scope, or DefaultLane outside any.
+func (r *Reconciler) RequestUpdateLane() Lanes {
+	if lane := Lanes(r.scopeLane.Load()); lane != NoLanes {
+		return lane
 	}
 	return DefaultLane
 }
@@ -274,7 +410,7 @@ func (r *Reconciler) schedule(f *Fiber, lane Lanes, force bool) {
 	r.mu.Lock()
 	r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{fiber: f, lane: lane, force: force})
 	r.markRootUpdated(lane)
-	cb := r.OnSchedule
+	cb := r.onSchedule
 	r.mu.Unlock()
 
 	if cb != nil {
@@ -288,6 +424,7 @@ func (r *Reconciler) schedule(f *Fiber, lane Lanes, force bool) {
 // Caller must hold r.mu.
 func (r *Reconciler) markRootUpdated(lane Lanes) {
 	r.root.pendingLanes = MergeLanes(r.root.pendingLanes, lane)
+	r.pendingMirror.Store(uint32(r.root.pendingLanes))
 	if lane != IdleLane {
 		r.root.suspendedLanes = NoLanes
 	}
@@ -297,7 +434,7 @@ func (r *Reconciler) markRootUpdated(lane Lanes) {
 func (r *Reconciler) resumeLanes(lanes Lanes) {
 	r.mu.Lock()
 	r.root.suspendedLanes = RemoveLanes(r.root.suspendedLanes, lanes)
-	cb := r.OnSchedule
+	cb := r.onSchedule
 	r.mu.Unlock()
 	if cb != nil {
 		cb(lanes)
@@ -368,9 +505,7 @@ func (r *Reconciler) HasPendingWork() bool {
 
 // HasPendingUrgentWork reports whether a synchronous (urgent) lane is awaiting reconciliation.
 func (r *Reconciler) HasPendingUrgentWork() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return IsUrgent(r.root.pendingLanes)
+	return IsUrgent(Lanes(r.pendingMirror.Load()))
 }
 
 // HasYieldedWork reports whether a time-sliced render is paused part-way and can be continued
@@ -477,10 +612,12 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 	if r.wipRoot == nil || r.wipRenderLanes != nextLane {
 		r.prepareFreshStack(nextLane)
 	}
+	shouldYield := r.shouldYield
 	r.mu.Unlock()
 
 	renderStart := time.Now()
 	deadline := renderStart.Add(timeSlice)
+	r.sliceNow = renderStart
 	stats := RenderStats{Lanes: nextLane, ExpiredLanes: expired}
 
 	// Work loop (synchronous for UrgentLanes, time-sliced interruptible for Concurrent lanes!)
@@ -489,20 +626,22 @@ func (r *Reconciler) PerformWork(timeSlice time.Duration) (bool, bool) {
 			// Input or urgent work preempts before any more rendering. The time budget is only
 			// checked once the slice has made progress, so even a slice shorter than a single
 			// unit of work moves the render forward instead of spinning in place.
-			if r.ShouldYield != nil && r.ShouldYield() {
+			if shouldYield != nil && shouldYield() {
 				stats.Interrupted = true
 				break
 			}
-			r.mu.Lock()
-			hasUrgent := IsUrgent(r.root.pendingLanes)
-			r.mu.Unlock()
-			if hasUrgent {
+			if IsUrgent(Lanes(r.pendingMirror.Load())) {
 				stats.Interrupted = true
 				break
 			}
-			if stats.UnitsProcessed > 0 && time.Now().After(deadline) {
-				stats.Interrupted = true
-				break
+			if stats.UnitsProcessed > 0 {
+				if stats.UnitsProcessed%sliceClockStride == 0 {
+					r.sliceNow = time.Now()
+				}
+				if r.sliceNow.After(deadline) {
+					stats.Interrupted = true
+					break
+				}
 			}
 		}
 
@@ -687,21 +826,25 @@ func (r *Reconciler) captureEffectError(owner *Fiber, rec any) {
 	r.mu.Lock()
 	r.pendingErrors = append(r.pendingErrors, effectError{owner: owner, err: err, stack: stack})
 	r.markRootUpdated(SyncLane)
-	cb := r.OnSchedule
+	cb := r.onSchedule
 	r.mu.Unlock()
 	if cb != nil {
 		cb(SyncLane)
 	}
 }
 
-// routeEffectError hands an effect error to the nearest ErrorBoundary above its component.
+// routeEffectError hands an effect error to the nearest mounted ErrorBoundary above its component.
 // Runs on the reconciler goroutine. Unlike a render error, an effect error never comes from a
 // render in progress, so it cannot loop through the boundary's fallback: a boundary that is
 // already handling an error (an effect cleanup of the content it is unmounting for that error
 // failed too, say) reports it and keeps its fallback, as React's captureCommitPhaseError does.
 func (r *Reconciler) routeEffectError(e effectError) {
 	for cur := e.owner; cur != nil; cur = cur.Return {
-		if cur.Tag != ErrorBoundary {
+		if cur.Tag != ErrorBoundary || cur.unmounted {
+			// A boundary that was unmounted together with the failing component (the error
+			// comes from a cleanup of the subtree being deleted) can neither show a fallback
+			// nor be retried: the error belongs to the nearest boundary that is still mounted
+			// (React's nearestMountedAncestor).
 			continue
 		}
 		if cur.CapturedError != nil || (cur.Alternate != nil && cur.Alternate.CapturedError != nil) {
@@ -744,6 +887,7 @@ func (r *Reconciler) Unmount() {
 	r.FlushPassiveEffects()
 }
 
+// prepareFreshStack starts a new render pass for lanes. Caller must hold r.mu.
 func (r *Reconciler) prepareFreshStack(lanes Lanes) {
 	r.contextStack = r.contextStack[:0]
 	r.lanesStack = r.lanesStack[:0]
@@ -755,7 +899,7 @@ func (r *Reconciler) prepareFreshStack(lanes Lanes) {
 	r.subtreeLanes = lanes
 	r.renderSeq = r.commitSeq + 1
 	r.wipRoot = createWorkInProgress(r.root.current, nil)
-	if r.StrictMode {
+	if r.strictMode {
 		r.wipRoot.Mode |= ModeStrict
 	} else {
 		r.wipRoot.Mode &^= ModeStrict
@@ -906,7 +1050,7 @@ func (r *Reconciler) beginWork(current, wip *Fiber, renderLanes Lanes, stats *Re
 					r.mu.Lock()
 					r.pendingSchedules = append(r.pendingSchedules, scheduledUpdate{fiber: wip, lane: lane, resetBoundary: true})
 					r.markRootUpdated(lane)
-					cb := r.OnSchedule
+					cb := r.onSchedule
 					r.mu.Unlock()
 					if cb != nil {
 						cb(lane)
@@ -1065,11 +1209,11 @@ func (r *Reconciler) renderWithHooks(current, wip *Fiber, renderLanes Lanes, isM
 		catchUp:        len(r.lanesStack) > 0,
 	}
 	wip.ContextDeps = nil
-	clear(wip.Effects)
-	wip.Effects = wip.Effects[:0]
+	clear(wip.effects)
+	wip.effects = wip.effects[:0]
 	wip.Flags &^= Passive | Layout
 	if isMount {
-		wip.MemoizedState = nil
+		wip.memoizedState = nil
 	}
 
 	defer func() {
@@ -1093,7 +1237,7 @@ func (r *Reconciler) renderWithHooks(current, wip *Fiber, renderLanes Lanes, isM
 	}
 	if !isMount {
 		// Every hook of the previous render must have been called again.
-		next := current.MemoizedState
+		next := current.memoizedState
 		if ctx.currentHook != nil {
 			next = ctx.currentHook.next
 		}
@@ -1107,7 +1251,7 @@ func (r *Reconciler) renderWithHooks(current, wip *Fiber, renderLanes Lanes, isM
 func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes Lanes, propsSame bool, stats *RenderStats) *Fiber {
 	start := time.Now()
 	strict := wip.Mode&ModeStrict != 0
-	isMount := current == nil || current.MemoizedState == nil
+	isMount := current == nil || current.memoizedState == nil
 	mustRender := wip.mustRender
 	wip.mustRender = false
 	queueMark := len(r.passQueues)
@@ -1119,7 +1263,7 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 		// StrictMode: double-invoke pure render function to surface impure side effects.
 		if isMount {
 			// The first invocation's state hooks are discarded: make setters it leaked inert.
-			for hk := wip.MemoizedState; hk != nil; hk = hk.next {
+			for hk := wip.memoizedState; hk != nil; hk = hk.next {
 				if hk.queue != nil {
 					hk.queue.kill()
 				}
@@ -1128,9 +1272,12 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 		ctx, rendered, caughtErr, caughtStack, suspended, suspSig = r.renderWithHooks(current, wip, renderLanes, isMount)
 	}
 
-	dur := time.Since(start)
+	// The end of a component render doubles as the work loop's clock reading: components are
+	// where a slice spends its time, so the deadline is still noticed right after a slow one.
+	r.sliceNow = time.Now()
+	dur := r.sliceNow.Sub(start)
 	wip.ActualDuration = dur
-	if r.SlowThreshold > 0 && dur > r.SlowThreshold {
+	if slow := time.Duration(r.slowThreshold.Load()); slow > 0 && dur > slow {
 		stats.SlowComponents = append(stats.SlowComponents, SlowRenderRecord{Name: wip.Name, Duration: dur})
 	}
 
@@ -1158,13 +1305,13 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 		// Nothing this component renders from has changed (a state update that arrived at the
 		// same value): keep its previous output and only descend into dirty descendants.
 		// Effects queued by this render are dropped, exactly as if it had not happened.
-		for cur, w := current.MemoizedState, wip.MemoizedState; cur != nil && w != nil; cur, w = cur.next, w.next {
+		for cur, w := current.memoizedState, wip.memoizedState; cur != nil && w != nil; cur, w = cur.next, w.next {
 			if w.kind == hookEffect || w.kind == hookLayoutEffect {
 				w.memoizedState = cur.memoizedState
 			}
 		}
-		clear(wip.Effects)
-		wip.Effects = wip.Effects[:0]
+		clear(wip.effects)
+		wip.effects = wip.effects[:0]
 		wip.Flags &^= Passive | Layout
 		stats.FibersBailed++
 		return r.bailoutOnAlreadyFinishedWork(current, wip, renderLanes)
@@ -1189,7 +1336,7 @@ func (r *Reconciler) handleSuspension(current, wip *Fiber, queueMark int, sig su
 		r.mu.Unlock()
 		r.passAborted = true
 		if sig.subscribe != nil {
-			sig.subscribe(func() { r.resumeLanes(lanes) })
+			sig.subscribe(suspenseWaiter{rec: r, kind: waitTransition, lanes: lanes}, func() { r.resumeLanes(lanes) })
 		}
 		return nil
 	}
@@ -1200,7 +1347,7 @@ func (r *Reconciler) handleSuspension(current, wip *Fiber, queueMark int, sig su
 		sb.Suspended = true
 		if sig.subscribe != nil {
 			target := sb
-			sig.subscribe(func() {
+			sig.subscribe(suspenseWaiter{rec: r, kind: waitBoundary, fiber: sb.ID}, func() {
 				r.ScheduleUpdateOnFiber(target, DefaultLane)
 			})
 		}
@@ -1212,19 +1359,19 @@ func (r *Reconciler) handleSuspension(current, wip *Fiber, queueMark int, sig su
 	// then renders again. The updates it consumed stay queued, and it keeps its previous
 	// hooks and output (or stays empty if it never rendered).
 	r.truncatePassQueues(queueMark)
-	clear(wip.Effects)
-	wip.Effects = wip.Effects[:0]
+	clear(wip.effects)
+	wip.effects = wip.effects[:0]
 	wip.Flags &^= Passive | Layout
 	if current != nil {
-		wip.MemoizedState = current.MemoizedState
+		wip.memoizedState = current.memoizedState
 		wip.Child = current.Child
 	} else {
-		wip.MemoizedState = nil
+		wip.memoizedState = nil
 		wip.Child = nil
 	}
 	if sig.subscribe != nil {
 		target := wip
-		sig.subscribe(func() {
+		sig.subscribe(suspenseWaiter{rec: r, kind: waitComponent, fiber: wip.ID}, func() {
 			r.schedule(target, DefaultLane, true)
 		})
 	}
@@ -1257,12 +1404,14 @@ func cloneChildFibers(current, wip *Fiber) {
 	newChild.ClonedWithoutUpdate = true
 	wip.Child = newChild
 	newChild.Return = wip
+	inheritMode(newChild, wip)
 
 	for curChild.Sibling != nil {
 		curChild = curChild.Sibling
 		next := createWorkInProgress(curChild, curChild.PendingProps)
 		next.ClonedWithoutUpdate = true
 		next.Return = wip
+		inheritMode(next, wip)
 		newChild.Sibling = next
 		newChild = next
 	}
@@ -1427,6 +1576,7 @@ func (r *Reconciler) commitRoot(finishedWork *Fiber, committedLanes Lanes) {
 		remaining = MergeLanes(remaining, SyncLane)
 	}
 	r.root.pendingLanes = remaining
+	r.pendingMirror.Store(uint32(remaining))
 	r.root.suspendedLanes &= remaining
 	r.root.expiredLanes = RemoveLanes(r.root.expiredLanes, committedLanes) & remaining
 	// Clear expiration deadlines for any lanes no longer pending.
@@ -1527,10 +1677,10 @@ func (r *Reconciler) commitMutationEffects(f *Fiber, inHidden bool) {
 	}
 
 	// Queue Layout and Passive effects discovered on this fiber (suppressed while inside hidden Activity).
-	if len(f.Effects) > 0 {
+	if len(f.effects) > 0 {
 		if !inHidden {
 			r.mu.Lock()
-			for _, eff := range f.Effects {
+			for _, eff := range f.effects {
 				if eff.state != nil {
 					eff.state.mu.Lock()
 					eff.state.cleaned = false
@@ -1545,8 +1695,8 @@ func (r *Reconciler) commitMutationEffects(f *Fiber, inHidden bool) {
 			}
 			r.mu.Unlock()
 		}
-		clear(f.Effects)
-		f.Effects = f.Effects[:0]
+		clear(f.effects)
+		f.effects = f.effects[:0]
 	}
 }
 
@@ -1609,7 +1759,7 @@ func (r *Reconciler) reappearSubtreeEffects(f *Fiber) {
 		}
 		r.reappearSubtreeEffects(ch)
 	}
-	for hk := f.MemoizedState; hk != nil; hk = hk.next {
+	for hk := f.memoizedState; hk != nil; hk = hk.next {
 		eff, ok := hk.memoizedState.(*effect)
 		if !ok || eff == nil || eff.create == nil || eff.state == nil {
 			continue
@@ -1639,10 +1789,16 @@ func (r *Reconciler) collectSubtreeCleanups(f *Fiber, unmount bool) {
 	if f == nil {
 		return
 	}
+	if unmount {
+		f.unmounted = true
+		if f.Alternate != nil {
+			f.Alternate.unmounted = true
+		}
+	}
 	for ch := f.Child; ch != nil; ch = ch.Sibling {
 		r.collectSubtreeCleanups(ch, unmount)
 	}
-	for hk := f.MemoizedState; hk != nil; hk = hk.next {
+	for hk := f.memoizedState; hk != nil; hk = hk.next {
 		if unmount && hk.queue != nil {
 			hk.queue.kill()
 		}

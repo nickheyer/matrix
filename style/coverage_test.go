@@ -30,8 +30,8 @@ func TestColorMethodsComprehensive(t *testing.T) {
 	if got := Hex("  #AaBbCcDd  "); got != RGBA(0xaa, 0xbb, 0xcc, 0xdd) {
 		t.Fatalf("unexpected 8-digit hex parse: %+v", got)
 	}
-	if got := Hex("ZZZ"); got != RGB(0, 0, 0) {
-		t.Fatalf("expected invalid digits in 3-char hex to parse as 0, got %+v", got)
+	if got := Hex("ZZZ"); got.IsSet() {
+		t.Fatalf("expected invalid digits in 3-char hex to yield NoColor, got %+v", got)
 	}
 
 	// WithAlpha
@@ -290,5 +290,115 @@ func TestStyleAndGridHelpersComprehensive(t *testing.T) {
 		if got := ThemeByName("  " + strings.ToUpper(th.Name) + "  "); got != th {
 			t.Fatalf("ThemeByName(%q) returned wrong theme %v", th.Name, got)
 		}
+	}
+}
+
+// A string that is not a hex color is no color - not black.
+func TestHexRejectsInvalidStrings(t *testing.T) {
+	for _, in := range []string{"zzz", "#zzzzzz", "#12345g", "#gg0000", "12 456", "#1234567x", "#xyz", "", "#", "#12", "#12345", "#1234567", "#123456789", "ÿÿÿ", "#-12345"} {
+		if c := Hex(in); c.IsSet() {
+			t.Errorf("Hex(%q) = %+v, want NoColor", in, c)
+		}
+	}
+	for in, want := range map[string]Color{
+		"#000":      RGB(0, 0, 0),
+		"fff":       RGB(255, 255, 255),
+		"#1a2B3c":   RGB(0x1a, 0x2b, 0x3c),
+		" #A0b1C2 ": RGB(0xa0, 0xb1, 0xc2),
+		"#11223380": RGBA(0x11, 0x22, 0x33, 0x80),
+		"abc":       RGB(0xaa, 0xbb, 0xcc),
+		"#000000":   RGB(0, 0, 0),
+		"#00000000": RGBA(0, 0, 0, 0),
+	} {
+		if got := Hex(in); got != want {
+			t.Errorf("Hex(%q) = %+v, want %+v", in, got, want)
+		}
+	}
+}
+
+// floatOver is Porter-Duff source-over in floating point, the reference BlendOver is held to.
+func floatOver(s, d Color) (r, g, b, a float64) {
+	sa, da := float64(s.A)/255, float64(d.A)/255
+	oa := sa + da*(1-sa)
+	if oa == 0 {
+		return 0, 0, 0, 0
+	}
+	mix := func(sc, dc uint8) float64 {
+		return (float64(sc)*sa + float64(dc)*da*(1-sa)) / oa
+	}
+	return mix(s.R, d.R), mix(s.G, d.G), mix(s.B, d.B), oa * 255
+}
+
+func near(a float64, b uint8) bool { d := a - float64(b); return d > -1.01 && d < 1.01 }
+
+// Over a translucent color the result is the translucent color Porter-Duff source-over gives,
+// not an opaque mix that takes the color underneath for solid.
+func TestBlendOverTranslucentDestination(t *testing.T) {
+	alphas := []uint8{1, 64, 128, 200, 254}
+	for _, sa := range alphas {
+		for _, da := range alphas {
+			src := RGBA(250, 40, 10, sa)
+			dst := RGBA(10, 60, 240, da)
+			got := src.BlendOver(dst)
+			r, g, b, a := floatOver(src, dst)
+			if got.Kind != ColorRGB || !near(r, got.R) || !near(g, got.G) || !near(b, got.B) || !near(a, got.A) {
+				t.Fatalf("%d-alpha over %d-alpha: got %+v, want about (%.1f %.1f %.1f, alpha %.1f)", sa, da, got, r, g, b, a)
+			}
+			if got.A == 255 && a < 254 {
+				t.Fatalf("%d-alpha over %d-alpha came out opaque", sa, da)
+			}
+
+			// Compositing in two steps over something opaque gives what compositing the
+			// pre-blended pair gives (associativity, within rounding).
+			under := RGB(200, 200, 100)
+			oneByOne := src.BlendOver(dst.BlendOver(under))
+			paired := got.BlendOver(under)
+			for _, ch := range [][2]uint8{{oneByOne.R, paired.R}, {oneByOne.G, paired.G}, {oneByOne.B, paired.B}} {
+				if d := int(ch[0]) - int(ch[1]); d < -3 || d > 3 {
+					t.Fatalf("%d-alpha over %d-alpha: step by step %+v, pre-blended %+v", sa, da, oneByOne, paired)
+				}
+			}
+		}
+	}
+
+	// The cases that were right before stay as they were.
+	if got := RGBA(255, 0, 0, 128).BlendOver(RGB(0, 0, 255)); got != RGB(128, 0, 127) {
+		t.Fatalf("translucent over opaque: %+v", got)
+	}
+	if got := RGBA(1, 2, 3, 0).BlendOver(RGBA(9, 9, 9, 40)); got != RGBA(9, 9, 9, 40) {
+		t.Fatalf("fully transparent over translucent: %+v", got)
+	}
+	if got := RGB(1, 2, 3).BlendOver(RGBA(9, 9, 9, 40)); got != RGB(1, 2, 3) {
+		t.Fatalf("opaque over translucent: %+v", got)
+	}
+	if got := RGBA(255, 255, 255, 128).BlendOver(ANSI256(21)); got.Kind != ColorRGB || got.A != 255 {
+		t.Fatalf("translucent over a palette color: %+v", got)
+	}
+}
+
+// What lies under the terminal's default background is not always dark: a caller that knows
+// says so, and a white veil over a light terminal comes out light.
+func TestBlendOverBackdropForDefaultBackground(t *testing.T) {
+	veil := RGBA(255, 255, 255, 128)
+	light := RGB(253, 246, 227)
+	for _, dst := range []Color{Default, NoColor} {
+		got := veil.BlendOverBackdrop(dst, light)
+		if got != veil.BlendOver(light) {
+			t.Fatalf("over %+v with a light backdrop: %+v, want the blend with the backdrop %+v", dst, got, veil.BlendOver(light))
+		}
+		if got.R < 250 || got.G < 245 {
+			t.Fatalf("a white veil over a light terminal came out %+v", got)
+		}
+		// Without the knowledge, the documented assumption.
+		if got := veil.BlendOver(dst); got != veil.BlendOver(AssumedDarkBackdrop) {
+			t.Fatalf("BlendOver(%+v) = %+v, want the blend with AssumedDarkBackdrop", dst, got)
+		}
+		if got := veil.BlendOverBackdrop(dst, NoColor); got != veil.BlendOver(AssumedDarkBackdrop) {
+			t.Fatalf("an unset backdrop: %+v", got)
+		}
+	}
+	// A backdrop is only consulted when dst has no color of its own.
+	if got := veil.BlendOverBackdrop(RGB(0, 0, 0), light); got != RGB(128, 128, 128) {
+		t.Fatalf("over black, whatever the backdrop: %+v", got)
 	}
 }

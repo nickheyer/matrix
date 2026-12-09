@@ -48,10 +48,18 @@ type HostProps struct {
 	Cursor        layout.CursorRequest
 	FocusID       string
 	Focusable     bool
+	// FocusTabIndex places a focusable element in the Tab order: elements with a positive
+	// index come first, in ascending order, then those with 0 (the default) in tree order.
+	// A negative index takes the element out of the Tab order; it can still be focused by a
+	// click, programmatically, or by spatial navigation.
 	FocusTabIndex int
-	FocusTrap     bool
-	TestID        string
-	OnLayout      func(term.Rect)
+	// FocusTrap confines keyboard focus movement (Tab, Shift+Tab, spatial navigation) to this
+	// element's subtree while it is mounted, the way PortalProps.FocusTrap does for a Portal.
+	// The topmost trap wins: Portals from the highest ZIndex down, then the main tree; within
+	// a tree the last trap in tree order, a nested one before the one around it.
+	FocusTrap bool
+	TestID    string
+	OnLayout  func(term.Rect)
 }
 
 // Element is a lightweight, immutable Virtual DOM descriptor (analogous to ReactElement).
@@ -113,8 +121,15 @@ type ContextProviderProps struct {
 
 // PortalProps configures a Portal overlay container.
 type PortalProps struct {
-	ZIndex    int
+	ZIndex int
+	// FocusTrap confines keyboard focus movement to the Portal while it is mounted (see
+	// HostProps.FocusTrap). A trap with nothing focusable inside still holds: Tab does not
+	// reach what is behind it.
 	FocusTrap bool
+	// DevTools marks the Portal as developer tooling drawn over the application (the runtime
+	// sets it on the DevTools overlay). Profilers and tree inspectors leave such a subtree out,
+	// so the tooling never measures or lists itself.
+	DevTools bool
 }
 
 // ErrorBoundaryProps configures panic recovery for a component subtree.
@@ -143,6 +158,10 @@ type ActivityProps struct {
 }
 
 // Box constructs a container host element with the given HostProps and children.
+//
+// Like every element constructor taking children, it keeps the slice it is given instead of
+// copying it: when spreading a slice of your own (Box(props, kids...)), do not modify its
+// elements afterwards - build a new slice for the next element or the next render.
 func Box(props HostProps, children ...Node) *Element {
 	return &Element{
 		Kind:     KindHostBox,
@@ -318,6 +337,13 @@ func FuncPointer(fn any) uintptr {
 // after a conditional child keep their identity - and with it their Hook state - when that
 // child appears or disappears. Typed nil *Element values are normalized to plain nil holes, and
 // trailing holes are dropped since nothing follows them.
+//
+// The list is only copied when it has to be changed (it holds a typed nil): otherwise the
+// element keeps the slice it was given - for the usual call with the children spelled out,
+// the argument slice the compiler built for that call. An element therefore owns the children
+// slice passed to its constructor; a caller that spreads a slice of its own (kids...) must not
+// modify that slice's elements afterwards. The slice kept is capped at its length, so appending
+// to either side never writes into the other.
 func flattenChildren(children []Node) []Node {
 	n := len(children)
 	for n > 0 && isNilNode(children[n-1]) {
@@ -326,13 +352,19 @@ func flattenChildren(children []Node) []Node {
 	if n == 0 {
 		return nil
 	}
-	out := make([]Node, n)
 	for i, ch := range children[:n] {
-		if !isNilNode(ch) {
-			out[i] = ch
+		if el, ok := ch.(*Element); ok && el == nil {
+			out := make([]Node, n)
+			copy(out, children[:i])
+			for j := i + 1; j < n; j++ {
+				if !isNilNode(children[j]) {
+					out[j] = children[j]
+				}
+			}
+			return out
 		}
 	}
-	return out
+	return children[:n:n]
 }
 
 func isNilNode(n Node) bool {

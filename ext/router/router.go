@@ -26,6 +26,10 @@ type Route struct {
 
 // RouterProps configures a declarative multi-screen [Router].
 type RouterProps struct {
+	// Routes is the route table. It is compiled when it changes: passing the same slice
+	// again (a package variable, a memoized value) costs nothing, and a table built anew by
+	// every render is compiled again only when its paths differ. A slice that is passed
+	// again must not have been modified in place.
 	Routes            []Route
 	InitialPath       string
 	InitialHistory    *Snapshot
@@ -46,7 +50,7 @@ type RouterProps struct {
 const DefaultMaxKeepAlive = 10
 
 // RouterContext distributes the active [*RouterHandle] throughout the [Router] component subtree.
-var RouterContext = matrix.NewContext[*RouterHandle]("Router", defaultRouterHandle())
+var RouterContext = matrix.NewContext("Router", defaultRouterHandle())
 
 type routeBranchState struct {
 	matches        []compiledMatch
@@ -160,6 +164,21 @@ func routeBoundaryPropsSame(prev, next routeBoundaryProps) bool {
 	return prev.rev != 0 && prev.rev == next.rev
 }
 
+// compiledRoutes is the matcher of a Router together with the route slice it was made from.
+type compiledRoutes struct {
+	matcher *Matcher
+	first   *Route
+	n       int
+}
+
+// routesIdentity identifies a route slice by its backing array and length.
+func routesIdentity(routes []Route) (first *Route, n int) {
+	if len(routes) == 0 {
+		return nil, 0
+	}
+	return &routes[0], len(routes)
+}
+
 // Router mounts a declarative multi-screen router managing route matching, nested [Outlet]
 // rendering, [Route.KeepAlive] state preservation, guards, history focus restoration,
 // terminal window title updates, and optional Alt+Left/Alt+Right history shortcuts.
@@ -197,24 +216,50 @@ func routerComponent(c *matrix.Ctx, p RouterProps) matrix.Node {
 	}
 
 	services := c.Services()
-	matcher := NewMatcher(p.Routes)
+
+	// The routes are compiled when they change, not with every render: a route table that is
+	// the same slice as last time is not looked at again; one that was built anew but has the
+	// same paths (the usual case - routes written out in the render function) keeps its
+	// compiled patterns and only takes the new closures; any other is compiled.
+	compiledRef := matrix.UseRef(c, compiledRoutes{})
+	matcher := compiledRef.Current.matcher
+	switch first, n := routesIdentity(p.Routes); {
+	case matcher != nil && first == compiledRef.Current.first && n == compiledRef.Current.n:
+	case matcher != nil && matcher.sameShape(p.Routes):
+		matcher = matcher.withRoutes(p.Routes)
+		compiledRef.Current = compiledRoutes{matcher: matcher, first: first, n: n}
+	default:
+		matcher = NewMatcher(p.Routes)
+		compiledRef.Current = compiledRoutes{matcher: matcher, first: first, n: n}
+	}
 
 	enableKeysRef := matrix.UseRef(c, p.EnableHistoryKeys)
 	enableKeysRef.Current = p.EnableHistoryKeys
 	histRef := matrix.UseRef(c, hist)
 	histRef.Current = hist
 
-	// The callbacks are handed to the History under its lock: navigations may run on any
-	// goroutine, so they must never read values this render writes without synchronization.
-	onNavigate, onBlocked := p.OnNavigate, p.OnBlocked
-	bindFn := func() {
-		var focusReader func() string
-		if services != nil {
-			focusReader = services.ActiveFocusID
-		}
-		hist.bindRouter(token, matcher, onNavigate, onBlocked, focusReader)
+	// What this render contributes to the History is published whole, with one atomic store:
+	// navigations may run on any goroutine, so they must never read values this render writes
+	// without synchronization. The History's lock is taken only to bind - when the Router
+	// mounts, or is given another History - not with every render.
+	bindingRef := matrix.UseRef(c, (*routerBinding)(nil))
+	if bindingRef.Current == nil {
+		bindingRef.Current = &routerBinding{}
 	}
-	bindFn()
+	binding := bindingRef.Current
+	st := &routerState{matcher: matcher, onNavigate: p.OnNavigate, onBlocked: p.OnBlocked}
+	if services != nil {
+		st.focusRead = services.ActiveFocusID
+	}
+	binding.state.Store(st)
+	bindFn := func() { hist.bindRouter(token, binding) }
+	boundRef := matrix.UseRef(c, (*History)(nil))
+	if boundRef.Current != hist {
+		// The first render with this History reads the entry the bind resolves (a redirect
+		// or a denial of the initial location) right below.
+		boundRef.Current = hist
+		bindFn()
+	}
 
 	binderRef := matrix.UseRef(c, bindFn)
 	binderRef.Current = bindFn

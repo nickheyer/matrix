@@ -56,13 +56,19 @@ type ProgressProps struct {
 	Status        ProgressStatus
 	Direction     ProgressDirection
 	Color         ColorRole
-	Track         *bool
-	Elevation     int
-	ShowPercent   bool
-	Width         style.Dimension
-	Height        style.Dimension
-	TestID        string
-	Style         style.Style
+	// Track shows the track the bars run in (reference NeoProgress track). nil or true draws
+	// it; false draws the value and buffer bars alone, on the page, and ignores Elevation.
+	Track *bool
+	// Elevation sets the track's relief, clamped to the shallow range -3..3: a negative
+	// elevation carves the track that deep, a positive one raises it off the page. 0 is the
+	// default carved track, -2. In text mode, which has no shadows, the track's tone stands
+	// in for its relief: darker the deeper it is carved, lighter the higher it is raised.
+	Elevation   int
+	ShowPercent bool
+	Width       style.Dimension
+	Height      style.Dimension
+	TestID      string
+	Style       style.Style
 }
 
 // Progress renders an inset (-2 default) morphonic progress bar supporting fractional
@@ -137,9 +143,14 @@ func progressComponent(c *matrix.Ctx, p ProgressProps) matrix.Node {
 		}
 	}
 
+	track := p.Track == nil || *p.Track
+	elev := -progressDefaultDepth
+	if p.Elevation != 0 {
+		elev = CoerceElevation(p.Elevation, MinShallowElevation, MaxShallowElevation)
+	}
 	barCanvas := matrix.Canvas(
 		func(buf *term.Buffer, rect term.Rect) {
-			paintMorphProgress(buf, rect, frac, bufFrac, indet, tick, p.Direction, fillOK, bufOK, &pal, th.Source, th.RenderMode)
+			paintMorphProgressTrack(buf, rect, frac, bufFrac, indet, tick, p.Direction, elev, track, fillOK, bufOK, &pal, th.Source, th.RenderMode)
 		},
 		matrix.HostProps{
 			TestID: p.TestID,
@@ -173,14 +184,15 @@ type ProgressBarProps struct {
 	Status        ProgressStatus
 	Direction     ProgressDirection
 	Color         ColorRole
-	Elevation     int
-	ShowPercent   bool
-	Marks         []ProgressMark
-	Before        matrix.Node
-	After         matrix.Node
-	Width         style.Dimension
-	TestID        string
-	OnMarkClick   func(index int, mark ProgressMark)
+	// Elevation is the relief of the bar's track, as [ProgressProps.Elevation].
+	Elevation   int
+	ShowPercent bool
+	Marks       []ProgressMark
+	Before      matrix.Node
+	After       matrix.Node
+	Width       style.Dimension
+	TestID      string
+	OnMarkClick func(index int, mark ProgressMark)
 }
 
 // ProgressBar renders a [Progress] bar optionally surrounded by Before/After nodes
@@ -294,7 +306,9 @@ func progressBarComponent(c *matrix.Ctx, p ProgressBarProps) matrix.Node {
 const progressIndetCycle = 3 * time.Second
 
 // useProgressTween eases the displayed fraction toward target over the reference 1s "ease"
-// transition, stepping at 30 fps only while it moves. Indeterminate bars do not tween.
+// transition, stepping at 30 fps only while it moves. Indeterminate bars do not tween: the
+// tween holds where it was and its timer is off, but its hooks run all the same, so a bar can
+// switch between indeterminate and determinate without changing its hook sequence.
 func useProgressTween(c *matrix.Ctx, target float64, indet bool) float64 {
 	type tween struct {
 		from, to float64
@@ -303,17 +317,14 @@ func useProgressTween(c *matrix.Ctx, target float64, indet bool) float64 {
 	steps := motionSteps(time.Second)
 	st, setSt := matrix.UseStateFunc(c, tween{from: target, to: target, k: steps})
 	cur := st.from + (st.to-st.from)*cssEase(float64(st.k)/float64(steps))
-	if indet {
-		return target
-	}
-	if target != st.to {
+	if !indet && target != st.to {
 		next := tween{from: cur, to: target, k: 0}
 		setSt(func(tween) tween { return next })
 		st = next
 		cur = st.from
 	}
 	iv := time.Duration(0)
-	if st.k < steps {
+	if !indet && st.k < steps {
 		iv = motionFrame
 	}
 	matrix.UseInterval(c, iv, func() {
@@ -324,6 +335,9 @@ func useProgressTween(c *matrix.Ctx, target float64, indet bool) float64 {
 			return t
 		})
 	})
+	if indet {
+		return target
+	}
 	return cur
 }
 

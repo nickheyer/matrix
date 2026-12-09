@@ -4,14 +4,14 @@ Core `github.com/nickheyer/matrix` keeps a minimal dependency footprint (`stdlib
 
 | Extension | Module Path | Purpose | Dependencies |
 |---|---|---|---|
-| **matrix-neo** | `github.com/nickheyer/matrix/ext/neo` | Morphonic OKLCH design system & 30+ components | `matrix` + stdlib |
+| **matrix-neo** | `github.com/nickheyer/matrix/ext/neo` | Morphonic OKLCH design system & 30+ components | `matrix` + `rivo/uniseg` |
 | **matrix-syntax** | `github.com/nickheyer/matrix/ext/syntax` | Chroma & Tree-sitter syntax highlighting | `matrix` + `chroma/v2` |
 | **matrix-ssh** | `github.com/nickheyer/matrix/ext/ssh` | Serve Matrix apps over SSH | `matrix` + `x/crypto/ssh` |
 | **matrix-web** | `github.com/nickheyer/matrix/ext/web` | Serve Matrix apps in browsers via WebSocket + xterm.js | `matrix` + `coder/websocket` |
 | **matrix-router** | `github.com/nickheyer/matrix/ext/router` | Declarative multi-screen & nested routing | `matrix` + stdlib |
 | **matrix-dock** | `github.com/nickheyer/matrix/ext/dock` | IDE-style tiling splits, tabs & floating windows | `matrix` + stdlib |
 
-All six extension modules target `go 1.26.0`, include `doc.go`, full `pkg.go.dev` symbol documentation, runnable `Example*` tests, and >= 85% statement coverage under `-race`.
+All six extension modules target `go 1.26.0`, include `doc.go`, full `pkg.go.dev` symbol documentation, runnable `Example*` tests, >= 85% statement coverage under `-race`, and a runnable demo under `cmd/<name>-demo` that the examples gallery (`make dev`) lists. Inside this repository the modules are wired to the core checkout by the root `go.work`.
 
 ---
 
@@ -39,7 +39,7 @@ func App(c *matrix.Ctx) matrix.Node {
 }
 ```
 
-See [ext/neo/README.md](../ext/neo/README.md) and the runnable demo in [ext/neo/cmd/neo-demo/main.go](../ext/neo/cmd/neo-demo/main.go).
+See [ext/neo/README.md](../ext/neo/README.md) and the runnable demo in [ext/neo/cmd/neo-demo](../ext/neo/cmd/neo-demo/main.go) (`cd ext/neo && go run ./cmd/neo-demo`).
 
 ---
 
@@ -58,13 +58,13 @@ md := ui.MarkdownWith(ui.MarkdownProps{
 })
 ```
 
-See [ext/syntax/README.md](../ext/syntax/README.md).
+See [ext/syntax/README.md](../ext/syntax/README.md) and the runnable demo in [ext/syntax/cmd/syntax-demo](../ext/syntax/cmd/syntax-demo/main.go) (`cd ext/syntax && go run ./cmd/syntax-demo`).
 
 ---
 
 ## `matrix-ssh` (`github.com/nickheyer/matrix/ext/ssh`)
 
-Serves any Matrix app over SSH via `golang.org/x/crypto/ssh`, implementing `term.Terminal`, `term.CapabilityProvider`, `term.CapabilityApplier`, `term.AltScreenController`, and `term.ClipboardReader` over `ssh.Channel`. Handles `pty-req`, `env` capability detection (`term.DetectCapabilitiesFromEnv`), `window-change` resizes, `exec`/`shell` sessions, `AuthorizedKeysCallback`, `MaxSessions`, `IdleTimeout`, and graceful `Shutdown(ctx)`.
+Serves any Matrix app over SSH via `golang.org/x/crypto/ssh`, implementing `term.Terminal`, `term.CapabilityProvider`, `term.CapabilityApplier`, `term.AltScreenController`, and `term.ClipboardReader` over `ssh.Channel`. Handles `pty-req`, `env` capability detection (`term.DetectCapabilitiesFromEnv`), `window-change` resizes, `exec`/`shell` sessions, `AuthorizedKeysCallback`, `MaxSessions`, `MaxConnections`, `IdleTimeout`, per-session crash isolation, and graceful `Shutdown(ctx)`.
 
 ```go
 srv, err := matrixssh.NewServer(
@@ -72,12 +72,14 @@ srv, err := matrixssh.NewServer(
 	matrixssh.Config{
 		Addr:                ":2222",
 		AutoGenerateHostKey: true,
+		NoClientAuth:        true, // or set PublicKeyCallback / PasswordCallback
 		MaxSessions:         64,
+		MaxConnections:      256,
 	},
 )
 ```
 
-See [ext/ssh/README.md](../ext/ssh/README.md).
+See [ext/ssh/README.md](../ext/ssh/README.md) and the runnable demo in [ext/ssh/cmd/ssh-demo](../ext/ssh/cmd/ssh-demo/main.go) (`cd ext/ssh && go run ./cmd/ssh-demo`, then connect with the `ssh` command it prints).
 
 ---
 
@@ -92,7 +94,7 @@ cfg.PageTitle = "Matrix Web App"
 srv, err := web.NewServer(web.StaticHandler(App), cfg)
 ```
 
-See [ext/web/README.md](../ext/web/README.md).
+See [ext/web/README.md](../ext/web/README.md) and the runnable demo in [ext/web/cmd/web-demo](../ext/web/cmd/web-demo/main.go) (`cd ext/web && go run ./cmd/web-demo`, then open the URL it prints).
 
 ---
 
@@ -111,7 +113,7 @@ router.Router(router.RouterProps{
 })
 ```
 
-See [ext/router/README.md](../ext/router/README.md).
+See [ext/router/README.md](../ext/router/README.md) and the runnable demo in [ext/router/cmd/router-demo](../ext/router/cmd/router-demo/main.go) (`cd ext/router && go run ./cmd/router-demo`).
 
 ---
 
@@ -131,4 +133,4 @@ dock.Workspace(dock.WorkspaceProps{
 })
 ```
 
-See [ext/dock/README.md](../ext/dock/README.md).
+See [ext/dock/README.md](../ext/dock/README.md) and the runnable demo in [ext/dock/cmd/dock-demo](../ext/dock/cmd/dock-demo/main.go) (`cd ext/dock && go run ./cmd/dock-demo`).

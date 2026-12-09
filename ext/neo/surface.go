@@ -798,27 +798,10 @@ func capturePerimeterSnapshot(buf *term.Buffer, rect, body term.Rect, cfg Surfac
 	if body.W < 2 || body.H < 2 {
 		return bgSnapshot{}
 	}
-	if isCompactCapsule(rect, body, cfg) && (cfg.Elevation < 0 && !cfg.Pressed) && !cfg.Filled && !cfg.Tinted && !cfg.Glass {
-		var snap bgSnapshot
-		midY := body.Y + 1
-		if clip.Contains(body.X, midY) {
-			snap.addInline(body.X, midY, buf.At(body.X, midY).BG)
-		}
-		if clip.Contains(body.X+body.W-1, midY) {
-			snap.addInline(body.X+body.W-1, midY, buf.At(body.X+body.W-1, midY).BG)
-		}
-		return snap
-	}
-	if cfg.Filled || cfg.Skeleton {
-		return sampleRingSnapshot(buf, body, 1, &clip)
-	}
-	if cfg.Elevation == 0 {
-		return bgSnapshot{}
-	}
-	if cfg.Glass && !cfg.Shadow && !isCompactCapsule(rect, body, cfg) {
-		return sampleRingSnapshot(buf, body, 1, &clip)
-	}
-	return bgSnapshot{}
+	// Every multi-row text perimeter is drawn in the outer ring of body cells (outlines and
+	// half-blocks, or the end caps of an inset capsule nested in a bar), and each of those
+	// cells keeps the background behind the surface, which the interior fill paints over.
+	return sampleRingSnapshot(buf, body, 1, &clip)
 }
 
 // surfaceBodyRect is the box a surface draws inside rect: rect itself, or rect minus the one-cell
@@ -962,13 +945,20 @@ func paintSurfaceInterior(buf *term.Buffer, rect, body term.Rect, cfg SurfaceVis
 	// faded out before the text cells: continued into them at cell granularity, the 12-18px
 	// reference bevel shows as one-cell-wide stripes behind the first row and column of text.
 	if !useNativePixel && cfg.Convex && cfg.Elevation > 0 && !cfg.Skeleton {
+		// Each cell is shaded on its own, so only the cells inside the clip are worth shading
+		// (an incremental frame repaints the card through the clip of a few changed cells).
+		area := body.Intersect(buf.Clip())
+		if area.Empty() {
+			return
+		}
 		ml := resolveMorphLighting(cfg, bgOK, pal, src)
+		toLight, toDark := newSRGBMix(bgOK, ml.lightPeak), newSRGBMix(bgOK, ml.darkPeak)
 		strength := float64(cfg.Elevation) / float64(MaxElevation)
 		denomX := float64(max(1, rect.W))
 		denomY := float64(max(1, rect.H))
-		for y := body.Y; y < body.Y+body.H; y++ {
+		for y := area.Y; y < area.Y+area.H; y++ {
 			ny := (float64(y-rect.Y) + 0.5) / denomY
-			for x := body.X; x < body.X+body.W; x++ {
+			for x := area.X; x < area.X+area.W; x++ {
 				nx := (float64(x-rect.X) + 0.5) / denomX
 				var dist float64
 				switch src {
@@ -983,9 +973,9 @@ func paintSurfaceInterior(buf *term.Buffer, rect, body term.Rect, cfg SurfaceVis
 				}
 				cellOK := bgOK
 				if dist < 0.5 {
-					cellOK = MixSRGB(bgOK, ml.lightPeak, (0.5-dist)*0.42*strength)
+					cellOK = toLight.at((0.5 - dist) * 0.42 * strength)
 				} else if dist > 0.5 {
-					cellOK = MixSRGB(bgOK, ml.darkPeak, (dist-0.5)*0.36*strength)
+					cellOK = toDark.at((dist - 0.5) * 0.36 * strength)
 				}
 				buf.SetCell(x, y, term.Cell{
 					Rune:  ' ',

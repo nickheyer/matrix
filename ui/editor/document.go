@@ -792,6 +792,7 @@ func (d *Document) Undo() bool {
 		return false
 	}
 	grp := d.undoStack[len(d.undoStack)-1]
+	d.undoStack[len(d.undoStack)-1] = undoGroup{} // the slot must not keep the group alive
 	d.undoStack = d.undoStack[:len(d.undoStack)-1]
 
 	for i := len(grp.ops) - 1; i >= 0; i-- {
@@ -817,6 +818,7 @@ func (d *Document) Redo() bool {
 		return false
 	}
 	grp := d.redoStack[len(d.redoStack)-1]
+	d.redoStack[len(d.redoStack)-1] = undoGroup{}
 	d.redoStack = d.redoStack[:len(d.redoStack)-1]
 
 	for _, op := range grp.ops {
@@ -914,8 +916,14 @@ func (d *Document) commitUndoGroup(ops []rawOp, before, after []Selection, kind 
 			beforeCursors: before,
 			afterCursors:  after,
 		})
-		if len(d.undoStack) > maxUndoGroups {
-			d.undoStack = d.undoStack[len(d.undoStack)-maxUndoGroups:]
+		if n := len(d.undoStack); n > maxUndoGroups {
+			// Move the groups that stay down to the start of the array and empty the slots
+			// they leave. Advancing the slice past the oldest group instead would keep that
+			// group - and every string of text it removed or inserted - reachable in front
+			// of the slice for as long as the array lives.
+			copy(d.undoStack, d.undoStack[n-maxUndoGroups:])
+			clear(d.undoStack[maxUndoGroups:])
+			d.undoStack = d.undoStack[:maxUndoGroups]
 		}
 	}
 	d.redoStack = nil

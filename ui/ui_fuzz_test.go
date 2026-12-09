@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/runtime"
@@ -13,20 +14,22 @@ import (
 	"github.com/nickheyer/matrix/vdom"
 )
 
+// isSubsequence reports whether the characters (code points, compared as encoded) of needle
+// occur in hay in order.
 func isSubsequence(hay, needle string) bool {
-	if needle == "" {
-		return true
-	}
-	hi := 0
-	for i := 0; i < len(needle); i++ {
+	for needle != "" {
+		_, n := utf8.DecodeRuneInString(needle)
+		ch := needle[:n]
+		needle = needle[n:]
 		found := false
-		for hi < len(hay) {
-			if hay[hi] == needle[i] {
-				hi++
+		for hay != "" {
+			_, m := utf8.DecodeRuneInString(hay)
+			cur := hay[:m]
+			hay = hay[m:]
+			if cur == ch {
 				found = true
 				break
 			}
-			hi++
 		}
 		if !found {
 			return false

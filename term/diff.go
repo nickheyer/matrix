@@ -391,6 +391,8 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 		forceFull = true
 	}
 
+	d.syncFrontLinks()
+
 	buf := d.out[:0]
 	width := d.Back.Width
 	height := d.Back.Height
@@ -667,6 +669,9 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 		// Front mirrors what the terminal now shows, including its native placements.
 		clear(d.Front.Images)
 		d.Front.Images = append(d.Front.Images[:0], d.Back.Images...)
+		for i := range d.Front.Images {
+			notePixelHolder(d.Front.Images[i].Pixels, d.Front)
+		}
 	}
 
 	// Restore hardware cursor if requested (e.g. focused TextInput).
@@ -729,7 +734,9 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 	stats := DiffStats{
 		CellsChanged: changed,
 		TotalCells:   total,
-		BytesWritten: len(buf),
+		// What is handed to the terminal, not what was encoded: a frame with nothing to say is
+		// discarded together with the cursor-hide and sync brackets it started with.
+		BytesWritten: len(out),
 		DiffDuration: time.Since(start),
 		FullRedraw:   fullRedraw,
 		RowsScrolled: rowsScrolled,
@@ -768,6 +775,52 @@ func appendOSC8URI(buf []byte, uri string) []byte {
 		}
 	}
 	return buf
+}
+
+// staleLinkID marks a front cell whose hyperlink target does not exist in the frame being
+// diffed. No Buffer ever hands this id out, so the cell differs from whatever replaces it.
+const staleLinkID = ^uint32(0)
+
+// syncFrontLinks makes the link ids of the front buffer's cells mean what they mean in the
+// frame about to be diffed, and gives Front that frame's hyperlink table.
+//
+// A LinkID is an index into the table of the Buffer that interned it, and Buffer.Clear starts
+// that table over: the next frame numbers its links in the order it happens to draw them. The
+// ids Front's cells carry were copied from an earlier Back frame, so comparing them with the
+// new frame's ids as numbers would both miss a cell whose target changed while its id did not
+// (the terminal would keep the old target) and rewrite cells whose target is the same under
+// another id. While the table only grew (a frame painted in place appends to it) the ids are
+// still valid; otherwise every front cell is renumbered to the new frame's id for its target.
+// After this the cell comparisons of the diff and of the scroll detection compare targets.
+func (d *DiffRenderer) syncFrontLinks() {
+	back, front := d.Back.links, d.Front.links
+	if len(front) == len(back) && slices.Equal(front, back) {
+		return
+	}
+	if len(front) > len(back) || !slices.Equal(front, back[:len(front)]) {
+		for i := range d.Front.Cells {
+			c := &d.Front.Cells[i]
+			if c.LinkID == 0 {
+				continue
+			}
+			id, ok := uint32(0), false
+			if int(c.LinkID) <= len(front) {
+				id, ok = d.Back.linkMap[front[c.LinkID-1]]
+			}
+			if !ok {
+				id = staleLinkID
+			}
+			c.LinkID = id
+		}
+	}
+	d.Front.links = append(d.Front.links[:0], back...)
+	if d.Front.linkMap == nil {
+		d.Front.linkMap = make(map[string]uint32, len(back))
+	}
+	clear(d.Front.linkMap)
+	for i, url := range back {
+		d.Front.linkMap[url] = uint32(i + 1)
+	}
 }
 
 // sameCell reports whether two cells are identical. It is Cell.Equal for the diff loop: it

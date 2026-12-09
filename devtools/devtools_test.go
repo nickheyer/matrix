@@ -186,8 +186,15 @@ func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
 	}
 	defer remoteH.Close()
 
-	if !remoteH.Contains("CONNECTED") || !remoteH.Contains("Flamegraph") {
-		t.Fatalf("expected RemoteApp TUI connected and displaying DevTools Pro:\n%s", remoteH.ScreenText())
+	// The window is up before the target has answered (the first poll runs in the background).
+	if !remoteH.Contains("Flamegraph") {
+		t.Fatalf("expected RemoteApp TUI displaying DevTools Pro:\n%s", remoteH.ScreenText())
+	}
+	for deadline := time.Now().Add(5 * time.Second); !remoteH.Contains("CONNECTED"); remoteH.Flush() {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected RemoteApp TUI connected:\n%s", remoteH.ScreenText())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Verify auto-connect & auto-reconnect when RemoteApp starts with nil client (make dev flow).

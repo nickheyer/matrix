@@ -287,12 +287,19 @@ var x11PointerNames = map[style.MouseShape]string{
 func FormatMouseShape(shape style.MouseShape, x11Names bool) string {
 	name := ""
 	switch {
-	case x11Names && shape == style.MouseShapeAuto:
-		name = "xterm"
 	case x11Names:
+		// xterm ignores an empty name - and so would keep whatever shape was set last - so a
+		// shape without an X11 name falls back to the stock pointer like MouseShapeAuto does.
 		name = x11PointerNames[shape]
+		if name == "" {
+			name = "xterm"
+		}
 	case shape != style.MouseShapeAuto:
-		name = shape.String()
+		// A value that is not one of the shapes has no keyword (String reports it as "auto"):
+		// it resets the pointer, like MouseShapeAuto.
+		if name = shape.String(); name == style.MouseShapeAuto.String() {
+			name = ""
+		}
 	}
 	return "\x1b]22;" + name + "\x1b\\"
 }

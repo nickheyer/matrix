@@ -3,6 +3,7 @@ package term
 import (
 	"slices"
 	"strconv"
+	"sync"
 )
 
 const sixelMaxColors = 256
@@ -128,6 +129,40 @@ func appendSixelRLE(dst []byte, masks []byte) []byte {
 	return dst
 }
 
+// histBucket is one occupied cell of the 5-bit-per-channel color histogram.
+type histBucket struct {
+	key              uint16
+	r5, g5, b5       uint8
+	rSum, gSum, bSum uint64
+	count            uint64
+}
+
+// sixelScratch is the working memory of the median-cut quantizer.
+type sixelScratch struct {
+	hist [32768]struct {
+		rSum, gSum, bSum uint64
+		count            uint64
+	}
+	bucketToPal [32768]int16
+	touched     []uint16 // occupied histogram slots
+	buckets     []histBucket
+}
+
+var sixelScratchPool = sync.Pool{New: func() any { return new(sixelScratch) }}
+
+// release clears the histogram slots that were used and returns the scratch to the pool.
+func (sc *sixelScratch) release() {
+	for _, k := range sc.touched {
+		sc.hist[k] = struct {
+			rSum, gSum, bSum uint64
+			count            uint64
+		}{}
+	}
+	sc.touched = sc.touched[:0]
+	sc.buckets = sc.buckets[:0]
+	sixelScratchPool.Put(sc)
+}
+
 // quantizeSixel returns up to 256 RGB palette entries and per-pixel palette indices (-1 = transparent).
 // Images with <=256 unique opaque colors preserve exact RGB values; larger palettes use median-cut.
 func quantizeSixel(pb *PixelBuffer) ([][3]uint8, []int16) {
@@ -165,16 +200,12 @@ func quantizeSixel(pb *PixelBuffer) ([][3]uint8, []int16) {
 	}
 
 	// Median-cut quantization over 5-bit-per-channel histogram (32x32x32 buckets) for O(1) pixel mapping.
-	type histBucket struct {
-		key              uint16
-		r5, g5, b5       uint8
-		rSum, gSum, bSum uint64
-		count            uint64
-	}
-	var hist [32768]struct {
-		rSum, gSum, bSum uint64
-		count            uint64
-	}
+	// The histogram and the bucket lookup table (1.1 MiB together) come from a pool, and only
+	// the slots an image actually touches are visited and reset: an image uses a few hundred
+	// to a few thousand of the 32,768.
+	sc := sixelScratchPool.Get().(*sixelScratch)
+	defer sc.release()
+	hist := &sc.hist
 	for i := range total {
 		off := i * 4
 		if pb.Pix[off+3] < 128 {
@@ -182,19 +213,22 @@ func quantizeSixel(pb *PixelBuffer) ([][3]uint8, []int16) {
 		}
 		r, g, b := pb.Pix[off+0], pb.Pix[off+1], pb.Pix[off+2]
 		k := (uint16(r>>3) << 10) | (uint16(g>>3) << 5) | uint16(b>>3)
+		if hist[k].count == 0 {
+			sc.touched = append(sc.touched, k)
+		}
 		hist[k].rSum += uint64(r)
 		hist[k].gSum += uint64(g)
 		hist[k].bSum += uint64(b)
 		hist[k].count++
 	}
 
-	buckets := make([]histBucket, 0, 512)
-	for k := range hist {
-		if hist[k].count == 0 {
-			continue
-		}
+	// In ascending bucket order, as a scan of the whole histogram would find them: the
+	// order is the input of the median cut, so it must not depend on the order of the pixels.
+	slices.Sort(sc.touched)
+	buckets := sc.buckets[:0]
+	for _, k := range sc.touched {
 		buckets = append(buckets, histBucket{
-			key:   uint16(k),
+			key:   k,
 			r5:    uint8((k >> 10) & 31),
 			g5:    uint8((k >> 5) & 31),
 			b5:    uint8(k & 31),
@@ -204,6 +238,7 @@ func quantizeSixel(pb *PixelBuffer) ([][3]uint8, []int16) {
 			count: hist[k].count,
 		})
 	}
+	sc.buckets = buckets
 
 	type colorBox struct {
 		start, end int
@@ -294,8 +329,9 @@ func quantizeSixel(pb *PixelBuffer) ([][3]uint8, []int16) {
 		boxes = append(boxes, computeBox(mid, bx.end))
 	}
 
-	// Build final palette and O(1) 5-bit bucket lookup table.
-	var bucketToPal [32768]int16
+	// Build final palette and O(1) 5-bit bucket lookup table. Only the slots of buckets
+	// that exist are written, and only those are read: every opaque pixel is in one of them.
+	bucketToPal := &sc.bucketToPal
 	palette = make([][3]uint8, len(boxes))
 	for pi, bx := range boxes {
 		var rSum, gSum, bSum, cnt uint64

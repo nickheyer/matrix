@@ -365,6 +365,15 @@ func (k *kittyStore) encode(buf []byte, images []ImagePlacement, budget int, now
 			pixels := pb
 			if plan.resolved {
 				pixels = img.ResolvePixels(plan.key.w, plan.key.h)
+				if pixels == nil || pixels.Width <= 0 || pixels.Height <= 0 || len(pixels.Pix) < pixels.Width*pixels.Height*4 {
+					// Nothing came of cropping and scaling the visible part (a source crop
+					// that lies outside the pixels). There is nothing to transmit, and
+					// AppendKittyTransmit would write nothing - so the image must not be
+					// recorded as stored, nor placed: the terminal would answer the put
+					// with an error for an image it was never sent, and the store would
+					// keep believing in it.
+					continue
+				}
 			}
 			stored = &kittyStoredImage{id: k.allocID(), key: plan.key, size: plan.key.w * plan.key.h * 4, uploadedAt: now}
 			k.images[plan.key] = stored

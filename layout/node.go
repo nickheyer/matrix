@@ -90,7 +90,7 @@ type Node struct {
 	Handlers      EventHandlers
 	Cursor        CursorRequest
 
-	// Focus metadata
+	// Focus metadata (see vdom.HostProps for FocusTabIndex and FocusTrap).
 	FocusID       string
 	Focusable     bool
 	FocusTabIndex int
@@ -270,8 +270,11 @@ func (n *Node) AppendChild(child *Node) {
 }
 
 // InsertBefore inserts child right before anchor (or appends if anchor is nil/missing).
+// Inserting a node before itself leaves the tree as it is.
 func (n *Node) InsertBefore(child, anchor *Node) {
-	if child == nil {
+	if child == nil || child == anchor {
+		// Before itself: detaching child first would take the anchor away with it, and the
+		// node would end up moved to the end of the list (or adopted from another parent).
 		return
 	}
 	if child.Parent != nil {
@@ -333,8 +336,19 @@ func (n *Node) ClearChildren() {
 // SetChildren makes children n's child list, in that order, and reports whether the list
 // changed. Children that are no longer listed are detached; listed nodes are adopted from
 // whatever parent they had (that parent's own list is not edited: its owner is expected to set
-// it as well). The slice is copied, so the caller may reuse it.
+// it as well). The slice is copied, so the caller may reuse it. Nil entries are skipped.
 func (n *Node) SetChildren(children []*Node) bool {
+	if slices.Contains(children, nil) {
+		// A hole is nothing to lay out or paint; every loop over Children relies on there
+		// being none.
+		filtered := make([]*Node, 0, len(children))
+		for _, ch := range children {
+			if ch != nil {
+				filtered = append(filtered, ch)
+			}
+		}
+		children = filtered
+	}
 	if slices.Equal(n.Children, children) {
 		return false
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -222,11 +223,26 @@ func UseKeymap(c *matrix.Ctx, reg *Registry, opts ...HookOption) Handle {
 
 	services := c.Services()
 	var clk matrix.Clock
-	activeFocus := ""
 	hostEnv := cfg.hostEnv
+	// Which bindings are active depends on the focused element when any of them has a Scope or
+	// a When predicate (which is handed the focus). The component then has to render again
+	// when focus moves, whoever else does or does not: otherwise the Hints, Commands and
+	// HelpGroups it shows are those of the element that had focus when it last rendered. A
+	// keymap of global bindings only has no use for focus moves and does not listen to them.
+	subscribeFocus := func(func()) matrix.Cleanup { return nil }
+	if fs, ok := services.(matrix.FocusSubscriber); ok && reg.focusSensitive() {
+		subscribeFocus = func(onChange func()) matrix.Cleanup {
+			return fs.SubscribeFocus(func(string) { onChange() })
+		}
+	}
+	activeFocus := matrix.UseSyncExternalStore(c, subscribeFocus, func() string {
+		if services == nil {
+			return ""
+		}
+		return services.ActiveFocusID()
+	}, reg.focusSensitive())
 	if services != nil {
 		clk = services.Clock()
-		activeFocus = services.ActiveFocusID()
 		if !cfg.hasHostEnv {
 			hostEnv = HostEnvFromCapabilities(services.Capabilities())
 		}
@@ -245,16 +261,24 @@ func UseKeymap(c *matrix.Ctx, reg *Registry, opts ...HookOption) Handle {
 	m.SetRegistry(reg)
 	m.SetClock(clk)
 	m.SetTimeout(cfg.chordTimeout)
-	m.OnPendingChange(func(disp string) {
-		setPending(disp)
-	})
 
-	// Clean up any pending chord timeout timer on unmount or when disabled.
+	// The matcher reports the pending chord to this component for as long as it is mounted.
+	// On unmount the report is switched off before the chord (and its timeout timer) is
+	// dropped: dropping it is a change of the pending chord, and there is no component left
+	// to tell.
+	matrix.UseEffect(c, func() matrix.Cleanup {
+		m.OnPendingChange(setPending)
+		return func() {
+			m.OnPendingChange(nil)
+			m.Reset()
+		}
+	}, matrix.OnMount)
+	// A disabled keymap has no chord in progress (and says so: the component is still there).
 	matrix.UseEffect(c, func() matrix.Cleanup {
 		if !cfg.enabled {
 			m.Reset()
 		}
-		return func() { m.Reset() }
+		return nil
 	}, cfg.enabled)
 
 	evalCtx := EvalContext{
@@ -263,7 +287,8 @@ func UseKeymap(c *matrix.Ctx, reg *Registry, opts ...HookOption) Handle {
 		Data:    cfg.data,
 	}
 
-	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
+	// handle offers a key to the matcher (match) and acts on what it decides.
+	handle := func(ev *matrix.SyntheticKeyEvent, match func(term.KeyEvent, EvalContext) MatchResult) {
 		if !cfg.enabled {
 			return
 		}
@@ -271,7 +296,7 @@ func UseKeymap(c *matrix.Ctx, reg *Registry, opts ...HookOption) Handle {
 		if services != nil {
 			liveFocus = services.ActiveFocusID()
 		}
-		res := m.HandleKey(ev.KeyEvent, EvalContext{
+		res := match(ev.KeyEvent, EvalContext{
 			Mode:    mode,
 			FocusID: liveFocus,
 			Data:    cfg.data,
@@ -282,7 +307,13 @@ func UseKeymap(c *matrix.Ctx, reg *Registry, opts ...HookOption) Handle {
 				res.Binding.Run()
 			}
 		}
-	})
+	}
+	// A chord in progress owns the next key, whatever has focus: the "m" of "ctrl+w m" must
+	// not be typed into the editor that let ctrl+w pass. Every other key is the focused
+	// element's first (a field takes "g" as text before "g g" can begin) and reaches the
+	// keymap only when nothing has handled it.
+	matrix.UseKeyCapture(c, func(ev *matrix.SyntheticKeyEvent) { handle(ev, m.continueChord) })
+	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) { handle(ev, m.HandleKey) })
 
 	setMode := func(next string) {
 		m.Reset()

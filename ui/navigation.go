@@ -21,6 +21,8 @@ type TabsProps struct {
 	Items    []TabItem
 	ActiveID string
 	OnChange func(id string)
+	TestID   string      // names the strip; the tab of item X is "<TestID>-tab-X" ("tab-X" without a TestID)
+	Style    style.Style // laid over the strip's own style
 }
 
 // Tabs renders a sleek modern tab strip with active accent underline and click support.
@@ -54,7 +56,8 @@ func tabsComponent(c *matrix.Ctx, p TabsProps) matrix.Node {
 
 		nodes = append(nodes, matrix.Col(
 			matrix.HostProps{
-				Style: style.Style{BG: bg, NoShrink: true},
+				TestID: subTestID(p.TestID, "tab-"+it.ID),
+				Style:  style.Style{BG: bg, NoShrink: true},
 				Handlers: matrix.EventHandlers{
 					OnClick: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()
@@ -73,12 +76,13 @@ func tabsComponent(c *matrix.Ctx, p TabsProps) matrix.Node {
 	}
 	return matrix.Row(
 		matrix.HostProps{
+			TestID: p.TestID,
 			Style: style.Style{
 				Height:   style.Cells(2),
 				Gap:      1,
 				BG:       th.Surface,
 				NoShrink: true,
-			},
+			}.Merge(p.Style),
 		},
 		nodes...,
 	)
@@ -98,6 +102,7 @@ type TreeViewProps struct {
 	Items      []TreeItem
 	SelectedID string
 	FocusID    string
+	TestID     string
 	Style      style.Style
 	OnSelect   func(item TreeItem)
 }
@@ -116,7 +121,9 @@ func TreeView(props TreeViewProps) matrix.Node {
 
 func treeViewComponent(c *matrix.Ctx, p TreeViewProps) matrix.Node {
 	th := matrix.UseTheme(c)
-	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
+	// The VirtualList below is the focusable element and registers p.FocusID (or an id of its
+	// own); registering it here as well would only subscribe the tree to every focus move and
+	// re-flatten all of it each time.
 	expanded, setExpanded := matrix.UseStateFunc(c, map[string]bool{})
 
 	// Auto-expand the top level on initial mount (merged with any ancestors already expanded to
@@ -201,7 +208,8 @@ func treeViewComponent(c *matrix.Ctx, p TreeViewProps) matrix.Node {
 	return VirtualList(VirtualListProps{
 		ItemCount:  len(flat),
 		Selected:   selIdx,
-		FocusID:    focus.ID,
+		FocusID:    p.FocusID,
+		TestID:     p.TestID,
 		ShowScroll: true,
 		Style:      p.Style,
 		OnSelect: func(idx int) {
@@ -341,6 +349,9 @@ type SplitPaneProps struct {
 	First         matrix.Node
 	Second        matrix.Node
 	Style         style.Style
+	// TestID names the pane container for tests; the divider is "<TestID>-split-divider"
+	// ("split-divider" when TestID is empty).
+	TestID string
 }
 
 // SplitPane renders two panes separated by a mouse-draggable divider bar.
@@ -446,9 +457,12 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 		}
 	}, matrix.HostProps{
 		Style:  divStyle,
-		TestID: "split-divider",
+		TestID: subTestID(p.TestID, "split-divider"),
 		Handlers: matrix.EventHandlers{
 			OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+				if ev.Button != term.MouseLeft {
+					return // only the left button drags the divider
+				}
 				ev.StopPropagation()
 				draggingRef.Current = true
 				_, extent := splitAxis()
@@ -478,7 +492,8 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 
 	return matrix.Box(
 		matrix.HostProps{
-			Style: st,
+			Style:  st,
+			TestID: p.TestID,
 			Handlers: matrix.EventHandlers{
 				OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
 					if draggingRef.Current && ev.Action == term.MouseDrag {
@@ -502,6 +517,7 @@ func splitPaneComponent(c *matrix.Ctx, p SplitPaneProps) matrix.Node {
 // ScrollViewProps configures a clipped, wheel- and keyboard-scrollable container.
 type ScrollViewProps struct {
 	FocusID string
+	TestID  string
 	Style   style.Style
 }
 
@@ -559,6 +575,7 @@ func scrollViewComponent(c *matrix.Ctx, sp scrollViewComponentProps) matrix.Node
 		matrix.HostProps{
 			FocusID:   focus.ID,
 			Focusable: true,
+			TestID:    p.TestID,
 			Style:     st,
 			OnLayout:  onViewMeasure,
 			Handlers: matrix.EventHandlers{
@@ -623,7 +640,8 @@ type SelectProps struct {
 	Options  []SelectOption
 	Value    string
 	FocusID  string
-	TestID   string
+	TestID   string      // names the Select; its popup is "<TestID>-select-popup"
+	Style    style.Style // laid over the style of the Select itself (not its popup)
 	OnChange func(value string)
 }
 
@@ -637,19 +655,36 @@ func Select(props SelectProps) matrix.Node {
 func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID})
+	screen := matrix.UseWindowSize(c)
 	open, setOpen := matrix.UseState(c, false)
 	win, setWin := matrix.UseStateFunc(c, listWindow{})
+	// The open popup takes keyboard focus while it is open and hands it back to the Select
+	// when it closes. It does not hold focus captive (Tab moves on, see popupKeys; the
+	// application may focus something else): focus found elsewhere when the popup closes
+	// stays there, which is what the non-modal kind of overlay focus does.
+	popFocus := useOverlayFocus(c, open, true, true)
 
-	// Close the popup when keyboard focus leaves the Select (e.g. Tab), like a native select.
+	// Close the popup when keyboard focus is neither on the Select nor on its popup any more
+	// (focus moved by the application, or by spatial navigation), like a native select.
 	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
-		if !focus.Focused && open {
+		if open && !focus.Focused && !popFocus.TabStop {
 			setOpen(false)
 		}
 		return nil
-	}, focus.Focused)
+	}, open, focus.Focused, popFocus.TabStop)
 	idx, scrollTop := win.sel, win.top
 
-	const maxVisible = 10
+	// The popup fits the terminal: no wider than it, and with no more rows than it has room
+	// for beside the popup's border and padding (two rows each) and a row of margin above and
+	// below.
+	maxVisible := 10
+	popupW := 40
+	if screen.W > 0 {
+		popupW = max(8, min(popupW, screen.W-2))
+	}
+	if screen.H > 0 {
+		maxVisible = max(1, min(maxVisible, screen.H-6))
+	}
 
 	selectedOptionIdx := 0
 	currentLabel := p.Value
@@ -690,6 +725,8 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 			top = min(maxScroll, startIdx-maxVisible+1)
 		}
 		setWin(func(listWindow) listWindow { return listWindow{sel: startIdx, top: top} })
+		// However it was opened, the Select is what focus returns to when the popup closes.
+		focus.Focus()
 		setOpen(true)
 	}
 
@@ -730,6 +767,12 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 		case term.KeyEnter, term.KeySpace:
 			ev.StopPropagation()
 			commitIdx(idx)
+		case term.KeyTab, term.KeyBackTab:
+			// Tab leaves an open select: the popup closes and focus moves on from the Select
+			// (not from the popup, which has no place in the page's Tab order). The event is
+			// left to the focus ring, which makes that move.
+			focus.Focus()
+			setOpen(false)
 		}
 	}
 
@@ -794,8 +837,11 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 		}
 		popup = matrix.Portal(
 			// Above Modal (500), Popover (600) and the Combobox dropdown (650), so a Select
-			// inside any of them opens on top of it instead of underneath.
-			matrix.PortalProps{ZIndex: 700, FocusTrap: true},
+			// inside any of them opens on top of it instead of underneath. The popup holds
+			// focus while it is open (see popFocus) but is not a FocusTrap: Tab is meant to
+			// move on to the field after the Select, which closes the popup (see popupKeys).
+			matrix.PortalProps{ZIndex: 700},
+			popFocus.Tracker,
 			overlayKeys(popupKeys),
 			matrix.Box(
 				matrix.HostProps{
@@ -807,7 +853,8 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 						AlignItems:     style.AlignCenter,
 					},
 					Handlers: matrix.EventHandlers{
-						OnClick: func(_ *matrix.SyntheticMouseEvent) { setOpen(false) },
+						OnMouseDown: popFocus.NotePress,
+						OnClick:     func(_ *matrix.SyntheticMouseEvent) { setOpen(false) },
 						OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
 							switch ev.Action {
@@ -821,9 +868,11 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 				},
 				matrix.Box(
 					matrix.HostProps{
-						TestID: "select-popup",
+						TestID:    subTestID(p.TestID, "select-popup"),
+						FocusID:   popFocus.ID,
+						Focusable: popFocus.TabStop,
 						Style: style.Style{
-							Width:       style.Cells(40),
+							Width:       style.Cells(popupW),
 							BG:          th.SurfaceOverlay,
 							Border:      th.BorderPreset,
 							BorderColor: th.BorderFocused,
@@ -874,7 +923,7 @@ func selectComponent(c *matrix.Ctx, p SelectProps) matrix.Node {
 					Height:         style.Cells(3),
 					JustifyContent: style.JustifySpaceBetween,
 					NoShrink:       true,
-				},
+				}.Merge(p.Style),
 				Handlers: matrix.EventHandlers{
 					OnClick: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()

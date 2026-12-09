@@ -2,13 +2,12 @@ package editor
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/fiber"
-	"github.com/nickheyer/matrix/layout"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 )
@@ -100,6 +99,7 @@ type editorViewState struct {
 	find findState
 	mc   matchCache
 	wc   rowLayoutCache
+	ri   *rowIndex // soft wrap: visual rows per line, for the vertical scrollbar
 
 	dragActive    bool
 	dragAnchor    int
@@ -211,20 +211,163 @@ func (rl *rowLayout) rows(line int) rowEntry {
 		return e
 	}
 	text := rl.doc.Line(line)
-	segs := WrapLine(line, text, rl.textW, rl.tabSize)
-	if last := segs[len(segs)-1]; text != "" && last.VisualWidth >= rl.textW {
+	e := rowEntry{text: text, segs: wrapRows(line, text, rl.textW, rl.tabSize)}
+	if len(rl.cache) >= maxRowLayoutCacheEntries {
+		clear(rl.cache)
+	}
+	rl.cache[line] = e
+	return e
+}
+
+// wrapRows soft-wraps one line into its visual rows. A line whose final row fills the width
+// exactly gets one extra empty row, so a caret at its end has a cell to be drawn in.
+func wrapRows(line int, text string, textW, tabSize int) []WrapSegment {
+	segs := WrapLine(line, text, textW, tabSize)
+	if last := segs[len(segs)-1]; text != "" && last.VisualWidth >= textW {
 		segs = append(segs, WrapSegment{
 			Line: line, SegIdx: len(segs),
 			StartRune: last.EndRune, EndRune: last.EndRune,
 			StartByte: len(text), EndByte: len(text),
 		})
 	}
-	e := rowEntry{text: text, segs: segs}
-	if len(rl.cache) >= maxRowLayoutCacheEntries {
-		clear(rl.cache)
+	return segs
+}
+
+// rowIndex knows how many visual rows every logical line of a soft-wrapped document takes at
+// one text width, and with that the height of the whole document in rows and the row any line
+// starts at: what a vertical scrollbar needs (logical lines say nothing about either - three
+// long paragraphs can be a hundred rows).
+//
+// Wrapping every line is work proportional to the document, so it is done once per width and
+// then kept up with the edits: the piece table journals which lines each edit replaced, and
+// only those are wrapped again.
+type rowIndex struct {
+	pt      *PieceTable
+	seq     uint64 // pt.spliceSeq the index is up to date with
+	textW   int
+	tabSize int
+	rows    []uint32 // visual rows of each logical line (never 0 once synced)
+	blocks  []int    // rows of each run of rowIndexBlock lines
+	total   int
+}
+
+const rowIndexBlock = 1024
+
+// rowIndex returns the row index of doc at textW, brought up to date.
+func (vs *editorViewState) rowIndex(doc *Document, textW, tabSize int) *rowIndex {
+	w := max(1, textW)
+	ri := vs.ri
+	if ri == nil || ri.pt != doc.pt || ri.textW != w || ri.tabSize != tabSize {
+		ri = &rowIndex{pt: doc.pt, textW: w, tabSize: tabSize}
+		vs.ri = ri
+		ri.rebuild()
+		return ri
 	}
-	rl.cache[line] = e
-	return e
+	ri.sync()
+	return ri
+}
+
+func (ri *rowIndex) lineRows(line int) uint32 {
+	// A line this short cannot reach the width whatever it holds (a byte is at most a tab
+	// wide): it is one row, and its text need not be fetched to know.
+	ls, le := ri.pt.LineBounds(line)
+	tab := ri.tabSize
+	if tab <= 0 {
+		tab = 4 // WrapLine's default
+	}
+	if (le-ls)*max(tab, 2) < ri.textW {
+		return 1
+	}
+	return uint32(len(wrapRows(line, ri.pt.Line(line), ri.textW, ri.tabSize)))
+}
+
+func (ri *rowIndex) rebuild() {
+	n := ri.pt.LineCount()
+	ri.rows = slices.Grow(ri.rows[:0], n)[:n]
+	for i := range ri.rows {
+		ri.rows[i] = ri.lineRows(i)
+	}
+	ri.seq = ri.pt.spliceSeq
+	ri.sum()
+}
+
+// sync applies the edits made since the index was last brought up to date.
+func (ri *rowIndex) sync() {
+	if ri.seq == ri.pt.spliceSeq {
+		return
+	}
+	splices, ok := ri.pt.splicesSince(ri.seq)
+	if !ok {
+		ri.rebuild()
+		return
+	}
+	for _, sp := range splices {
+		if sp.line < 0 || sp.removed < 0 || sp.line+sp.removed > len(ri.rows) {
+			ri.rebuild()
+			return
+		}
+		// The replaced lines become unknown (0) entries; they are wrapped once all splices
+		// are in, when their final text is what the document holds.
+		ri.rows = slices.Replace(ri.rows, sp.line, sp.line+sp.removed, make([]uint32, sp.inserted)...)
+	}
+	if len(ri.rows) != ri.pt.LineCount() {
+		ri.rebuild()
+		return
+	}
+	for i, r := range ri.rows {
+		if r == 0 {
+			ri.rows[i] = ri.lineRows(i)
+		}
+	}
+	ri.seq = ri.pt.spliceSeq
+	ri.sum()
+}
+
+func (ri *rowIndex) sum() {
+	nb := (len(ri.rows) + rowIndexBlock - 1) / rowIndexBlock
+	ri.blocks = slices.Grow(ri.blocks[:0], nb)[:nb]
+	ri.total = 0
+	for b := range ri.blocks {
+		s := 0
+		for _, r := range ri.rows[b*rowIndexBlock : min(len(ri.rows), (b+1)*rowIndexBlock)] {
+			s += int(r)
+		}
+		ri.blocks[b] = s
+		ri.total += s
+	}
+}
+
+// rowsBefore returns the number of visual rows above logical line.
+func (ri *rowIndex) rowsBefore(line int) int {
+	line = clampInt(line, 0, len(ri.rows))
+	n := 0
+	b := line / rowIndexBlock
+	for i := 0; i < b; i++ {
+		n += ri.blocks[i]
+	}
+	for _, r := range ri.rows[b*rowIndexBlock : line] {
+		n += int(r)
+	}
+	return n
+}
+
+// locate returns the logical line and the row within it of visual row (clamped to the document).
+func (ri *rowIndex) locate(row int) (line, seg int) {
+	if len(ri.rows) == 0 {
+		return 0, 0
+	}
+	row = clampInt(row, 0, max(0, ri.total-1))
+	b := 0
+	for b < len(ri.blocks)-1 && row >= ri.blocks[b] {
+		row -= ri.blocks[b]
+		b++
+	}
+	line = b * rowIndexBlock
+	for line < len(ri.rows)-1 && row >= int(ri.rows[line]) {
+		row -= int(ri.rows[line])
+		line++
+	}
+	return line, min(row, int(ri.rows[line])-1)
 }
 
 // rowOfByte returns the row that displays a caret at byteCol: a caret on a wrap boundary is drawn at
@@ -320,7 +463,7 @@ func (d *Document) moveRows(delta int, extend bool, rl *rowLayout) {
 // multi-cursor, selections, grouped undo/redo, soft-wrap, inline regex Find & Replace,
 // gutter slots (line numbers, signs, git diff bars), pluggable syntax highlighting, and
 // native curly colored diagnostic underlines (SGR 4:3 + 58:2).
-func CodeEditor(props Props) *matrix.Element {
+func CodeEditor(props Props) matrix.Node {
 	return matrix.FC(codeEditorComponent, props)
 }
 
@@ -334,7 +477,7 @@ type editorDims struct {
 	maxScrollY    int
 }
 
-func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
+func codeEditorComponent(c *matrix.Ctx, p Props) matrix.Node {
 	th := matrix.UseTheme(c)
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 	clip := matrix.UseClipboard(c)
@@ -529,6 +672,18 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		textWFor := func(viewH int) (int, bool) {
 			sb := lineCount > viewH
 			w := innerW - gutterW
+			if !sb && p.SoftWrap {
+				// No more lines than rows - but with soft wrap what has to fit is the rows
+				// the lines wrap into. There are at most viewH lines to wrap to find out, and
+				// the count stops as soon as it is over. (They are wrapped at the width
+				// without the scrollbar: needing it there, they need it all the more at the
+				// narrower width with it.)
+				rows := 0
+				for ln := 0; ln < lineCount && rows <= viewH; ln++ {
+					rows += len(wrapRows(ln, lineAt(ln).text, max(4, w), tabSize))
+				}
+				sb = rows > viewH
+			}
 			if sb {
 				w--
 			}
@@ -623,6 +778,18 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	hasScrollbar, hasHScrollbar := dims.hasScrollbar, dims.hasHScrollbar
 	maxLineW, maxScrollY := dims.maxLineW, dims.maxScrollY
 	scrollY, scrollX := st.scrollY, st.scrollX
+
+	// What the vertical scrollbar shows: the extent of the document, the position of the
+	// viewport's top in it and the last position the top can take - in logical lines, or with
+	// soft wrap in the visual rows the lines wrap into (three long paragraphs are three lines
+	// and can be a hundred rows).
+	barTotal, barTop, barMaxTop := lineCount, scrollY, maxScrollY
+	if p.SoftWrap && hasScrollbar {
+		ri := st.rowIndex(doc, textW, tabSize)
+		barTotal = ri.total
+		barTop = ri.rowsBefore(scrollY) + st.scrollSeg
+		barMaxTop = max(0, ri.total-viewH)
+	}
 
 	maxScrollX := 0
 	if !p.SoftWrap {
@@ -719,11 +886,17 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		if st.viewH <= 1 {
 			return
 		}
+		if st.softWrap {
+			// The track stands for the document's visual rows; its last row for the top that
+			// shows the document's last row at the bottom of the viewport.
+			ri := st.rowIndex(doc, st.textW, st.tabSize)
+			maxTop := max(0, ri.total-st.viewH)
+			st.scrollY, st.scrollSeg = ri.locate(clampInt((localY*maxTop)/(st.viewH-1), 0, maxTop))
+			refresh()
+			return
+		}
 		st.scrollY = clampInt((localY*st.maxScrollY)/(st.viewH-1), 0, st.maxScrollY)
 		st.scrollSeg = 0
-		if st.softWrap && st.scrollY >= st.maxScrollY {
-			st.scrollY, st.scrollSeg = st.rowLayout(doc, st.textW, st.tabSize).maxTop(st.viewH)
-		}
 		refresh()
 	}
 
@@ -770,7 +943,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	// Keyboard handler for Find/Replace bar when open. The bar owns text entry while it is open (the
 	// document caret is hidden): typing, Space, Backspace, Delete, cut and paste edit the active field
 	// and never the document; navigation, selection, copy and undo/redo still act on the document.
-	handleFindKey := func(ev *layout.SyntheticKeyEvent) bool {
+	handleFindKey := func(ev *matrix.SyntheticKeyEvent) bool {
 		f := &st.find
 		if f.mode == findClosed {
 			return false
@@ -893,7 +1066,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 
 	softRows := func() *rowLayout { return st.rowLayout(doc, st.textW, st.tabSize) }
 
-	handleKey := func(ev *layout.SyntheticKeyEvent) {
+	handleKey := func(ev *matrix.SyntheticKeyEvent) {
 		if handleFindKey(ev) {
 			return
 		}
@@ -1058,21 +1231,16 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 			scrollRowsBy(pageRows)
 			revealCaret()
 			bump(false)
-		case term.KeyTab:
-			if p.TabIndents && !p.ReadOnly {
+		case term.KeyTab, term.KeyBackTab:
+			// Tab with Ctrl, Alt or Super is not an indent (Ctrl+Tab switches panes or tabs):
+			// it is left for the application's key bindings.
+			if p.TabIndents && !p.ReadOnly && ev.Mod&^term.ModShift == 0 {
 				ev.StopPropagation()
-				if ev.Mod.Has(term.ModShift) {
+				if ev.Key == term.KeyBackTab || ev.Mod.Has(term.ModShift) {
 					doc.Outdent()
 				} else {
 					doc.Indent()
 				}
-				revealCaret()
-				bump(true)
-			}
-		case term.KeyBackTab:
-			if p.TabIndents && !p.ReadOnly {
-				ev.StopPropagation()
-				doc.Outdent()
 				revealCaret()
 				bump(true)
 			}
@@ -1392,7 +1560,10 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 							buf.SetCell(r.X+gutterW+sc, y, term.Cell{Rune: ' ', Width: 1, FG: fg, BG: bg, Attrs: attrs, UnderlineColor: ulColor})
 						}
 					}
-				} else if screenCol >= 0 && screenCol < textW {
+				} else if screenCol >= 0 && screenCol+w <= textW {
+					// The whole cluster has to fit: a double-width glyph starting in the last
+					// text column would put its right half on the scrollbar or the border. It
+					// is left out, and the column stays blank.
 					rn, g := clusterGlyph(cl)
 					buf.SetCell(r.X+gutterW+screenCol, y, term.Cell{Rune: rn, Grapheme: g, Width: uint8(w), FG: fg, BG: bg, Attrs: attrs, UnderlineColor: ulColor})
 				}
@@ -1432,10 +1603,10 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 		if hasScrollbar && r.W > 1 {
 			bx := r.X + r.W - 1
 			trackH := codeRows
-			thumbH := min(trackH, max(1, (trackH*viewH)/max(1, lineCount)))
+			thumbH := min(trackH, max(1, (trackH*viewH)/max(1, barTotal)))
 			thumbY := 0
-			if maxScrollY > 0 && trackH > thumbH {
-				thumbY = (min(scrollY, maxScrollY) * (trackH - thumbH)) / maxScrollY
+			if barMaxTop > 0 && trackH > thumbH {
+				thumbY = (min(barTop, barMaxTop) * (trackH - thumbH)) / barMaxTop
 			}
 			for y := 0; y < trackH; y++ {
 				ch := '│'
@@ -1478,7 +1649,13 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 	}, matrix.HostProps{
 		Style: style.Style{FlexGrow: 1, Width: style.Pct(100)},
 		Handlers: matrix.EventHandlers{
-			OnMouseDown: func(ev *layout.SyntheticMouseEvent) {
+			OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+				if ev.Button != term.MouseLeft {
+					// Placing the caret, selecting and dragging the scrollbars are the left
+					// button's. Any other press is not the editor's to act on (nor to keep
+					// from whatever is around it - a context menu, say).
+					return
+				}
 				ev.StopPropagation()
 				focus.Focus()
 				if st.hasScrollbar && ev.LocalX >= st.barX && (!st.hasHScrollbar || ev.LocalY < st.hBarY) {
@@ -1532,7 +1709,7 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 				}
 				bump(false)
 			},
-			OnMouseMove: func(ev *layout.SyntheticMouseEvent) {
+			OnMouseMove: func(ev *matrix.SyntheticMouseEvent) {
 				if st.scrollDrag && ev.Action == term.MouseDrag {
 					ev.StopPropagation()
 					scrollToBar(ev.LocalY)
@@ -1554,12 +1731,12 @@ func codeEditorComponent(c *fiber.Ctx, p Props) matrix.Node {
 					bump(false)
 				}
 			},
-			OnMouseUp: func(ev *layout.SyntheticMouseEvent) {
+			OnMouseUp: func(ev *matrix.SyntheticMouseEvent) {
 				st.dragActive = false
 				st.scrollDrag = false
 				st.hScrollDrag = false
 			},
-			OnWheel: func(ev *layout.SyntheticMouseEvent) {
+			OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 				ev.StopPropagation()
 				switch ev.Action {
 				case term.MouseWheelUp:

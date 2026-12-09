@@ -39,11 +39,22 @@ func (t *compiledMDTemplate) instantiate() editor.DocumentHighlighter {
 			chromaBaseBG: t.chromaBaseBG,
 		}
 	}
-	return noopDocumentHighlighter{}
+	// No engine serves this language: a nil highlighter tells the Markdown
+	// view to render the block as plain code, as it does for a fence without
+	// a language.
+	return nil
 }
 
 // MarkdownHighlighter returns a highlighter factory function suitable for
-// [ui.MarkdownProps.Highlight] in [ui.MarkdownWith].
+// [github.com/nickheyer/matrix/ui.MarkdownProps.Highlight] in
+// [github.com/nickheyer/matrix/ui.MarkdownWith].
+//
+// The factory returns nil, leaving the block unhighlighted, for a fence
+// without a language. With [EngineAuto] a language that has no registered
+// Tree-sitter [Language] (or whose [WithQuery] query does not compile) is
+// highlighted by Chroma instead; with [EngineTreeSitter] it is left
+// unhighlighted too, just as [NewHighlighter] reports an error for it rather
+// than switch engines.
 //
 // Compiled Tree-sitter queries and Chroma lexers are cached per language tag
 // while returning lightweight per-block [editor.DocumentHighlighter] instances
@@ -161,6 +172,12 @@ func buildMarkdownTemplate(langKey string, cfg *config, baseBG chroma.Colour) *c
 				tmpl.tsQuery = q
 				return tmpl
 			}
+		}
+		if cfg.engine == EngineTreeSitter {
+			// Tree-sitter was asked for explicitly: switching to Chroma would
+			// silently override that choice (NewHighlighter refuses the same
+			// request with an error), so the block stays plain.
+			return tmpl
 		}
 	}
 

@@ -1,5 +1,7 @@
 // Package syntax provides Chroma and Tree-sitter syntax highlighting adapters
-// for Matrix's [editor.Highlighter], [editor.DocumentHighlighter], and [ui.MarkdownWith].
+// for Matrix's [github.com/nickheyer/matrix/ui/editor.Highlighter],
+// [github.com/nickheyer/matrix/ui/editor.DocumentHighlighter], and
+// [github.com/nickheyer/matrix/ui.MarkdownWith].
 //
 // It offers:
 //   - [Palette], [PaletteFromTheme], [PaletteFromChromaStyle], and [NormalizeSpans]

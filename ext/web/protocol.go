@@ -10,7 +10,7 @@ const (
 	MsgTheme = "theme"
 	// MsgClipboard carries clipboard text between browser and Matrix runtime.
 	MsgClipboard = "clipboard"
-	// MsgTitle updates the browser document title from Matrix [SetTitle] calls.
+	// MsgTitle updates the browser document title from [WebTerminal.SetTitle] calls.
 	MsgTitle = "title"
 	// MsgPing requests a JSON pong heartbeat response.
 	MsgPing = "ping"

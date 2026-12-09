@@ -63,14 +63,14 @@ type Fiber struct {
 	// Props & State
 	PendingProps  any
 	MemoizedProps any
-	MemoizedState *hook
+	memoizedState *hook
 	ContextDeps   []uint64 // ContextIDs consumed via UseContext (for piercing Memo bailouts)
 	RenderFn      func(ctx any, props any) vdom.Node
 	CompareFn     func(prev, next any) bool
 	PendingChild  []vdom.Node // Element.Children for container elements
 
 	// Effects & Deletions
-	Effects   []*effect
+	effects   []*effect
 	Deletions []*Fiber
 
 	// ErrorBoundary / Suspense / Activity state
@@ -88,6 +88,9 @@ type Fiber struct {
 	// mustRender forces the next render of this fiber to run to completion instead of bailing
 	// out on unchanged props and state: a context it reads changed, or it was woken explicitly.
 	mustRender bool
+	// unmounted is set on both fibers of a pair when a commit deletes them. A deleted fiber is
+	// never reused; the mark keeps an effect error from being routed to a boundary that is gone.
+	unmounted bool
 	// queueMark is the length of the render pass's processed-update-queue list when this
 	// boundary began work, so unwinding to it can forget the queues of the abandoned subtree.
 	queueMark int
@@ -178,8 +181,8 @@ func createWorkInProgress(current *Fiber, pendingProps any) *Fiber {
 	} else {
 		clear(wip.Deletions)
 		wip.Deletions = wip.Deletions[:0]
-		clear(wip.Effects)
-		wip.Effects = wip.Effects[:0]
+		clear(wip.effects)
+		wip.effects = wip.effects[:0]
 	}
 
 	// Only static flags describe the fiber itself; everything else is recomputed by this pass.
@@ -196,7 +199,7 @@ func createWorkInProgress(current *Fiber, pendingProps any) *Fiber {
 	wip.PendingChild = current.PendingChild
 	wip.Child = current.Child
 	wip.MemoizedProps = current.MemoizedProps
-	wip.MemoizedState = current.MemoizedState
+	wip.memoizedState = current.memoizedState
 	wip.ContextDeps = current.ContextDeps
 	wip.Lanes = current.Lanes
 	wip.ChildLanes = current.ChildLanes
@@ -220,27 +223,34 @@ type HookSnapshot struct {
 	Value string
 }
 
-// FiberSnapshot is a lightweight, thread-safe snapshot of a Fiber tree node for DevTools inspection.
+// FiberSnapshot is a lightweight snapshot of a Fiber tree node for DevTools inspection. It is
+// a deep copy holding no reference to the live Fiber or layout trees: once built it never
+// changes, so it may be handed to and read from any goroutine.
 type FiberSnapshot struct {
-	ID               uint64
-	Name             string
-	Key              string
-	Tag              WorkTag
-	Hidden           bool
-	Strict           bool
+	ID     uint64
+	Name   string
+	Key    string
+	Tag    WorkTag
+	Hidden bool
+	Strict bool
+	// DevTools is set on a Portal marked as developer tooling (vdom.PortalProps.DevTools).
+	DevTools         bool
 	DidRender        bool
 	HookCount        int
 	Hooks            []HookSnapshot
 	RenderCount      uint64
 	ActualDuration   time.Duration
 	TreeBaseDuration time.Duration
-	Rect             *layout.Node
-	Bounds           term.Rect
-	HasBounds        bool
-	Children         []*FiberSnapshot
+	// Bounds is the layout rectangle of the fiber's host node when the snapshot was taken;
+	// HasBounds is false for fibers without one (components, fragments, boundaries).
+	Bounds    term.Rect
+	HasBounds bool
+	Children  []*FiberSnapshot
 }
 
-// SnapshotTree builds a read-only inspection tree from a committed Fiber root.
+// SnapshotTree builds a read-only inspection tree from a committed Fiber root. It reads live
+// fibers, hook state and layout nodes, so it must run on the goroutine that drives the
+// Reconciler (see Reconciler.Snapshot).
 func SnapshotTree(root *Fiber) *FiberSnapshot {
 	return snapshotTreeWithSeq(root, 0)
 }
@@ -251,7 +261,7 @@ func snapshotTreeWithSeq(root *Fiber, commitSeq uint64) *FiberSnapshot {
 	}
 	var hookSnaps []HookSnapshot
 	hooks := 0
-	for h := root.MemoizedState; h != nil; h = h.next {
+	for h := root.memoizedState; h != nil; h = h.next {
 		hookSnaps = append(hookSnaps, HookSnapshot{
 			Index: hooks,
 			Kind:  h.kind.String(),
@@ -259,13 +269,19 @@ func snapshotTreeWithSeq(root *Fiber, commitSeq uint64) *FiberSnapshot {
 		})
 		hooks++
 	}
-	var hostNode *layout.Node
 	var bounds term.Rect
 	var hasBounds bool
 	if hn, ok := root.StateNode.(*layout.Node); ok && hn != nil {
-		hostNode = hn
 		bounds = hn.Rect
 		hasBounds = true
+	}
+	devTools := false
+	if root.Tag == Portal {
+		if p, ok := root.MemoizedProps.(vdom.PortalProps); ok {
+			devTools = p.DevTools
+		} else if p, ok := root.PendingProps.(vdom.PortalProps); ok {
+			devTools = p.DevTools
+		}
 	}
 	didRender := commitSeq > 0 && root.LastCommitSeq == commitSeq
 	actualDur := root.ActualDuration
@@ -279,13 +295,13 @@ func snapshotTreeWithSeq(root *Fiber, commitSeq uint64) *FiberSnapshot {
 		Tag:              root.Tag,
 		Hidden:           root.Hidden,
 		Strict:           root.Mode&ModeStrict != 0,
+		DevTools:         devTools,
 		DidRender:        didRender,
 		HookCount:        hooks,
 		Hooks:            hookSnaps,
 		RenderCount:      root.RenderCount,
 		ActualDuration:   actualDur,
 		TreeBaseDuration: root.TreeBaseDuration,
-		Rect:             hostNode,
 		Bounds:           bounds,
 		HasBounds:        hasBounds,
 	}

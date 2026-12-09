@@ -203,3 +203,45 @@ func TestFuncPointerAndNameHelpers(t *testing.T) {
 		t.Fatalf("unexpected MemoFuncNameFromPC: %q vs %q", memo1, memo2)
 	}
 }
+
+// A child list that needs no normalizing is kept as it is, without a copy; one that holds a
+// typed nil is copied, never modified in place.
+func TestFlattenChildrenCopiesOnlyWhenItMustChangeTheList(t *testing.T) {
+	a, b := Text("a", HostProps{}), Text("b", HostProps{})
+	var typedNil *Element
+
+	plain := []Node{a, nil, b, nil, nil}
+	got := flattenChildren(plain)
+	if len(got) != 3 || got[0] != Node(a) || got[1] != nil || got[2] != Node(b) {
+		t.Fatalf("plain list: %v", got)
+	}
+	if &got[0] != &plain[0] {
+		t.Fatalf("a list without typed nils was copied")
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("kept list has spare capacity %d: appending to it would write into the caller's slice", cap(got)-len(got))
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = flattenChildren(plain) }); n != 0 {
+		t.Fatalf("flattenChildren allocated %.0f times for a list it did not have to change", n)
+	}
+
+	holed := []Node{a, typedNil, b, typedNil}
+	got = flattenChildren(holed)
+	if len(got) != 3 || got[0] != Node(a) || got[1] != nil || got[2] != Node(b) {
+		t.Fatalf("list with typed nils: %v", got)
+	}
+	if holed[1] == nil {
+		t.Fatalf("the caller's slice was modified in place")
+	}
+
+	if got := flattenChildren([]Node{nil, typedNil}); got != nil {
+		t.Fatalf("a list of nothing but holes: %v, want nil", got)
+	}
+	if got := flattenChildren(nil); got != nil {
+		t.Fatalf("no children: %v, want nil", got)
+	}
+	leading := flattenChildren([]Node{typedNil, a})
+	if len(leading) != 2 || leading[0] != nil || leading[1] != Node(a) {
+		t.Fatalf("leading typed nil: %v", leading)
+	}
+}

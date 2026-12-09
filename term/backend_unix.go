@@ -4,11 +4,13 @@ package term
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nickheyer/matrix/style"
 	"golang.org/x/sys/unix"
@@ -16,6 +18,15 @@ import (
 
 // UnixTerminal is a raw POSIX/Linux/macOS TTY implementation using golang.org/x/sys/unix,
 // with safe SIGWINCH resize and SIGTSTP/SIGCONT suspend-resume handling.
+//
+// While the terminal is in raw mode, a signal that asks the process to end (SIGTERM, SIGHUP,
+// SIGINT) does not end it on the spot, which would leave the shell a terminal in raw mode on
+// the alternate screen. The first one ends input: Read reports io.EOF, on which an application
+// shuts down as it does when it quits ([Terminal.Restore], then [Terminal.Close]). If the
+// terminal has not been closed three seconds later, or the signal comes again, the terminal is
+// restored from the signal handler and the signal is raised again without the handler, so the
+// process ends the way it would have without one. A signal the process was started ignoring
+// (nohup) stays ignored, and Restore gives the signals their default effect back.
 type UnixTerminal struct {
 	in                 *os.File
 	out                *os.File
@@ -29,6 +40,9 @@ type UnixTerminal struct {
 	caps               Capabilities
 	resizeCh           chan ResizeEvent
 	sigCh              chan os.Signal
+	endCh              chan os.Signal // SIGTERM, SIGHUP, SIGINT (see signalLoop)
+	endGrace           time.Duration  // how long the application has to close the terminal after one
+	ended              atomic.Bool    // handed back to the shell by handBack: no output, no raw mode
 	stopCh             chan struct{}
 	sigOnce            sync.Once
 	wakeR              *os.File
@@ -51,6 +65,21 @@ type UnixTerminal struct {
 // stopProcess stops the process on SIGTSTP (replaced by tests, which cannot stop themselves).
 var stopProcess atomic.Pointer[func()]
 
+// endSignals ask the process to end. In raw mode none of them comes from a key (Ctrl+C is
+// input): they come from kill, a service manager, or the terminal going away.
+var endSignals = [...]os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT}
+
+// defaultEndGrace is how long an application has to shut down after a signal to end before
+// the terminal is taken back from it. Shutting down takes an engine its bounded worker and
+// cleanup grace periods, about a second at most.
+const defaultEndGrace = 3 * time.Second
+
+// raiseSignal raises a signal to end again once the terminal is restored (replaced by tests,
+// which cannot end themselves).
+var raiseSignal atomic.Pointer[func(os.Signal)]
+
+var errTerminalEnded = errors.New("term: the terminal was handed back to the shell on a signal to end the process")
+
 var saveCursorBytes = []byte(SeqSaveCursor)
 
 // OpenDefault opens the active controlling TTY (stdin/stdout).
@@ -71,6 +100,8 @@ func NewUnixTerminal(in, out *os.File) (*UnixTerminal, error) {
 		caps:      DetectCapabilities(),
 		resizeCh:  make(chan ResizeEvent, 8),
 		sigCh:     make(chan os.Signal, 8),
+		endCh:     make(chan os.Signal, 4),
+		endGrace:  defaultEndGrace,
 		stopCh:    make(chan struct{}),
 		wakeR:     wakeR,
 		wakeW:     wakeW,
@@ -123,8 +154,35 @@ func (t *UnixTerminal) ApplyCapabilities(caps Capabilities) {
 		t.schemeNotifyPushed = false
 	}
 	if seq != "" {
-		_, _ = t.out.WriteString(seq)
+		_, _ = t.writeControl(seq)
 	}
+}
+
+// writeControl writes a control sequence that is not part of a frame: mode switches, the
+// window title, the clipboard. It takes outMu like Write does, so the sequence can never land
+// in the middle of a frame that another goroutine is writing (a frame larger than the tty
+// takes in one go is written in pieces, and a sequence cut in two by another is garbage on
+// screen). outMu is the innermost lock: it is taken with mu held, never the other way round.
+//
+// Mode switches are written even while output is held back (they are what hands the terminal
+// to the shell on suspend and takes it back on resume); writeIfLive is for everything else.
+func (t *UnixTerminal) writeControl(seq string) (int, error) {
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
+	return t.out.WriteString(seq)
+}
+
+// writeIfLive is writeControl for output the application asked for (title, clipboard): while
+// the process is suspended, or resumed and not yet repainted, the screen belongs to the shell
+// and such output is dropped like a frame would be.
+func (t *UnixTerminal) writeIfLive(seq string) error {
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
+	if t.held || t.ended.Load() {
+		return nil
+	}
+	_, err := t.out.WriteString(seq)
+	return err
 }
 
 // EnterRaw switches the TTY into raw mode, configures terminal input protocols,
@@ -139,6 +197,13 @@ func (t *UnixTerminal) EnterRaw() error {
 
 	t.sigOnce.Do(func() {
 		signal.Notify(t.sigCh, unix.SIGWINCH, unix.SIGTSTP, unix.SIGCONT)
+		for _, sig := range endSignals {
+			// Taking a signal the process was started ignoring (nohup, a background job of a
+			// non-interactive shell) would make it count again.
+			if !signal.Ignored(sig) {
+				signal.Notify(t.endCh, sig)
+			}
+		}
 		go t.signalLoop()
 	})
 	return nil
@@ -147,6 +212,9 @@ func (t *UnixTerminal) EnterRaw() error {
 func (t *UnixTerminal) enterRawLocked() error {
 	if t.raw {
 		return nil
+	}
+	if t.ended.Load() {
+		return errTerminalEnded
 	}
 	fd := int(t.in.Fd())
 	orig, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
@@ -192,7 +260,7 @@ func (t *UnixTerminal) enterRawLocked() error {
 		seq += SeqEnableColorSchemeNotify
 		t.schemeNotifyPushed = true
 	}
-	_, _ = t.out.WriteString(seq)
+	_, _ = t.writeControl(seq)
 	return nil
 }
 
@@ -225,7 +293,7 @@ func (t *UnixTerminal) restoreLocked() error {
 	if t.altScreen {
 		seq += SeqExitAltScreen
 	}
-	_, _ = t.out.WriteString(seq)
+	_, _ = t.writeControl(seq)
 
 	if t.orig != nil {
 		return unix.IoctlSetTermios(int(t.in.Fd()), ioctlWriteTermios, t.orig)
@@ -234,6 +302,10 @@ func (t *UnixTerminal) restoreLocked() error {
 }
 
 func (t *UnixTerminal) signalLoop() {
+	var (
+		endSig os.Signal        // the signal that asked the process to end, once one has
+		force  <-chan time.Time // runs out when the terminal has not been closed in time
+	)
 	for {
 		select {
 		case <-t.stopCh:
@@ -247,7 +319,72 @@ func (t *UnixTerminal) signalLoop() {
 			case unix.SIGCONT:
 				t.resume()
 			}
+		case sig := <-t.endCh:
+			// The first signal asks the application to shut down, by ending its input. One
+			// that cannot be asked (a blocked Read cannot be interrupted), or that has been
+			// asked already, loses the terminal.
+			if endSig != nil || !t.endInput() {
+				t.handBack(sig)
+				return
+			}
+			endSig = sig
+			timer := time.NewTimer(t.endGrace)
+			defer timer.Stop()
+			force = timer.C
+		case <-force:
+			t.handBack(endSig)
+			return
 		}
+	}
+}
+
+// endInput makes Read report io.EOF from now on, as it does after Close: the wake pipe becomes
+// readable and stays so. It reports false when a blocked Read cannot be interrupted (the pipe
+// could not be created) or the terminal is closed.
+func (t *UnixTerminal) endInput() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.wakeW == nil {
+		return false
+	}
+	_, err := t.wakeW.Write([]byte{1})
+	return err == nil
+}
+
+// handBack gives the terminal back to the shell from the signal handler - the application was
+// asked to shut down and has not, so its UI goroutine is not going to - and lets sig take the
+// course it would have taken without the handler: this terminal stops taking signals and sig is
+// raised again, which ends the process unless the application handles the signal itself.
+// Nothing is written to the terminal afterwards and it does not enter raw mode again.
+func (t *UnixTerminal) handBack(sig os.Signal) {
+	t.outMu.Lock()
+	t.ended.Store(true)
+	parked := t.inlineParked
+	t.inlineParked = false
+	t.outMu.Unlock()
+
+	t.mu.Lock()
+	if !t.altScreen && t.raw {
+		// An inline block stays on the screen. What the shell prints next starts below it:
+		// from the block's last row, which every inline frame saves, where a frame left the
+		// cursor inside the block.
+		seq := "\r\n"
+		if parked {
+			seq = SeqRestoreCursor + seq
+		}
+		_, _ = t.writeControl(seq)
+	}
+	_ = t.restoreLocked()
+	t.mu.Unlock()
+
+	signal.Stop(t.sigCh) // job control is the shell's again, too
+	signal.Stop(t.endCh)
+	if raise := raiseSignal.Load(); raise != nil {
+		(*raise)(sig)
+		return
+	}
+	if s, ok := sig.(unix.Signal); ok {
+		_ = unix.Kill(os.Getpid(), s)
 	}
 }
 
@@ -269,7 +406,7 @@ func (t *UnixTerminal) suspend() {
 		// An inline frame may have left the cursor inside its block (a focused input shows it
 		// there). Every inline frame saves the block's last row; going back to it makes the
 		// shell's "Stopped" message start below the block instead of inside it.
-		_, _ = t.out.WriteString(SeqRestoreCursor)
+		_, _ = t.writeControl(SeqRestoreCursor)
 	}
 	_ = t.restoreLocked()
 	t.mu.Unlock()
@@ -282,6 +419,9 @@ func (t *UnixTerminal) suspend() {
 
 // resume takes the terminal back after the shell continued the process (SIGCONT).
 func (t *UnixTerminal) resume() {
+	if t.ended.Load() {
+		return // handed back for good
+	}
 	// Re-enter raw mode & trigger full redraw on shell `fg` resume.
 	t.mu.Lock()
 	_ = t.enterRawLocked()
@@ -314,6 +454,7 @@ func (t *UnixTerminal) Restore() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	signal.Stop(t.sigCh)
+	signal.Stop(t.endCh)
 	return t.restoreLocked()
 }
 
@@ -374,8 +515,15 @@ func (t *UnixTerminal) Read(p []byte) (int, error) {
 		if fds[1].Revents != 0 {
 			return 0, io.EOF
 		}
-		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
-			return inFile.Read(p)
+		// POLLNVAL (the descriptor is not open any more) is reported by every poll from now
+		// on, immediately: treated as "nothing to read" it would turn this loop into a busy
+		// spin. Reading is what turns each of these conditions into data, EOF or an error.
+		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+			n, err := inFile.Read(p)
+			if n == 0 && err == nil && fds[0].Revents&unix.POLLNVAL != 0 {
+				err = unix.EBADF
+			}
+			return n, err
 		}
 	}
 }
@@ -384,7 +532,7 @@ func (t *UnixTerminal) Read(p []byte) (int, error) {
 func (t *UnixTerminal) Write(p []byte) (int, error) {
 	t.outMu.Lock()
 	defer t.outMu.Unlock()
-	if t.held {
+	if t.held || t.ended.Load() {
 		return len(p), nil
 	}
 	if t.inline.Load() && !t.inlineParked && bytes.Contains(p, saveCursorBytes) {
@@ -409,8 +557,7 @@ func (t *UnixTerminal) ColorProfile() style.ColorProfile {
 
 // SetTitle updates the terminal window title via OSC 2.
 func (t *UnixTerminal) SetTitle(title string) error {
-	_, err := t.out.WriteString(FormatWindowTitle(title))
-	return err
+	return t.writeIfLive(FormatWindowTitle(title))
 }
 
 // CopyClipboard copies text to the host clipboard via OSC 52 when supported.
@@ -421,8 +568,7 @@ func (t *UnixTerminal) CopyClipboard(text string) error {
 	if !osc52 {
 		return nil
 	}
-	_, err := t.out.WriteString(FormatOSC52Clipboard(text))
-	return err
+	return t.writeIfLive(FormatOSC52Clipboard(text))
 }
 
 // Close shuts down the read poll loop and signal watcher and restores the TTY.

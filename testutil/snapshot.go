@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -13,12 +14,27 @@ import (
 	"github.com/nickheyer/matrix/term"
 )
 
-var updateSnapshots = flag.Bool("update", false, "update golden snapshot files")
+// The flag that asks for golden files to be rewritten is -matrix.update: a name of this
+// package's own. (-update, the name such flags usually have, is left to the test binary this
+// package is linked into: a flag can be defined only once, and a package that also defined
+// -update - the application's own golden tests, another snapshot library - would panic while
+// initializing, before any test ran.)
+var updateSnapshots = flag.Bool("matrix.update", false, "update Matrix golden snapshot files")
 
-// shouldUpdateSnapshots reports whether golden snapshots should be written/overwritten.
+// shouldUpdateSnapshots reports whether golden snapshots should be written/overwritten: with
+// -matrix.update, with MATRIX_UPDATE_SNAPSHOTS=1 (or "true"), or with an -update flag that the
+// test binary itself defines and that is set - whoever asks for golden files to be updated
+// that way means these too.
 func shouldUpdateSnapshots() bool {
 	if updateSnapshots != nil && *updateSnapshots {
 		return true
+	}
+	if f := flag.Lookup("update"); f != nil {
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			if on, err := strconv.ParseBool(f.Value.String()); err == nil && on {
+				return true
+			}
+		}
 	}
 	v := strings.TrimSpace(os.Getenv("MATRIX_UPDATE_SNAPSHOTS"))
 	return v == "1" || strings.EqualFold(v, "true")
@@ -37,8 +53,9 @@ func (h *Harness) PlainSnapshotString() string {
 }
 
 // AssertSnapshot compares the current rendered screen (text + cell styles) against the golden file
-// at testdata/snapshots/<name>.snap. Pass `-update` to `go test` (or set MATRIX_UPDATE_SNAPSHOTS=1)
-// to create or update the golden file.
+// at testdata/snapshots/<name>.snap. Pass `-matrix.update` to `go test` (or set
+// MATRIX_UPDATE_SNAPSHOTS=1) to create or update the golden file; an `-update` flag of the test
+// binary's own does it too.
 func (h *Harness) AssertSnapshot(t testing.TB, name string) {
 	t.Helper()
 	assertGolden(t, name, h.SnapshotString())
@@ -77,7 +94,7 @@ func assertGoldenExt(t testing.TB, name, ext, got string) {
 	raw, err := os.ReadFile(snapPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			t.Fatalf("snapshot %s does not exist (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -update` to create it)\n\nActual snapshot:\n%s", snapPath, got)
+			t.Fatalf("snapshot %s does not exist (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -matrix.update` to create it)\n\nActual snapshot:\n%s", snapPath, got)
 		}
 		t.Fatalf("testutil.AssertSnapshot: read %s: %v", snapPath, err)
 	}
@@ -85,7 +102,7 @@ func assertGoldenExt(t testing.TB, name, ext, got string) {
 	want := normalizeNewlines(string(raw))
 	gotNorm := normalizeNewlines(got)
 	if want != gotNorm {
-		t.Fatalf("snapshot mismatch for %s (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -update` if this change is intentional):\n%s",
+		t.Fatalf("snapshot mismatch for %s (run `MATRIX_UPDATE_SNAPSHOTS=1 go test ./...` or `go test <pkg> -matrix.update` if this change is intentional):\n%s",
 			snapPath, formatLineDiff(want, gotNorm))
 	}
 }

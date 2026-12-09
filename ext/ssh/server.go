@@ -2,10 +2,14 @@ package ssh
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"maps"
 	"net"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +29,10 @@ const DefaultProbeTimeout = 350 * time.Millisecond
 const DefaultHandshakeTimeout = 2 * time.Minute
 
 const (
+	// serverIdent is the identification string the server sends (RFC 4253 section 4.2), in a
+	// handshake and when turning a connection away alike.
+	serverIdent = "SSH-2.0-Go"
+
 	// maxIdleTeardownGrace caps how long a session ended by IdleTimeout may take to wind
 	// down (deliver its last output and have the client acknowledge the channel close) before
 	// its connection is closed.
@@ -37,7 +45,23 @@ const (
 	// Backoff bounds for transient Accept errors such as running out of file descriptors.
 	minAcceptBackoff = 5 * time.Millisecond
 	maxAcceptBackoff = time.Second
+
+	// A connection over MaxConnections is given rejectLinger to take its disconnect message and
+	// hang up, and up to maxRejectDrain bytes of its input are read meanwhile. At most
+	// maxRejecting connections are turned away like this concurrently; past that a connection
+	// is closed outright, so a flood of connections cannot hold resources through rejections.
+	rejectLinger   = 2 * time.Second
+	maxRejectDrain = 16 << 10
+	maxRejecting   = 64
+
+	// SSH_DISCONNECT_TOO_MANY_CONNECTIONS (RFC 4253 section 11.1).
+	disconnectTooManyConnections = 12
 )
+
+// tooManyConnectionsReply is what a connection over MaxConnections receives in place of a
+// handshake: the server identification and an unencrypted SSH_MSG_DISCONNECT, which clients
+// report to the user ("Received disconnect from ...: 12: too many connections").
+var tooManyConnectionsReply = disconnectReply(disconnectTooManyConnections, "matrix-ssh: too many connections")
 
 // ErrServerClosed is returned by [Server.Serve] and [Server.ListenAndServe]
 // after [Server.Shutdown] has been called.
@@ -94,6 +118,13 @@ type Config struct {
 	// Zero or negative means unlimited.
 	MaxSessions int
 
+	// MaxConnections bounds concurrent client connections, each counted from accept until it
+	// closes, so connections still in the handshake and authenticated connections without a
+	// session count as well. A connection over the limit is sent an SSH disconnect with
+	// reason "too many connections", which clients show to the user, and closed.
+	// Zero or negative means unlimited.
+	MaxConnections int
+
 	// HandshakeTimeout bounds how long a client may take to complete the SSH
 	// handshake, authentication included. Zero means DefaultHandshakeTimeout;
 	// negative disables the limit.
@@ -115,7 +146,13 @@ type Config struct {
 	// multi-tenant SSH defaults (WithoutDevTools and empty DevToolsSock).
 	BaseOptions []matrix.Option
 
-	// Optional lifecycle hooks invoked when a session begins or ends.
+	// Optional lifecycle hooks. OnSessionStart is called when a client starts a shell or
+	// command, before the Handler runs. OnSessionEnd is called exactly once for every session
+	// OnSessionStart was called for, once that session has ended, with the error that ended
+	// it: nil for a normal exit, why it could not run (the Handler returned a nil root, or
+	// the Matrix engine could not be created), or the panic that crashed it. A session that
+	// crashes ends with exit status 1 and leaves the server and its other sessions running;
+	// without an OnSessionEnd hook the crash is written to the standard logger.
 	OnSessionStart func(*Session)
 	OnSessionEnd   func(*Session, error)
 }
@@ -135,11 +172,13 @@ type Server struct {
 	listeners    map[net.Listener]struct{}
 	rawConns     map[net.Conn]struct{}
 	sshConns     map[*ssh.ServerConn]struct{}
+	rejecting    int // connections being turned away over MaxConnections
 
 	serveWG        sync.WaitGroup
 	connWG         sync.WaitGroup
 	sessionWG      sync.WaitGroup
 	activeSessions atomic.Int64
+	activeConns    atomic.Int64
 }
 
 // NewServer constructs a configured SSH [Server] ready to [Server.Serve] or
@@ -262,12 +301,68 @@ func (s *Server) Serve(ln net.Listener) error {
 			_ = conn.Close()
 			return ErrServerClosed
 		}
+		// The slot is taken here, before any goroutine exists for the connection, and given
+		// back by handleConn as it returns, whichever way the connection ends.
+		if !acquireSlot(&s.activeConns, s.cfg.MaxConnections) {
+			if s.rejecting >= maxRejecting {
+				s.mu.Unlock()
+				_ = conn.Close()
+				continue
+			}
+			s.rejecting++
+			s.rawConns[conn] = struct{}{}
+			s.connWG.Add(1)
+			s.mu.Unlock()
+			go s.rejectConn(conn)
+			continue
+		}
 		s.rawConns[conn] = struct{}{}
 		s.connWG.Add(1)
 		s.mu.Unlock()
 
 		go s.handleConn(conn)
 	}
+}
+
+// rejectConn turns away a connection over MaxConnections. Closing a socket that has unread
+// input resets it, and a client that sees the reset before it has read the disconnect reports
+// only "connection reset", so the client is given rejectLinger to read the message and hang up
+// while its input is read and dropped.
+func (s *Server) rejectConn(conn net.Conn) {
+	defer s.connWG.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.rawConns, conn)
+		s.rejecting--
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	_ = conn.SetDeadline(time.Now().Add(rejectLinger))
+	if _, err := conn.Write(tooManyConnectionsReply); err != nil {
+		return
+	}
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(conn, maxRejectDrain))
+}
+
+// disconnectReply returns the server identification line followed by an unencrypted
+// SSH_MSG_DISCONNECT packet (RFC 4253 sections 4.2, 6 and 11.1).
+func disconnectReply(reason uint32, message string) []byte {
+	payload := ssh.Marshal(&disconnectMsg{Reason: reason, Message: message})
+	// packet_length, padding_length, payload and padding add up to a multiple of 8, with at
+	// least 4 bytes of padding.
+	padding := 8 - (5+len(payload))%8
+	if padding < 4 {
+		padding += 8
+	}
+	out := []byte(serverIdent + "\r\n")
+	out = binary.BigEndian.AppendUint32(out, uint32(1+len(payload)+padding))
+	out = append(out, byte(padding))
+	out = append(out, payload...)
+	return append(out, make([]byte, padding)...)
 }
 
 // isTemporaryAcceptError reports whether an Accept error is transient (EMFILE, ENFILE,
@@ -363,6 +458,12 @@ func (s *Server) ActiveSessions() int {
 	return int(s.activeSessions.Load())
 }
 
+// ActiveConnections returns the current number of open client connections, the count that
+// [Config.MaxConnections] bounds. Connections being turned away over the limit are not counted.
+func (s *Server) ActiveConnections() int {
+	return int(s.activeConns.Load())
+}
+
 func (s *Server) isShuttingDown() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -383,17 +484,22 @@ func (s *Server) closeAllSSHConns() {
 }
 
 func (s *Server) tryAcquireSession() bool {
-	if s.cfg.MaxSessions <= 0 {
-		s.activeSessions.Add(1)
+	return acquireSlot(&s.activeSessions, s.cfg.MaxSessions)
+}
+
+// acquireSlot increments n unless that would take it past limit; a limit of zero or less means
+// unlimited.
+func acquireSlot(n *atomic.Int64, limit int) bool {
+	if limit <= 0 {
+		n.Add(1)
 		return true
 	}
-	limit := int64(s.cfg.MaxSessions)
 	for {
-		cur := s.activeSessions.Load()
-		if cur >= limit {
+		cur := n.Load()
+		if cur >= int64(limit) {
 			return false
 		}
-		if s.activeSessions.CompareAndSwap(cur, cur+1) {
+		if n.CompareAndSwap(cur, cur+1) {
 			return true
 		}
 	}
@@ -405,6 +511,7 @@ func (s *Server) releaseSession() {
 
 func (s *Server) newSSHServerConfig(verifiedKey *ssh.PublicKey) *ssh.ServerConfig {
 	cfg := &ssh.ServerConfig{
+		ServerVersion:               serverIdent,
 		NoClientAuth:                s.cfg.NoClientAuth,
 		PasswordCallback:            s.cfg.PasswordCallback,
 		KeyboardInteractiveCallback: s.cfg.KeyboardInteractiveCallback,
@@ -422,6 +529,7 @@ func (s *Server) newSSHServerConfig(verifiedKey *ssh.PublicKey) *ssh.ServerConfi
 
 func (s *Server) handleConn(conn net.Conn) {
 	defer s.connWG.Done()
+	defer s.activeConns.Add(-1)
 
 	var verifiedKey ssh.PublicKey
 	sshCfg := s.newSSHServerConfig(&verifiedKey)
@@ -669,38 +777,11 @@ func (s *Server) handleSession(sshConn *ssh.ServerConn, pubKey ssh.PublicKey, ch
 		}
 	})
 
-	root, sessOpts := s.handler(sess)
-	if root == nil {
-		err := errors.New("matrix-ssh: handler returned nil root component")
-		exitCode.Store(1)
-		_ = sshTerm.Close()
-		reqWG.Wait()
-		if s.cfg.OnSessionEnd != nil {
-			s.cfg.OnSessionEnd(sess, err)
-		}
-		return
-	}
-
-	opts := s.buildSessionOptions(sshTerm, sessOpts)
-	wrappedRoot := func(_ *matrix.Ctx) matrix.Node {
-		return matrix.Provider(SessionContext, sess, matrix.FC0(root))
-	}
-
-	eng, err := matrix.NewEngineWith(wrappedRoot, opts...)
-	if err != nil {
-		exitCode.Store(1)
-		_ = sshTerm.Close()
-		reqWG.Wait()
-		if s.cfg.OnSessionEnd != nil {
-			s.cfg.OnSessionEnd(sess, err)
-		}
-		return
-	}
-
+	// OnSessionStart runs before the Handler, so that OnSessionEnd - which reports why a session
+	// could not run as well as how it ended - always follows a start, exactly once.
 	if s.cfg.OnSessionStart != nil {
 		s.cfg.OnSessionStart(sess)
 	}
-
 	var runErr error
 	defer func() {
 		_ = sshTerm.Restore()
@@ -711,10 +792,45 @@ func (s *Server) handleSession(sshConn *ssh.ServerConn, pubKey ssh.PublicKey, ch
 		}
 	}()
 
-	runErr = eng.RunContext(sessCtx)
+	runErr = s.runSession(sessCtx, sess, sshTerm)
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		exitCode.Store(1)
 	}
+}
+
+// runSession runs the application of a session until it ends and returns the error that ended
+// it. A panic out of the Handler or the Matrix runtime (an error the application does not
+// catch) ends that session, not the server and everybody else's sessions with it: it comes
+// back as an error. With no OnSessionEnd hook to hand it to, it is logged.
+func (s *Server) runSession(ctx context.Context, sess *Session, sshTerm *SSHTerminal) (err error) {
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		if perr, ok := p.(error); ok {
+			err = fmt.Errorf("matrix-ssh: session crashed: %w", perr)
+		} else {
+			err = fmt.Errorf("matrix-ssh: session crashed: %v", p)
+		}
+		if s.cfg.OnSessionEnd == nil {
+			log.Printf("matrix-ssh: session of %q from %v crashed: %v\n%s", sess.User, sess.RemoteAddr, p, debug.Stack())
+		}
+	}()
+
+	root, sessOpts := s.handler(sess)
+	if root == nil {
+		return errors.New("matrix-ssh: handler returned nil root component")
+	}
+	opts := s.buildSessionOptions(sshTerm, sessOpts)
+	wrappedRoot := func(_ *matrix.Ctx) matrix.Node {
+		return matrix.Provider(SessionContext, sess, matrix.FC0(root))
+	}
+	eng, err := matrix.NewEngineWith(wrappedRoot, opts...)
+	if err != nil {
+		return err
+	}
+	return eng.RunContext(ctx)
 }
 
 // awaitIdleTeardown runs once IdleTimeout has cancelled a session. The session now writes its
@@ -755,6 +871,12 @@ type execRequestMsg struct {
 
 type exitStatusMsg struct {
 	Status uint32
+}
+
+type disconnectMsg struct {
+	Reason   uint32 `sshtype:"1"`
+	Message  string
+	Language string
 }
 
 func awaitSessionStart(ctx context.Context, sshTerm *SSHTerminal, reqs <-chan *ssh.Request, touchActivity func()) ([]string, bool) {

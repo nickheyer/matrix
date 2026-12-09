@@ -442,7 +442,7 @@ func TestVirtualListYieldedTransitionPreemptedBySyncLaneRollsBackCleanly(t *test
 	baseRowHits := rowHits
 	baseSibHits := sibHits
 	yielded := false
-	rec.ShouldYield = func() bool {
+	rec.SetShouldYield(func() bool {
 		if rowHits > baseRowHits && sibHits == baseSibHits && !yielded {
 			yielded = true
 			rec.RunWithUrgentLane(func() {
@@ -452,7 +452,7 @@ func TestVirtualListYieldedTransitionPreemptedBySyncLaneRollsBackCleanly(t *test
 			return true
 		}
 		return false
-	}
+	})
 
 	committed, more := rec.PerformWork(50 * time.Millisecond)
 	if committed || !more || !yielded {
@@ -461,7 +461,7 @@ func TestVirtualListYieldedTransitionPreemptedBySyncLaneRollsBackCleanly(t *test
 	}
 
 	// Preempt with urgent SyncLane! SyncLane must commit "b1\nb1-line2" cleanly with original rows.
-	rec.ShouldYield = nil
+	rec.SetShouldYield(nil)
 	committed2, more2 := rec.PerformWork(50 * time.Millisecond)
 	if !committed2 || !more2 {
 		t.Fatalf("expected SyncLane commit with transition still pending (committed=%v more=%v)", committed2, more2)
@@ -595,5 +595,56 @@ func TestHeightTreeLazyCallbackQueriesOnlyOnDemand(t *testing.T) {
 	ht.resize(1_000_000, 1)
 	if calls != 0 {
 		t.Fatalf("grow resize called heightAt %d times, want 0", calls)
+	}
+}
+
+// A lazy tree (heights from a function, read on demand) estimates the rows it has not read
+// yet at the default height - the one it was last resized with, not the one it was made with.
+func TestHeightTreeLazyResizeAdoptsNewDefaultHeight(t *testing.T) {
+	// Rows 0..4 report a height; the rest report none (0) and fall back to the default.
+	heightAt := func(i int) int {
+		if i < 5 {
+			return 2
+		}
+		return 0
+	}
+	tree := newHeightTree(10, 1, heightAt)
+	tree.ensureIndex(2) // rows 0..2 read: 6 cells
+	if got, want := tree.totalHeight(), 6+7*1; got != want {
+		t.Fatalf("total before resize = %d, want %d", got, want)
+	}
+
+	tree.resize(20, 4)
+	if got, want := tree.totalHeight(), 6+17*4; got != want {
+		t.Fatalf("total after resize(20, 4) = %d, want %d: unread rows must be estimated at the new default", got, want)
+	}
+	// Rows read from now on that report no height of their own take the new default too.
+	if got := tree.rowHeight(7); got != 4 {
+		t.Fatalf("row 7 (no height of its own) = %d cells, want the new default 4", got)
+	}
+	if got, want := tree.offsetOf(8), 5*2+3*4; got != want {
+		t.Fatalf("offsetOf(8) = %d, want %d", got, want)
+	}
+	// Everything read: the total is exact, and equal to a tree built with the new default.
+	tree.ensureIndex(19)
+	fresh := newHeightTree(20, 4, heightAt)
+	fresh.ensureIndex(19)
+	if tree.totalHeight() != fresh.totalHeight() || tree.totalHeight() != 5*2+15*4 {
+		t.Fatalf("total = %d, a tree built with the new default has %d, want %d", tree.totalHeight(), fresh.totalHeight(), 5*2+15*4)
+	}
+
+	// Shrinking below what was read and changing the default again.
+	tree.resize(3, 9)
+	if got := tree.totalHeight(); got != 6 {
+		t.Fatalf("total after shrinking to the 3 read rows = %d, want 6", got)
+	}
+	tree.resize(6, 9)
+	if got, want := tree.totalHeight(), 6+3*9; got != want {
+		t.Fatalf("total after growing again with default 9 = %d, want %d", got, want)
+	}
+	// A default that is not positive is taken as 1, as everywhere else.
+	tree.resize(6, 0)
+	if got, want := tree.totalHeight(), 6+3*1; got != want {
+		t.Fatalf("total with default 0 = %d, want %d", got, want)
 	}
 }

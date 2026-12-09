@@ -123,15 +123,7 @@ func schedRoot(c *Ctx, w *schedWorld) vdom.Node {
 
 // resolveNow completes a manually created Resource synchronously, waking its subscribers.
 func resolveNow(r *Resource[string]) {
-	r.mu.Lock()
-	r.done = true
-	r.data = "ok"
-	ls := r.listeners
-	r.listeners = nil
-	r.mu.Unlock()
-	for _, fn := range ls {
-		fn()
-	}
+	r.resolve("ok", nil)
 }
 
 type schedState struct {
@@ -177,7 +169,7 @@ func FuzzSchedulingModel(f *testing.F) {
 			w.cells[i] = &schedCell{}
 		}
 		r := NewReconciler(nil, nil)
-		r.StrictMode = strict
+		r.SetStrictMode(strict)
 		r.Render(FC(schedRoot, w))
 
 		var base schedState

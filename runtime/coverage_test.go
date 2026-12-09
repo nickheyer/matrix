@@ -647,8 +647,9 @@ func TestMetricsCommitsFlameTreeAndBounds(t *testing.T) {
 		DidRender: true,
 		Children: []*fiber.FiberSnapshot{
 			{
-				ID:  2,
-				Tag: fiber.Portal,
+				ID:       2,
+				Tag:      fiber.Portal,
+				DevTools: true,
 				Children: []*fiber.FiberSnapshot{
 					{ID: 3, Tag: fiber.FunctionComponent, Name: "devtools.devToolsComponent"},
 				},

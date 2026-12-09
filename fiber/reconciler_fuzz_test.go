@@ -130,7 +130,7 @@ func countActiveTrackedEffects(f *Fiber, inHidden bool) int64 {
 	}
 	var sum int64
 	if !inHidden && (f.Tag == FunctionComponent || f.Tag == MemoComponent) {
-		for hk := f.MemoizedState; hk != nil; hk = hk.next {
+		for hk := f.memoizedState; hk != nil; hk = hk.next {
 			if eff, ok := hk.memoizedState.(*effect); ok && eff != nil && eff.state.isActive() {
 				sum++
 			}
@@ -156,7 +156,7 @@ func FuzzKeyedReconciliation(f *testing.F) {
 		byteAt := func(i int) byte { return script[i%len(script)] }
 
 		r := NewReconciler(nil, nil)
-		r.StrictMode = byteAt(0)%3 == 0
+		r.SetStrictMode(byteAt(0)%3 == 0)
 		tracker := &fuzzEffectTracker{}
 
 		frames := int(byteAt(1)%5) + 2

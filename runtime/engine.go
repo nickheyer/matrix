@@ -69,6 +69,7 @@ type keySub struct {
 	id      uint64
 	scopeID string
 	global  bool
+	capture bool // sees keys before the focused element (SubscribeKeyCapture)
 	fn      func(*layout.SyntheticKeyEvent)
 }
 
@@ -117,6 +118,7 @@ type Engine struct {
 	flashPrevH        int
 	highlightRect     *term.Rect
 	hoveredNode       *layout.Node
+	hoverPath         []*layout.Node   // Render-goroutine owned: hoveredNode and its ancestors when it was last hit
 	mouseShape        style.MouseShape // Pointer shape last sent to the terminal (render goroutine only)
 	capturedNode      *layout.Node
 	hoverScratch      []*layout.Node // Render-goroutine owned
@@ -164,7 +166,9 @@ type Engine struct {
 	runDone     chan struct{}
 	runDoneOnce sync.Once
 	// abandoned is set once the emergency exit took the terminal away from a hung UI goroutine.
-	abandoned     atomic.Bool
+	abandoned atomic.Bool
+	// tornDown is set when Run has shut the engine down (Run's goroutine only).
+	tornDown      bool
 	emergencyOnce sync.Once
 	// Shutdown patience (see shutdown and armEmergencyExit).
 	workerGrace    time.Duration
@@ -290,7 +294,7 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 	// Components using UseFocus subscribe to focus changes and re-render on their own. The
 	// root refresh keeps code that reads ActiveFocusID during render up to date as well.
 	e.focus = NewFocusManager(func() {
-		e.scheduleRootRefresh(fiber.SyncLane)
+		e.scheduleRootRefresh()
 	})
 
 	container := layout.NewNode(layout.KindBox, "Viewport")
@@ -299,22 +303,25 @@ func NewEngine(rootFn func(c *fiber.Ctx) vdom.Node, opts Options) (*Engine, erro
 	container.Style.Height = style.Cells(h)
 
 	e.reconciler = fiber.NewReconciler(container, e)
-	e.reconciler.StrictMode = opts.StrictMode
-	e.reconciler.OnSchedule = func(_ fiber.Lanes) {
+	e.reconciler.SetStrictMode(opts.StrictMode)
+	e.reconciler.SetOnSchedule(func(_ fiber.Lanes) {
 		e.wake()
-	}
-	e.reconciler.ShouldYield = func() bool {
+	})
+	e.reconciler.SetShouldYield(func() bool {
 		return e.events.pending() > 0
-	}
+	})
 
-	// Mount root wrapper (provides ThemeContext + ErrorBoundary + optional DevTools Portal).
+	// Mount the root wrapper (provides ThemeContext and the optional DevTools Portal). It adds
+	// no ErrorBoundary: an error no boundary of the application catches is fatal.
 	e.reconciler.Render(e.buildRootElement())
 	return e, nil
 }
 
-// buildRootElement wraps the user's app in a reactive shell with ThemeContext and optional DevTools overlay.
-// Uses a package-level component function (rootShellComponent) so Fiber TypeID is guaranteed stable
-// across Go compiler inlining on all Go versions and architectures.
+// buildRootElement wraps the user's app in rootShellComponent, the shell that provides
+// ThemeContext and, while DevTools is open, its overlay Portal. The shell reads the theme and
+// the DevTools state from the Engine when it renders, so scheduleRootRefresh re-renders it
+// whenever either changes. It is a package-level function, which keeps its Fiber TypeID - and
+// with it the whole mounted application below - stable across those re-renders.
 func (e *Engine) buildRootElement() vdom.Node {
 	return fiber.FC(rootShellComponent, e)
 }
@@ -331,7 +338,7 @@ func rootShellComponent(c *fiber.Ctx, e *Engine) vdom.Node {
 		children = append(children, fiber.FC0(e.rootFn))
 	}
 	if dtOpen && dtFactory != nil {
-		children = append(children, vdom.Portal(vdom.PortalProps{ZIndex: 9999}, dtFactory(e)))
+		children = append(children, vdom.Portal(vdom.PortalProps{ZIndex: 9999, DevTools: true}, dtFactory(e)))
 	}
 	return vdom.Provider(fiber.ThemeContext, th, children...)
 }
@@ -343,8 +350,7 @@ func (e *Engine) RunContext(ctx context.Context) error {
 		return e.Run()
 	}
 	if err := ctx.Err(); err != nil {
-		e.Quit()
-		_ = e.term.Close()
+		e.abortStart()
 		return err
 	}
 	done := make(chan struct{})
@@ -364,6 +370,11 @@ func (e *Engine) RunContext(ctx context.Context) error {
 }
 
 // Run starts the full multi-goroutine terminal application and blocks until Quit.
+//
+// When Run returns, the engine is shut down and its terminal closed. When a panic leaves Run
+// instead (an error no ErrorBoundary caught), the engine is shut down as well - nothing of it
+// keeps running and the terminal's modes are restored - but the terminal is left open: code
+// that recovers the panic can still use it to report the failure, and must close it.
 func (e *Engine) Run() error {
 	defer e.runDoneOnce.Do(func() { close(e.runDone) })
 	e.loopActive.Store(true)
@@ -373,6 +384,7 @@ func (e *Engine) Run() error {
 	}
 	if !e.opts.Headless {
 		if err := e.term.EnterRaw(); err != nil {
+			e.abortStart()
 			return err
 		}
 		defer func() {
@@ -382,6 +394,19 @@ func (e *Engine) Run() error {
 			_ = e.term.SetTitle(e.opts.Title)
 		}
 	}
+
+	// A panic on its way out of the loop (a component outside any ErrorBoundary, an event
+	// handler) passes the shutdown the loop ends with. It is the caller's to recover - a server
+	// that runs an engine per session stays up when a session crashes - so the engine it leaves
+	// behind is torn down all the same: flusher, effect runner, workers and timers stop, the
+	// tree's effects are cleaned up and the terminal's modes are restored. Only closing the
+	// terminal is left to the caller (see teardown), which also ends the input reader.
+	defer func() {
+		if !e.tornDown {
+			e.Quit()
+			e.teardown(true)
+		}
+	}()
 
 	// 1. Start dedicated non-blocking input reader goroutine.
 	go e.inputLoop()
@@ -609,7 +634,37 @@ func (e *Engine) startFlusher() {
 	}()
 }
 
-func (e *Engine) shutdown() {
+// abortStart tears down an engine whose render loop is never going to run: RunContext was
+// handed a context that is already cancelled, or the terminal could not be put into raw mode.
+// Nothing was written to the terminal, so there is nothing to restore on it; everything else is
+// what shutdown does - the engine's context is cancelled (workers and timers stop), whatever
+// the caller already mounted by stepping the engine is unmounted so its effects are cleaned
+// up, the terminal is closed, and Run counts as finished.
+func (e *Engine) abortStart() {
+	e.Quit()
+	e.mu.Lock()
+	remoteSrv := e.remoteDevTools
+	e.remoteDevTools = nil
+	e.mu.Unlock()
+	if remoteSrv != nil {
+		_ = remoteSrv.Close()
+	}
+	e.cancel()
+	e.workerMu.Lock()
+	e.workersClosed = true
+	e.workerMu.Unlock()
+	waitBounded(e.workerGrace, e.workerWG.Wait)
+	waitBounded(e.unmountGrace, e.reconciler.Unmount)
+	_ = e.term.Close()
+	e.runDoneOnce.Do(func() { close(e.runDone) })
+}
+
+func (e *Engine) shutdown() { e.teardown(false) }
+
+// teardown is the end of Run: everything the engine started is stopped and the terminal is
+// given back. afterPanic says that a panic is leaving Run rather than Run returning.
+func (e *Engine) teardown(afterPanic bool) {
+	e.tornDown = true
 	e.clearOverflowTooltip()
 	e.mu.Lock()
 	remoteSrv := e.remoteDevTools
@@ -646,7 +701,23 @@ func (e *Engine) shutdown() {
 	e.workersClosed = true
 	e.workerMu.Unlock()
 	waitBounded(e.workerGrace, e.workerWG.Wait)
-	waitBounded(e.unmountGrace, e.reconciler.Unmount)
+	unmount := e.reconciler.Unmount
+	if afterPanic {
+		// The tree is in whatever state the panic left it in. A cleanup that panics over it
+		// must not turn a panic the caller can recover into one nobody can (it would be
+		// raised on the goroutine waitBounded starts).
+		unmount = func() {
+			defer func() { _ = recover() }()
+			e.reconciler.Unmount()
+		}
+	}
+	waitBounded(e.unmountGrace, unmount)
+	if afterPanic {
+		// The terminal's modes are restored; the transport stays open for whoever recovers
+		// the panic. It is their only way to tell the other end what happened (an exit
+		// status over SSH, an exit frame to a browser) before they close it.
+		return
+	}
 	_ = e.term.Close()
 }
 
@@ -1001,8 +1072,16 @@ func (e *Engine) healGraphics() {
 	e.mu.Lock()
 	ids := e.gfxErrIDs
 	e.gfxErrIDs = nil
+	due := e.gfxHealDue
 	e.gfxHealDue = false
 	e.mu.Unlock()
+	if due {
+		// The debounce timer has fired: none is pending any more. Whatever this frame decides
+		// - nothing left to heal, or (with a Clock whose timers run ahead of its Now) a heal
+		// that is still not due - the next deferral has to arm a timer of its own, or the loss
+		// would stay pending with nothing left to wake the loop for it.
+		e.gfxHealArmed = false
+	}
 
 	for _, id := range ids {
 		e.renderer.ReportGraphicsError(id)
@@ -1344,7 +1423,7 @@ func (e *Engine) handleEvent(ev term.Event) {
 		for _, s := range subs {
 			s.fn(r)
 		}
-		e.scheduleRootRefresh(fiber.SyncLane)
+		e.scheduleRootRefresh()
 
 	case term.KeyEvent:
 		e.clearOverflowTooltip()
@@ -1358,6 +1437,21 @@ func (e *Engine) handleEvent(ev term.Event) {
 		activeID := e.focus.Active()
 		focusedNode := findFocusedNode(e.reconciler.Container(), e.reconciler.Portals(), activeID)
 		syn.Target = focusedNode
+
+		// 0. Capture subscribers (UseKeyCapture), newest first: a key whose meaning is settled
+		// before it is anybody's input - the one that continues a keymap's chord in progress -
+		// is taken here, ahead of the focused element.
+		var captures []keySub
+		e.mu.Lock()
+		for _, s := range e.keySubs {
+			if s.capture {
+				captures = append(captures, s)
+			}
+		}
+		e.mu.Unlock()
+		for i := len(captures) - 1; i >= 0 && !syn.PropagationStopped(); i-- {
+			captures[i].fn(syn)
+		}
 
 		// 1. Focused host node OnKeyDown (bubbling up).
 		for cur := focusedNode; cur != nil && !syn.PropagationStopped(); cur = cur.Parent {
@@ -1445,20 +1539,12 @@ func (e *Engine) handleEvent(ev term.Event) {
 			e.capturedNode = nil
 			e.mu.Unlock()
 		}
-		e.mu.Lock()
-		prevHover := e.hoveredNode
-		if captured == nil {
-			e.hoveredNode = hitTarget
-		}
-		e.mu.Unlock()
-
-		if captured == nil && prevHover != hitTarget {
-			e.dispatchHoverChange(prevHover, hitTarget, ev)
-		}
-		// The pointer takes the shape of what it is over; during a drag, of what is dragged.
+		// The pointer takes the shape of what it is over; during a drag, of what is dragged,
+		// and what was hovered when the drag began stays hovered until it ends.
 		if captured != nil {
 			e.showMouseShape(captured)
 		} else {
+			e.moveHover(hitTarget, ev)
 			e.showMouseShape(hitTarget)
 		}
 
@@ -1507,6 +1593,15 @@ func (e *Engine) handleEvent(ev term.Event) {
 			layout.DispatchMouseEvent(target, syn, func(h layout.EventHandlers) func(*layout.SyntheticMouseEvent) {
 				return h.OnMouseUp
 			})
+			if captured != nil {
+				// The drag is over: hover and pointer shape follow the pointer again, starting
+				// with where it is right now. A terminal reports no motion for a pointer that
+				// is simply released, so waiting for the next move could leave the element
+				// under it unhovered, and the dragged element's pointer shape on screen,
+				// indefinitely.
+				e.moveHover(hitTarget, ev)
+				e.showMouseShape(hitTarget)
+			}
 		case term.MouseMove, term.MouseDrag:
 			if ev.Action == term.MouseMove && captured == nil && !e.opts.DisableOverflowTooltips {
 				e.updateOverflowHover(findTruncatedTextAt(hitTarget, ev.X, ev.Y))
@@ -1561,6 +1656,46 @@ func (e *Engine) setMouseShape(shape style.MouseShape) {
 	e.termWriteMu.Lock()
 	_, _ = io.WriteString(e.term, term.FormatMouseShape(shape, caps.MouseShapeX11Names()))
 	e.termWriteMu.Unlock()
+}
+
+// moveHover records next as the node under the pointer and delivers the leave / enter events
+// of the move. Render goroutine only.
+//
+// The node hovered so far may have been unmounted since the pointer last moved. It gets no
+// OnMouseLeave then - its handlers belong to a component that is gone - and the move is
+// treated as starting from its nearest ancestor that is still mounted (the hover path is
+// remembered for this: an unmounted node no longer links to what it was attached to). The
+// ancestors the pointer is still inside are thereby neither left nor entered a second time,
+// and the ones it did leave still hear about it.
+func (e *Engine) moveHover(next *layout.Node, ev term.MouseEvent) {
+	e.mu.Lock()
+	prev := e.hoveredNode
+	e.hoveredNode = next
+	e.mu.Unlock()
+
+	if prev != next {
+		if prev != nil {
+			root, portals := e.reconciler.Container(), e.reconciler.Portals()
+			if !isNodeMounted(root, portals, prev) {
+				prev = nil
+				for _, anc := range e.hoverPath {
+					if isNodeMounted(root, portals, anc) {
+						prev = anc
+						break
+					}
+				}
+			}
+		}
+		if prev != next {
+			e.dispatchHoverChange(prev, next, ev)
+		}
+	}
+	// Remember the path as it is now, also when the target did not change: its ancestors may.
+	clear(e.hoverPath)
+	e.hoverPath = e.hoverPath[:0]
+	for n := next; n != nil; n = n.Parent {
+		e.hoverPath = append(e.hoverPath, n)
+	}
 }
 
 // dispatchHoverChange delivers OnMouseLeave / OnMouseEnter for a pointer that moved from prev
@@ -1727,7 +1862,7 @@ func (e *Engine) applyProbedCapabilities(caps term.Capabilities, scheduleRefresh
 			e.forceFull = true
 			e.mu.Unlock()
 		}
-		e.scheduleRootRefresh(fiber.SyncLane)
+		e.scheduleRootRefresh()
 	}
 }
 
@@ -1869,9 +2004,10 @@ func (e *Engine) wake() {
 	}
 }
 
-func (e *Engine) scheduleRootRefresh(lane fiber.Lanes) {
+// scheduleRootRefresh re-renders the root shell (see buildRootElement) on SyncLane, the lane
+// Reconciler.Render always uses.
+func (e *Engine) scheduleRootRefresh() {
 	e.reconciler.Render(e.buildRootElement())
-	_ = lane
 }
 
 // --- Public Engine inspection & control API (used by DevTools, tests, and apps) ---
@@ -1891,7 +2027,7 @@ func (e *Engine) SetTheme(th *style.Theme) {
 	e.manualTheme = true
 	e.forceFull = true
 	e.mu.Unlock()
-	e.scheduleRootRefresh(fiber.SyncLane)
+	e.scheduleRootRefresh()
 }
 
 // Theme returns the currently active theme.
@@ -1913,7 +2049,7 @@ func (e *Engine) ToggleDevTools() {
 	}
 	e.forceFull = true
 	e.mu.Unlock()
-	e.scheduleRootRefresh(fiber.SyncLane)
+	e.scheduleRootRefresh()
 }
 
 // DevToolsOpen reports whether the DevTools overlay is active.
@@ -1974,12 +2110,13 @@ func (e *Engine) applyPaintFlashing(back *term.Buffer) {
 		return
 	}
 	tint := style.RGBA(247, 118, 142, 95)
+	backdrop := back.Caps.DefaultBackdrop()
 	for i := 0; i < n; i++ {
 		cur := back.Cells[i]
 		prev := e.flashPrevCells[i]
 		e.flashPrevCells[i] = cur
 		if !cur.Equal(prev) {
-			cur.BG = tint.BlendOver(cur.BG)
+			cur.BG = tint.BlendOverBackdrop(cur.BG, backdrop)
 			back.Cells[i] = cur
 			y := i / back.Width
 			if y < len(back.DirtyRows) {
@@ -2033,6 +2170,20 @@ func (e *Engine) FiberTreeSnapshot() *fiber.FiberSnapshot {
 	e.mu.Unlock()
 	e.wake()
 	return snap
+}
+
+// VisitHostNodes calls fn with the live layout node of every mounted host element in Fiber tree
+// order (Portal content included, hidden Activity content excluded) until fn returns false.
+//
+// Live layout nodes belong to the goroutine that renders. This is for callers that drive the
+// engine themselves (Headless stepping, tests); while Run's render loop is active it visits
+// nothing and returns false.
+func (e *Engine) VisitHostNodes(fn func(*layout.Node) bool) bool {
+	if e.loopActive.Load() {
+		return false
+	}
+	e.reconciler.VisitHostNodes(fn)
+	return true
 }
 
 // ensureTreeSnapshot captures the Fiber tree when someone is waiting for a snapshot that does
@@ -2124,9 +2275,20 @@ func (e *Engine) MoveFocus(dir fiber.FocusDirection) bool {
 // SubscribeKey registers a global or focus-scoped keyboard event listener and returns
 // an unsubscribe cleanup function.
 func (e *Engine) SubscribeKey(scopeID string, global bool, fn func(*layout.SyntheticKeyEvent)) fiber.Cleanup {
+	return e.subscribeKey(keySub{scopeID: scopeID, global: global, fn: fn})
+}
+
+// SubscribeKeyCapture implements [fiber.KeyCapturer]: fn sees every key event before the
+// focused element and the SubscribeKey subscribers do, the newest capture subscriber first.
+func (e *Engine) SubscribeKeyCapture(fn func(*layout.SyntheticKeyEvent)) fiber.Cleanup {
+	return e.subscribeKey(keySub{capture: true, fn: fn})
+}
+
+func (e *Engine) subscribeKey(sub keySub) fiber.Cleanup {
 	id := e.subSeq.Add(1)
+	sub.id = id
 	e.mu.Lock()
-	e.keySubs = append(e.keySubs, keySub{id: id, scopeID: scopeID, global: global, fn: fn})
+	e.keySubs = append(e.keySubs, sub)
 	e.mu.Unlock()
 	return func() {
 		e.mu.Lock()

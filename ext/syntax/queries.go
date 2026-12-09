@@ -1153,6 +1153,29 @@ type qToken struct {
 	pos  int
 }
 
+// describe names t the way it is written in the query, for error messages
+// (val holds a capture, predicate or field name without its sigil).
+func (t qToken) describe() string {
+	switch t.kind {
+	case qEOF:
+		return "end of query"
+	case qCapture:
+		return fmt.Sprintf("capture %q", "@"+t.val)
+	case qPredicate:
+		return fmt.Sprintf("predicate %q", "#"+t.val)
+	case qField:
+		return fmt.Sprintf("field %q", t.val+":")
+	case qNegField:
+		return fmt.Sprintf("negated field %q", "!"+t.val)
+	case qIdent:
+		return fmt.Sprintf("node name %q", t.val)
+	case qString:
+		return fmt.Sprintf("string %q", t.val)
+	default:
+		return fmt.Sprintf("%q", t.val)
+	}
+}
+
 func lexQuery(src string) ([]qToken, error) {
 	var toks []qToken
 	n := len(src)
@@ -1392,7 +1415,7 @@ func (p *queryParser) parseElemQuant(allowField, allowQuant bool) (*patternElem,
 		p.next()
 		el = &patternElem{kind: elemWildAny}
 	default:
-		return nil, fmt.Errorf("syntax query offset %d: unexpected token %q (%v)", tok.pos, tok.val, tok.kind)
+		return nil, fmt.Errorf("syntax query offset %d: unexpected %s", tok.pos, tok.describe())
 	}
 	if err != nil {
 		return nil, err

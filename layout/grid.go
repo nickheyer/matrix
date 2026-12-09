@@ -752,13 +752,7 @@ func layoutGridChildren(parent *Node, childClip term.Rect, lp *layoutPass) {
 		if !needIntrinsic {
 			continue
 		}
-		var cw int
-		if rw, ok := ch.Style.Width.Resolve(innerW); ok {
-			cw = rw
-		} else {
-			cw, _ = measureIntrinsic(ch, max(0, innerW-ch.Style.Margin.Horizontal()), max(0, innerH-ch.Style.Margin.Vertical()))
-		}
-		cw = clampSize(cw, ch.Style.MinWidth, ch.Style.MaxWidth) + ch.Style.Margin.Horizontal()
+		cw, _ := gridItemContribW(ch, innerW, innerH)
 		colContribs = append(colContribs, trackContrib{start: pl.col, span: pl.colSpan, need: cw})
 	}
 	colSizes := resolveTracks(colTracks, colGap, innerW, innerW > 0, true, colContribs)
@@ -780,13 +774,7 @@ func layoutGridChildren(parent *Node, childClip term.Rect, lp *layoutPass) {
 			continue
 		}
 		cellW := max(0, spanExtent(colSizes, pl.col, pl.colSpan, colGap)-ch.Style.Margin.Horizontal())
-		var chH int
-		if rh, ok := ch.Style.Height.Resolve(innerH); ok {
-			chH = rh
-		} else {
-			_, chH, _ = gridItemHeight(parent, ch, cellW, max(0, innerH-ch.Style.Margin.Vertical()))
-		}
-		chH = clampSize(chH, ch.Style.MinHeight, ch.Style.MaxHeight) + ch.Style.Margin.Vertical()
+		chH, _ := gridItemContribH(parent, ch, cellW, innerH)
 		rowContribs = append(rowContribs, trackContrib{start: pl.row, span: pl.rowSpan, need: chH})
 	}
 	rowSizes := resolveTracks(rowTracks, rowGap, innerH, innerH > 0, true, rowContribs)
@@ -860,6 +848,75 @@ func layoutGridChildren(parent *Node, childClip term.Rect, lp *layoutPass) {
 	}
 }
 
+// gridItemContribW is what a grid item asks of the column tracks it spans: its margin-box
+// width. availW and availH are the grid's inner extents. A fixed width is taken as it is. A
+// percentage width is a percentage of the item's grid area, whose size is the very thing
+// being worked out here, so - as CSS does for a percentage of an indefinite size - the item
+// contributes its content width, exactly like an auto-width item; the percentage is applied
+// once the area is known (layoutGridChildren, phase 3). The bool reports whether the
+// measurement depends on availH.
+func gridItemContribW(ch *Node, availW, availH int) (int, bool) {
+	var cw int
+	dependsH := false
+	measureIt := func() {
+		cw, _, dependsH = measure(ch, max(0, availW-ch.Style.Margin.Horizontal()), max(0, availH-ch.Style.Margin.Vertical()))
+	}
+	switch ch.Style.Width.Unit {
+	case style.UnitCells:
+		cw, _ = ch.Style.Width.Resolve(availW)
+	case style.UnitPercent:
+		measureWithAuto(ch, true, false, measureIt)
+	default:
+		measureIt()
+	}
+	return clampSize(cw, ch.Style.MinWidth, ch.Style.MaxWidth) + ch.Style.Margin.Horizontal(), dependsH
+}
+
+// gridItemContribH is gridItemContribW for the row tracks: the item's margin-box height at
+// the width of its (already sized) columns, with a percentage height standing for the
+// content height.
+func gridItemContribH(parent, ch *Node, cellW, availH int) (int, bool) {
+	var chH int
+	dependsH := false
+	measureIt := func() {
+		_, chH, dependsH = gridItemHeight(parent, ch, cellW, max(0, availH-ch.Style.Margin.Vertical()))
+	}
+	switch ch.Style.Height.Unit {
+	case style.UnitCells:
+		chH, _ = ch.Style.Height.Resolve(availH)
+	case style.UnitPercent:
+		measureWithAuto(ch, false, true, measureIt)
+	default:
+		measureIt()
+	}
+	return clampSize(chH, ch.Style.MinHeight, ch.Style.MaxHeight) + ch.Style.Margin.Vertical(), dependsH
+}
+
+// measureWithAuto runs fn with n's Width and/or Height replaced by auto, and leaves no trace
+// of it: the style is put back, and so is n's measurement cache, which fn's measurements of
+// the altered node would otherwise poison (the cache is keyed on the arguments of a
+// measurement, not on the style that was in force). Measurements of n's descendants are
+// unaffected by n's own size properties and stay cached.
+func measureWithAuto(n *Node, autoW, autoH bool, fn func()) {
+	savedW, savedH := n.Style.Width, n.Style.Height
+	savedValid, savedN, savedNext := n.intrinsicValid, n.measureN, n.measureNext
+	savedCache, savedSpill, savedSpillGen := n.measureCache, n.measureSpill, n.measureSpillGen
+	if autoW {
+		n.Style.Width = style.Auto()
+	}
+	if autoH {
+		n.Style.Height = style.Auto()
+	}
+	n.intrinsicValid = false
+	n.measureSpill = nil
+
+	fn()
+
+	n.Style.Width, n.Style.Height = savedW, savedH
+	n.intrinsicValid, n.measureN, n.measureNext = savedValid, savedN, savedNext
+	n.measureCache, n.measureSpill, n.measureSpillGen = savedCache, savedSpill, savedSpillGen
+}
+
 // gridItemHeight measures an auto-height grid item for its row tracks at the width phase 3 of
 // layoutGridChildren lays it out at: its area's width when stretched (Width auto), otherwise its
 // natural width (which may exceed the area).
@@ -899,18 +956,17 @@ func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int, bool) {
 	colContribs := make([]trackContrib, 0, len(placements))
 	for _, pl := range placements {
 		ch := pl.node
-		var cw int
-		if rw, ok := ch.Style.Width.Resolve(maxW); ok {
-			cw = rw
-		} else {
-			var chDependsH bool
-			cw, _, chDependsH = measure(ch, max(0, maxW-ch.Style.Margin.Horizontal()), max(0, maxH-ch.Style.Margin.Vertical()))
-			dependsH = dependsH || chDependsH
-		}
-		cw = clampSize(cw, ch.Style.MinWidth, ch.Style.MaxWidth) + ch.Style.Margin.Horizontal()
+		cw, chDependsH := gridItemContribW(ch, maxW, maxH)
+		dependsH = dependsH || chDependsH
 		colContribs = append(colContribs, trackContrib{start: pl.col, span: pl.colSpan, need: cw})
 	}
 	colSizes := resolveTracks(colTracks, colGap, maxW, maxW > 0, false, colContribs)
+	if maxW <= 0 {
+		// No width to fill: the fr columns are sized to their content, as the fr rows are
+		// below. resolveTracks only distributes a definite extent over them; left alone they
+		// stay at their base size, zero, and the grid would measure narrower than its items.
+		sizeFlexibleTracksToContent(colTracks, colSizes, colGap, colContribs)
+	}
 	_, totalW := trackOffsets(colSizes, colGap)
 
 	rowTracks := initTracks(numRows, parent.Style.GridTemplateRows, parent.Style.GridAutoRows, maxH)
@@ -918,16 +974,8 @@ func measureGridIntrinsic(parent *Node, maxW, maxH int) (int, int, bool) {
 	for _, pl := range placements {
 		ch := pl.node
 		cellW := max(0, spanExtent(colSizes, pl.col, pl.colSpan, colGap)-ch.Style.Margin.Horizontal())
-		var chH int
-		if rh, ok := ch.Style.Height.Resolve(maxH); ok {
-			chH = rh
-			dependsH = dependsH || ch.Style.Height.Unit == style.UnitPercent
-		} else {
-			var chDependsH bool
-			_, chH, chDependsH = gridItemHeight(parent, ch, cellW, max(0, maxH-ch.Style.Margin.Vertical()))
-			dependsH = dependsH || chDependsH
-		}
-		chH = clampSize(chH, ch.Style.MinHeight, ch.Style.MaxHeight) + ch.Style.Margin.Vertical()
+		chH, chDependsH := gridItemContribH(parent, ch, cellW, maxH)
+		dependsH = dependsH || chDependsH
 		rowContribs = append(rowContribs, trackContrib{start: pl.row, span: pl.rowSpan, need: chH})
 	}
 	rowSizes := resolveTracks(rowTracks, rowGap, maxH, false, false, rowContribs)

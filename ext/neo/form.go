@@ -41,9 +41,18 @@ type FormHandle struct {
 	fields map[string]FieldState
 	bump   func()
 
+	// The callbacks are replaced by every render of the Form, while Submit and Reset may run
+	// on any goroutine: like fields, they are read and written under mu.
 	onSubmit  func(FormSnapshot)
 	onInvalid func(FormSnapshot)
 	onReset   func()
+}
+
+// setCallbacks installs the Form's current OnSubmit, OnInvalid and OnReset.
+func (f *FormHandle) setCallbacks(onSubmit, onInvalid func(FormSnapshot), onReset func()) {
+	f.mu.Lock()
+	f.onSubmit, f.onInvalid, f.onReset = onSubmit, onInvalid, onReset
+	f.mu.Unlock()
 }
 
 func newFormHandle(id string, bump func()) *FormHandle {
@@ -143,12 +152,15 @@ func (f *FormHandle) Submit() FormSnapshot {
 	}
 	ok := f.Validate()
 	snap := f.Snapshot()
+	f.mu.Lock()
+	onSubmit, onInvalid := f.onSubmit, f.onInvalid
+	f.mu.Unlock()
 	if ok && snap.Valid {
-		if f.onSubmit != nil {
-			f.onSubmit(snap)
+		if onSubmit != nil {
+			onSubmit(snap)
 		}
-	} else if f.onInvalid != nil {
-		f.onInvalid(snap)
+	} else if onInvalid != nil {
+		onInvalid(snap)
 	}
 	return snap
 }
@@ -165,13 +177,14 @@ func (f *FormHandle) Reset() {
 			resets = append(resets, fld.Reset)
 		}
 	}
+	onReset := f.onReset
 	f.mu.Unlock()
 
 	for _, fn := range resets {
 		fn()
 	}
-	if f.onReset != nil {
-		f.onReset()
+	if onReset != nil {
+		onReset()
 	}
 	if f.bump != nil {
 		f.bump()
@@ -246,9 +259,7 @@ func formComponent(c *matrix.Ctx, fp formComponentProps) matrix.Node {
 		})
 	}
 	h := handleRef.Current
-	h.onSubmit = p.OnSubmit
-	h.onInvalid = p.OnInvalid
-	h.onReset = p.OnReset
+	h.setCallbacks(p.OnSubmit, p.OnInvalid, p.OnReset)
 
 	body := FieldSet(FieldSetProps{
 		Legend:     p.Legend,

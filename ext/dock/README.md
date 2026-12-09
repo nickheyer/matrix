@@ -48,6 +48,15 @@ func main() {
 }
 ```
 
+## Demo
+
+`cmd/dock-demo` is a small IDE workbench on `Workspace`: nested splits, tab groups, floating and minimized windows, drop zones, JSON save/load of the layout (`ctrl+s` / `ctrl+r` / `ctrl+o`), and the window keymap, which works from every pane, editors included (`ctrl+w m`/`f`/`w`/`c`, `ctrl+tab`, `alt+]`/`alt+[`). `ctrl+k` opens a palette of every action; F1 lists every shortcut.
+
+```bash
+cd ext/dock
+go run ./cmd/dock-demo
+```
+
 ## Verification
 
 ```bash

@@ -34,7 +34,10 @@ type ButtonProps struct {
 	Disabled bool
 	FocusID  string
 	TestID   string
-	OnClick  func()
+	// Style is laid over the button's own style (see style.Style.Merge): a Width, a Margin,
+	// another AlignSelf.
+	Style   style.Style
+	OnClick func()
 }
 
 // Button renders a modern focusable/clickable button with hover and active states.
@@ -108,6 +111,16 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 		attrs = style.AttrDim
 	}
 
+	// The focused button says so: markers in the two cells either side of the label (the
+	// button has no border whose color could), in the label's own color so that they show on
+	// every variant's background, and an underlined label. The button keeps its size.
+	edgeL, edgeR := "  ", "  "
+	if focus.Focused && !props.Disabled {
+		edgeL, edgeR = "▸ ", " ◂"
+		attrs |= style.AttrUnderline
+	}
+	edgeStyle := style.Style{FG: fg, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}
+
 	trigger := func() {
 		if !props.Disabled && props.OnClick != nil {
 			props.OnClick()
@@ -120,17 +133,18 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 			Focusable: !props.Disabled,
 			TestID:    props.TestID,
 			Style: style.Style{
-				BG:           bg,
-				FG:           fg,
-				Padding:      style.PadXY(2, 0),
-				Height:       style.Cells(1),
-				BorderColor:  borderColor,
-				NoShrink:     true,
-				AlignItems:   style.AlignCenter,
-				AlignSelf:    style.AlignStart,
-				HasAlignSelf: true,
-				MouseShape:   buttonMouseShape(props.Disabled),
-			},
+				BG:             bg,
+				FG:             fg,
+				Height:         style.Cells(1),
+				BorderColor:    borderColor,
+				NoShrink:       true,
+				FlexDirection:  style.Row,
+				JustifyContent: style.JustifyCenter,
+				AlignItems:     style.AlignCenter,
+				AlignSelf:      style.AlignStart,
+				HasAlignSelf:   true,
+				MouseShape:     buttonMouseShape(props.Disabled),
+			}.Merge(props.Style),
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
@@ -146,12 +160,14 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 				},
 			},
 		},
+		matrix.Text(edgeL, edgeStyle),
 		matrix.Text(label, style.Style{
 			FG:       fg,
 			Attrs:    attrs,
 			TextWrap: style.WrapNone,
 			NoShrink: true,
 		}),
+		matrix.Text(edgeR, edgeStyle),
 	)
 }
 
@@ -159,6 +175,8 @@ func buttonComponent(c *matrix.Ctx, props ButtonProps) matrix.Node {
 type BadgeProps struct {
 	Label   string
 	Variant Variant
+	TestID  string
+	Style   style.Style // laid over the badge's own style
 }
 
 // Badge renders a crisp semantic status pill.
@@ -184,6 +202,7 @@ func badgeComponent(c *matrix.Ctx, p BadgeProps) matrix.Node {
 	}
 	return matrix.Box(
 		matrix.HostProps{
+			TestID: p.TestID,
 			Style: style.Style{
 				BG:           bg,
 				Padding:      style.PadXY(1, 0),
@@ -191,7 +210,7 @@ func badgeComponent(c *matrix.Ctx, p BadgeProps) matrix.Node {
 				NoShrink:     true,
 				AlignSelf:    style.AlignStart,
 				HasAlignSelf: true,
-			},
+			}.Merge(p.Style),
 		},
 		matrix.Text(p.Label, style.Style{FG: fg, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
 	)
@@ -212,6 +231,7 @@ type CheckboxProps struct {
 	OnChange func(bool)
 	FocusID  string
 	TestID   string
+	Style    style.Style // laid over the checkbox's own style
 }
 
 // Checkbox renders a focusable, clickable checkbox control whose hit target hugs the
@@ -256,7 +276,7 @@ func checkboxComponent(c *matrix.Ctx, p CheckboxProps) matrix.Node {
 				AlignSelf:    style.AlignStart,
 				HasAlignSelf: true,
 				MouseShape:   style.MouseShapePointer,
-			},
+			}.Merge(p.Style),
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
@@ -285,6 +305,7 @@ type ToggleProps struct {
 	OnChange func(bool)
 	FocusID  string
 	TestID   string
+	Style    style.Style // laid over the toggle's own style
 }
 
 // Toggle renders a modern switch control whose hit target hugs the pill and label.
@@ -320,7 +341,7 @@ func toggleComponent(c *matrix.Ctx, p ToggleProps) matrix.Node {
 				AlignSelf:    style.AlignStart,
 				HasAlignSelf: true,
 				MouseShape:   style.MouseShapePointer,
-			},
+			}.Merge(p.Style),
 			Handlers: matrix.EventHandlers{
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
@@ -353,6 +374,7 @@ type PanelProps struct {
 	Subtitle    string
 	Focused     bool
 	Style       style.Style
+	TestID      string
 	HeaderRight matrix.Node
 }
 
@@ -418,7 +440,7 @@ func panelComponent(c *matrix.Ctx, cp panelComponentProps) matrix.Node {
 		))
 	}
 	body = append(body, cp.children...)
-	return matrix.Box(matrix.HostProps{Style: st}, body...)
+	return matrix.Box(matrix.HostProps{Style: st, TestID: p.TestID}, body...)
 }
 
 // Divider renders a crisp subtle horizontal rule with optional centered label.
@@ -454,9 +476,11 @@ type KeyHint struct {
 
 // StatusBarProps configures a sleek application footer bar.
 type StatusBarProps struct {
-	Left  []matrix.Node
-	Hints []KeyHint
-	Right []matrix.Node
+	Left   []matrix.Node
+	Hints  []KeyHint
+	Right  []matrix.Node
+	TestID string
+	Style  style.Style // laid over the bar's own style
 }
 
 // StatusBar renders a modern IDE-style bottom status bar with keycap hints.
@@ -479,6 +503,7 @@ func statusBarComponent(c *matrix.Ctx, p StatusBarProps) matrix.Node {
 	}
 	return matrix.Row(
 		matrix.HostProps{
+			TestID: p.TestID,
 			Style: style.Style{
 				Height:         style.Cells(1),
 				BG:             th.SurfaceElevated,
@@ -487,7 +512,7 @@ func statusBarComponent(c *matrix.Ctx, p StatusBarProps) matrix.Node {
 				JustifyContent: style.JustifySpaceBetween,
 				Overflow:       style.OverflowHidden,
 				NoShrink:       true,
-			},
+			}.Merge(p.Style),
 		},
 		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}}, p.Left...),
 		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2, FlexGrow: 1, JustifyContent: style.JustifyCenter, Overflow: style.OverflowHidden}}, hintNodes...),
@@ -504,6 +529,8 @@ type ProgressBarProps struct {
 	GradientFrom style.Color
 	GradientTo   style.Color
 	Width        style.Dimension
+	TestID       string
+	Style        style.Style // laid over the bar's own style (a Width here wins over Width above)
 }
 
 var subBlocks = []rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'}
@@ -575,7 +602,10 @@ func progressBarComponent(c *matrix.Ctx, p ProgressBarProps) matrix.Node {
 		w = style.Pct(100)
 	}
 	return matrix.Row(
-		matrix.HostProps{Style: style.Style{Width: w, Height: style.Cells(1), Gap: 1, NoShrink: true}},
+		matrix.HostProps{
+			TestID: p.TestID,
+			Style:  style.Style{Width: w, Height: style.Cells(1), Gap: 1, NoShrink: true}.Merge(p.Style),
+		},
 		lblNode,
 		bar,
 		pctNode,
@@ -586,8 +616,10 @@ var brailleSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 
 // SpinnerProps configures an animated Braille spinner.
 type SpinnerProps struct {
-	Label string
-	Color style.Color
+	Label  string
+	Color  style.Color
+	TestID string
+	Style  style.Style // laid over the spinner's own text style
 }
 
 // Spinner renders a smooth non-blocking Braille spinner powered by UseInterval.
@@ -609,5 +641,19 @@ func spinnerComponent(c *matrix.Ctx, p SpinnerProps) matrix.Node {
 	if p.Label != "" {
 		txt += " " + p.Label
 	}
-	return matrix.Text(strings.TrimSpace(txt), style.Style{FG: fg, Attrs: style.AttrBold})
+	return matrix.TextProps(strings.TrimSpace(txt), matrix.HostProps{
+		TestID: p.TestID,
+		Style:  style.Style{FG: fg, Attrs: style.AttrBold}.Merge(p.Style),
+	})
+}
+
+// subTestID names a part of a widget for tests: "<base>-<part>", where base is the TestID the
+// widget was given - so the scrollbar of the table "users" is "users-table-scrollbar" and can
+// be told from that of the table next to it. A widget without a TestID has nothing to scope
+// its parts with; they go by the bare part name.
+func subTestID(base, part string) string {
+	if base == "" {
+		return part
+	}
+	return base + "-" + part
 }

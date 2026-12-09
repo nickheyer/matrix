@@ -14,6 +14,7 @@ import (
 type paramEntry struct {
 	name  string
 	value string
+	seg   int // index of the pattern segment the value was matched by
 }
 
 // Params holds ordered route path parameters extracted during route matching.
@@ -659,7 +660,7 @@ func matchSegments(pat []compiledSegment, pathSegs []string) (matchResult, bool)
 			res.ranks = append(res.ranks, uint8(seg.kind))
 			switch seg.kind {
 			case segParam, segOptional:
-				res.params = append(res.params, paramEntry{name: seg.name, value: decoded[si]})
+				res.params = append(res.params, paramEntry{name: seg.name, value: decoded[si], seg: pi})
 			case segWildcard:
 				if used == 0 {
 					wildStart = si
@@ -681,7 +682,7 @@ func matchSegments(pat []compiledSegment, pathSegs []string) (matchResult, bool)
 			} else {
 				res.trailingUnused++
 			}
-			res.params = append(res.params, paramEntry{name: seg.name, value: value})
+			res.params = append(res.params, paramEntry{name: seg.name, value: value, seg: pi})
 		} else {
 			res.trailingUnused++
 		}
@@ -716,7 +717,7 @@ func matchSimpleSegments(pat []compiledSegment, pathSegs []string) (res matchRes
 				return matchResult{}, false, true
 			}
 		} else {
-			res.params = append(res.params, paramEntry{name: seg.name, value: value})
+			res.params = append(res.params, paramEntry{name: seg.name, value: value, seg: i})
 		}
 		res.ranks[i] = uint8(seg.kind)
 	}
@@ -729,7 +730,7 @@ func matchSimpleSegments(pat []compiledSegment, pathSegs []string) (res matchRes
 		if len(rest) == 0 {
 			res.trailingUnused = 1
 		}
-		res.params = append(res.params, paramEntry{name: pat[fixed].name, value: strings.Join(rest, "/")})
+		res.params = append(res.params, paramEntry{name: pat[fixed].name, value: strings.Join(rest, "/"), seg: fixed})
 	}
 	return res, true, true
 }
@@ -809,6 +810,7 @@ type compiledNode struct {
 	parent       *compiledNode
 	matchable    bool
 	order        int
+	childCount   int // len(route.Children) when the node was compiled
 }
 
 type routeCandidate struct {
@@ -820,6 +822,9 @@ type routeCandidate struct {
 
 // Matcher compiles a hierarchical [Route] tree for fast, specificity-ranked path matching.
 type Matcher struct {
+	// nodes holds every route of the tree in the order they are compiled (a parent before
+	// its children); candidates the ones a path can end at.
+	nodes      []*compiledNode
 	candidates []*compiledNode
 	// keepAlive holds the route keys of every KeepAlive route (leaf or layout).
 	keepAlive map[string]bool
@@ -885,10 +890,12 @@ func NewMatcher(routes []Route) *Matcher {
 				hasWildcard:  hasWild,
 				segCount:     len(segs),
 				parent:       parent,
-				matchable:    len(r.Children) == 0 || r.Component != nil || r.Redirect != "",
+				matchable:    routeMatchable(r),
 				order:        order,
+				childCount:   len(r.Children),
 			}
 			order++
+			m.nodes = append(m.nodes, node)
 			if r.KeepAlive {
 				if m.keepAlive == nil {
 					m.keepAlive = make(map[string]bool)
@@ -907,6 +914,71 @@ func NewMatcher(routes []Route) *Matcher {
 
 	compile(routes, nil)
 	return m
+}
+
+// routeMatchable reports whether a path can end at r: at a leaf, or at a layout that renders
+// something itself or redirects.
+func routeMatchable(r Route) bool {
+	return len(r.Children) == 0 || r.Component != nil || r.Redirect != ""
+}
+
+// sameShape reports whether routes compile to this matcher's structure: the same tree of the
+// same paths, with the same routes kept alive and the same ones matchable. Everything else
+// about a route (its component, guards, redirect target, title, name, metadata) is carried
+// by the matcher but does not shape it.
+func (m *Matcher) sameShape(routes []Route) bool {
+	i := 0
+	var same func(list []Route) bool
+	same = func(list []Route) bool {
+		for _, r := range list {
+			if i >= len(m.nodes) {
+				return false
+			}
+			n := m.nodes[i]
+			i++
+			if r.Path != n.route.Path || r.KeepAlive != n.route.KeepAlive ||
+				len(r.Children) != n.childCount || routeMatchable(r) != n.matchable {
+				return false
+			}
+			if !same(r.Children) {
+				return false
+			}
+		}
+		return true
+	}
+	return m != nil && same(routes) && i == len(m.nodes)
+}
+
+// withRoutes returns a matcher for routes, which must have this matcher's shape (see
+// sameShape): the compiled patterns are shared and only the routes themselves are taken
+// anew - the closures of a route table that is written out in a render function are new
+// with every render, its paths are not. The receiver is left as it is (a navigation may be
+// reading it).
+func (m *Matcher) withRoutes(routes []Route) *Matcher {
+	out := &Matcher{
+		nodes:      make([]*compiledNode, 0, len(m.nodes)),
+		candidates: make([]*compiledNode, 0, len(m.candidates)),
+		keepAlive:  m.keepAlive,
+	}
+	i := 0
+	var walk func(list []Route, parent *compiledNode)
+	walk = func(list []Route, parent *compiledNode) {
+		for _, r := range list {
+			node := new(compiledNode)
+			*node = *m.nodes[i]
+			i++
+			node.route, node.parent = r, parent
+			out.nodes = append(out.nodes, node)
+			if len(r.Children) > 0 {
+				walk(r.Children, node)
+			}
+			if node.matchable {
+				out.candidates = append(out.candidates, node)
+			}
+		}
+	}
+	walk(routes, nil)
+	return out
 }
 
 // Match resolves targetPath against the compiled route tree, returning the ordered chain of
@@ -1068,19 +1140,17 @@ func concretePrefixPath(n, leaf *compiledNode, pathSegs []string) string {
 	return "/" + strings.Join(pathSegs[:limit], "/")
 }
 
+// prefixParams returns the parameters of n, an ancestor of the matched leaf: those matched by
+// the segments of n's own pattern, which are the first n.segCount of the leaf's. They are told
+// apart by segment, not by name: a route further down may use a parameter name again
+// ("/users/:id/posts/:id"), and its value belongs to that route, not to the ancestor.
 func prefixParams(n *compiledNode, all []paramEntry) Params {
-	if len(all) == 0 || len(n.segments) == 0 {
+	if len(all) == 0 || n.segCount == 0 {
 		return Params{}
-	}
-	allowed := make(map[string]bool)
-	for _, s := range n.segments {
-		if s.name != "" {
-			allowed[s.name] = true
-		}
 	}
 	var out []paramEntry
 	for _, e := range all {
-		if allowed[e.name] {
+		if e.seg < n.segCount {
 			out = append(out, e)
 		}
 	}
@@ -1107,6 +1177,10 @@ func splitRedirectTarget(pattern string) (pathPart, rawQuery string, hasQ bool) 
 	return pattern, "", false
 }
 
+// interpolateRedirect fills the parameters of the redirecting route into its Redirect target:
+// ":name" and ":name?" segments, and "*name" or a bare "*" for the wildcard's remainder. The
+// target stays the kind of target it is - one that starts with "/" is absolute, any other is
+// relative to the path that is being redirected (see resolveRelativeLocation).
 func interpolateRedirect(pattern string, params Params) string {
 	if pattern == "" || !strings.ContainsAny(pattern, ":*") {
 		return pattern
@@ -1114,8 +1188,11 @@ func interpolateRedirect(pattern string, params Params) string {
 	pathPart, rawQuery, hasQ := splitRedirectTarget(pattern)
 	parts := strings.Split(pathPart, "/")
 	for i, part := range parts {
-		if strings.HasPrefix(part, "*") && len(part) > 1 {
+		if strings.HasPrefix(part, "*") {
 			name := part[1:]
+			if name == "" {
+				name = "*" // an unnamed wildcard is matched under this name
+			}
 			if params.Has(name) {
 				// The value is the decoded remainder of the matched path: escape each of its
 				// segments again so characters such as '?', '#' and '%' stay part of the path.
@@ -1136,7 +1213,14 @@ func interpolateRedirect(pattern string, params Params) string {
 			}
 		}
 	}
-	joined := normalizePath(strings.Join(parts, "/"))
+	joined := strings.Join(parts, "/")
+	if strings.HasPrefix(strings.TrimSpace(pathPart), "/") {
+		joined = normalizePath(joined)
+	} else {
+		// Relative: cleaned of the empty segments that parameters without a value leave, and
+		// left relative ("." is the redirected path itself).
+		joined = path.Clean(joined)
+	}
 	if hasQ {
 		return joined + "?" + rawQuery
 	}

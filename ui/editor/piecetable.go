@@ -92,6 +92,39 @@ type PieceTable struct {
 	totalBytes int
 	totalLF    int
 	lastAdded  *rbNode // fast-path coalescing hint for sequential typing at the end of add buffer
+
+	// Line-splice journal: which lines every Insert and Delete replaced, so that whoever keeps
+	// something per line (the soft-wrap row index) can bring it up to date with the edits
+	// instead of going through the whole document again. spliceSeq counts the splices ever
+	// made; the most recent ones are in spliceLog, a ring.
+	spliceSeq uint64
+	spliceLog [spliceLogSize]lineSplice
+}
+
+// lineSplice says that one edit replaced the lines [line, line+removed) by inserted lines.
+type lineSplice struct {
+	line, removed, inserted int
+}
+
+// spliceLogSize is how many edits back the journal reaches. A reader that has fallen further
+// behind (a replace-all, a document it has not looked at for a while) starts over.
+const spliceLogSize = 256
+
+func (pt *PieceTable) logSplice(line, removed, inserted int) {
+	pt.spliceLog[pt.spliceSeq%spliceLogSize] = lineSplice{line: line, removed: removed, inserted: inserted}
+	pt.spliceSeq++
+}
+
+// splicesSince returns the line splices made after the first seq of them, oldest first. ok is
+// false when the journal no longer reaches back that far.
+func (pt *PieceTable) splicesSince(seq uint64) (splices []lineSplice, ok bool) {
+	if seq > pt.spliceSeq || pt.spliceSeq-seq > spliceLogSize {
+		return nil, false
+	}
+	for s := seq; s < pt.spliceSeq; s++ {
+		splices = append(splices, pt.spliceLog[s%spliceLogSize])
+	}
+	return splices, true
 }
 
 // NewPieceTable initializes a PieceTable with the given initial content (normalized to '\n').
@@ -163,6 +196,9 @@ func (pt *PieceTable) Insert(byteOffset int, text string) {
 
 	addStart, addLF := pt.buffers[bufAdd].appendString(text)
 	addLen := len(text)
+	// The line the text goes into becomes that line and one more for every line feed in it.
+	spliceLine, _ := pt.PositionAt(byteOffset)
+	pt.logSplice(spliceLine, 1, addLF+1)
 	newPiece := piece{
 		bufIdx:  bufAdd,
 		start:   addStart,
@@ -265,6 +301,10 @@ func (pt *PieceTable) Delete(byteOffset, length int) {
 	pt.lastAdded = nil
 
 	endOffset := byteOffset + length
+	// The lines the range touches, first to last, are joined into one.
+	spliceStart, _ := pt.PositionAt(byteOffset)
+	spliceEnd, _ := pt.PositionAt(endOffset)
+	pt.logSplice(spliceStart, spliceEnd-spliceStart+1, 1)
 	if byteOffset == 0 && endOffset == pt.totalBytes {
 		pt.root = pt.sentinel
 		pt.totalBytes = 0

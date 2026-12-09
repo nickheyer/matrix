@@ -23,6 +23,8 @@ type SparklineProps struct {
 	GradientFrom style.Color
 	GradientTo   style.Color
 	Height       int
+	TestID       string
+	Style        style.Style // laid over the sparkline's own style (a Height here wins over Height above)
 }
 
 // Sparkline renders a crisp gradient-colored Unicode block sparkline.
@@ -88,7 +90,10 @@ func sparklineComponent(c *matrix.Ctx, p SparklineProps) matrix.Node {
 				buf.SetCell(r.X+offsetX+i, y, term.Cell{Rune: sparkBlocks[idx], Width: 1, FG: fg})
 			}
 		}
-	}, matrix.HostProps{Style: style.Style{Height: style.Cells(h), FlexGrow: 1}})
+	}, matrix.HostProps{
+		TestID: p.TestID,
+		Style:  style.Style{Height: style.Cells(h), FlexGrow: 1}.Merge(p.Style),
+	})
 }
 
 // BrailleSeries defines one plotted line series in a high-res BrailleChart.
@@ -106,6 +111,7 @@ type BrailleChartProps struct {
 	MaxY   *float64
 	Unit   string
 	Style  style.Style
+	TestID string
 }
 
 // Unicode Braille dot bit layout per 2x4 cell:
@@ -281,7 +287,7 @@ func brailleChartComponent(c *matrix.Ctx, p BrailleChartProps) matrix.Node {
 	st.FlexDirection = style.Column
 	st.Gap = 0
 	return matrix.Box(
-		matrix.HostProps{Style: st},
+		matrix.HostProps{Style: st, TestID: p.TestID},
 		matrix.Row(matrix.HostProps{Style: style.Style{Height: style.Cells(1), Gap: 2, NoShrink: true}}, legend...),
 		canvas,
 	)
@@ -337,6 +343,8 @@ func barChartComponent(c *matrix.Ctx, list []BarItem) matrix.Node {
 type MarkdownProps struct {
 	Source    string
 	Highlight func(lang string) editor.Highlighter
+	TestID    string
+	Style     style.Style // style of the column the blocks are laid out in
 }
 
 // Markdown renders clean styled Markdown (headings, code blocks, quotes, lists, dividers).
@@ -357,7 +365,7 @@ func markdownComponent(c *matrix.Ctx, props MarkdownProps) matrix.Node {
 	nodes := matrix.UseMemo(c, func() []matrix.Node {
 		return buildMarkdownNodes(th, props)
 	}, props.Source, th, props.Highlight)
-	return matrix.Col(matrix.HostProps{}, nodes...)
+	return matrix.Col(matrix.HostProps{Style: props.Style, TestID: props.TestID}, nodes...)
 }
 
 func buildMarkdownNodes(th *style.Theme, props MarkdownProps) []matrix.Node {
@@ -529,26 +537,25 @@ func parseInlineBold(line string) []mdRun {
 func inlineRunsComponent(c *matrix.Ctx, runs []mdRun) matrix.Node {
 	th := matrix.UseTheme(c)
 	onMeasure, rect := matrix.UseMeasure(c)
-	lines := wrapStyledRuns(runs, rect.W)
+	// The paragraph is split into words once; both its natural width and its lines at the
+	// measured width come from them.
+	words := splitStyledWords(runs)
+	lines := wrapStyledWords(words, rect.W)
 	rows := make([]matrix.Node, 0, len(lines)+1)
 	// A zero-height strut as wide as the unwrapped paragraph gives the column its natural
 	// width, so a content-sized parent (a Row, a shrink-to-fit box) still has room for the text
 	// before and after it is wrapped, while a narrower parent simply shrinks the column.
-	natural := 0
-	for _, ln := range wrapStyledRuns(runs, math.MaxInt32) {
-		for _, pc := range ln {
-			natural += term.StringWidth(pc.text)
-		}
-	}
+	natural := naturalWidth(words)
 	rows = append(rows, matrix.Box(matrix.HostProps{Style: style.Style{
 		Width: style.Cells(natural), Height: style.Cells(0), NoShrink: true,
 	}}).WithKey("strut"))
 	for i, ln := range lines {
 		pieces := make([]matrix.Node, 0, len(ln))
 		for _, pc := range ln {
-			st := style.Style{FG: th.TextSecondary, TextWrap: style.WrapNone, NoShrink: true}
+			// Body text in the color every other paragraph has (one without any bold is
+			// plain TextPrimary text); bold is told apart by its weight alone.
+			st := style.Style{FG: th.TextPrimary, TextWrap: style.WrapNone, NoShrink: true}
 			if pc.bold {
-				st.FG = th.TextPrimary
 				st.Attrs = style.AttrBold
 			}
 			pieces = append(pieces, matrix.Text(pc.text, st))
@@ -617,6 +624,22 @@ func wrapStyledRuns(runs []mdRun, maxW int) [][]mdRun {
 	if maxW <= 0 {
 		return nil
 	}
+	return wrapStyledWords(splitStyledWords(runs), maxW)
+}
+
+// naturalWidth is the width of words laid out on one line: the words and a space between
+// each two (what wrapStyledWords makes of them when nothing has to wrap).
+func naturalWidth(words []mdWord) int {
+	w := max(0, len(words)-1)
+	for _, wd := range words {
+		w += wd.w
+	}
+	return w
+}
+
+// splitStyledWords splits runs into the words between their whitespace. A word can span runs
+// (a bold part inside a word) and so is a sequence of styled pieces.
+func splitStyledWords(runs []mdRun) []mdWord {
 	var words []mdWord
 	var cur mdRunBuilder
 	for _, r := range runs {
@@ -640,7 +663,15 @@ func wrapStyledRuns(runs []mdRun, maxW int) [][]mdRun {
 	if !cur.empty() {
 		words = append(words, cur.take())
 	}
+	return words
+}
 
+// wrapStyledWords lays words out in lines of at most maxW cells (see wrapStyledRuns). It
+// returns nil until a width is known.
+func wrapStyledWords(words []mdWord, maxW int) [][]mdRun {
+	if maxW <= 0 {
+		return nil
+	}
 	var lines [][]mdRun
 	var line mdRunBuilder
 	newLine := func() {

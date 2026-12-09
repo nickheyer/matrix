@@ -114,6 +114,9 @@ type PixelBuffer struct {
 	Width  int
 	Height int
 	Pix    []byte // Length = Width * Height * 4 (R, G, B, A)
+
+	// lease is set while the buffer belongs to a Buffer's pixel pool (see Buffer.AcquirePixels).
+	lease *pixelLease
 }
 
 // NewPixelBuffer allocates a transparent Width x Height RGBA framebuffer.
@@ -828,14 +831,14 @@ func samplePixelForBlit(pb *PixelBuffer, sx, sy, dstPixW, dstPixH int, exact boo
 	return pb.sampleAreaOrBilinear(sx, sy, float64(pb.Width)/float64(dstPixW), float64(pb.Height)/float64(dstPixH))
 }
 
-func blendRGBOverCellBG(r, g, b, a uint8, cellBG style.Color) style.Color {
+func blendRGBOverCellBG(r, g, b, a uint8, cellBG, backdrop style.Color) style.Color {
 	if a == 0 {
 		return cellBG
 	}
 	if a == 255 {
 		return style.RGB(r, g, b)
 	}
-	return style.RGBA(r, g, b, a).BlendOver(cellBG)
+	return style.RGBA(r, g, b, a).BlendOverBackdrop(cellBG, backdrop)
 }
 
 // BlitBlockRuns renders pb into rect as solid-background space cells grouped into horizontal
@@ -874,7 +877,7 @@ func (b *Buffer) BlitBlockRuns(rect Rect, pb *PixelBuffer, blockW int) {
 				dirty = true
 			} else {
 				existingBG := b.At(cx, cy).BG
-				c := blendRGBOverCellBG(r, g, bl, a, existingBG)
+				c := blendRGBOverCellBG(r, g, bl, a, existingBG, b.Caps.DefaultBackdrop())
 				b.SetCell(cx, cy, Cell{Rune: ' ', Width: 1, FG: c, BG: c})
 			}
 		}
@@ -929,8 +932,8 @@ func (b *Buffer) BlitHalfBlock(rect Rect, pb *PixelBuffer) {
 					continue
 				}
 				existingBG := b.At(cx, cy).BG
-				topC := blendRGBOverCellBG(tr, tg, tb, ta, existingBG)
-				botC := blendRGBOverCellBG(br, bg, bb, ba, existingBG)
+				topC := blendRGBOverCellBG(tr, tg, tb, ta, existingBG, b.Caps.DefaultBackdrop())
+				botC := blendRGBOverCellBG(br, bg, bb, ba, existingBG, b.Caps.DefaultBackdrop())
 				switch {
 				case ta == 0 && ba > 0:
 					b.SetCell(cx, cy, Cell{Rune: '▄', Width: 1, FG: botC, BG: existingBG})
@@ -959,8 +962,8 @@ func (b *Buffer) BlitHalfBlock(rect Rect, pb *PixelBuffer) {
 				continue
 			}
 			existingBG := b.At(cx, cy).BG
-			topC := blendRGBOverCellBG(tr, tg, tb, ta, existingBG)
-			botC := blendRGBOverCellBG(br, bg, bb, ba, existingBG)
+			topC := blendRGBOverCellBG(tr, tg, tb, ta, existingBG, b.Caps.DefaultBackdrop())
+			botC := blendRGBOverCellBG(br, bg, bb, ba, existingBG, b.Caps.DefaultBackdrop())
 
 			switch {
 			case ta == 0 && ba > 0:
@@ -1011,7 +1014,7 @@ func (b *Buffer) BlitQuadrant(rect Rect, pb *PixelBuffer) {
 				if a > 0 {
 					anyOpaque = true
 				}
-				c := blendRGBOverCellBG(r, g, bl, a, existingBG)
+				c := blendRGBOverCellBG(r, g, bl, a, existingBG, b.Caps.DefaultBackdrop())
 				cr, cg, cb := c.ResolveRGB()
 				samples[i] = [3]uint8{cr, cg, cb}
 			}
@@ -1085,7 +1088,7 @@ func (b *Buffer) BlitSextant(rect Rect, pb *PixelBuffer) {
 				if a > 0 {
 					anyOpaque = true
 				}
-				c := blendRGBOverCellBG(r, g, bl, a, existingBG)
+				c := blendRGBOverCellBG(r, g, bl, a, existingBG, b.Caps.DefaultBackdrop())
 				cr, cg, cb := c.ResolveRGB()
 				samples[i] = [3]uint8{cr, cg, cb}
 			}

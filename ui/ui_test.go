@@ -218,7 +218,7 @@ func TestSelectPreHighlightsCurrentValueAndWheelScrollsSelection(t *testing.T) {
 	if !h.ClickTestID("role-select") {
 		t.Fatal("role-select not found")
 	}
-	popup := h.FindByTestID("select-popup")
+	popup := h.FindByTestID("role-select-select-popup")
 	if popup == nil {
 		t.Fatalf("expected select-popup open:\n%s", h.ScreenText())
 	}
@@ -233,7 +233,7 @@ func TestSelectPreHighlightsCurrentValueAndWheelScrollsSelection(t *testing.T) {
 
 	// Re-open: now "sre" (idx 2) is pre-highlighted; WheelUp twice -> "engineer" (idx 0), Enter confirms!
 	h.ClickTestID("role-select")
-	popup = h.FindByTestID("select-popup")
+	popup = h.FindByTestID("role-select-select-popup")
 	h.WheelUp(popup.Rect.X+4, popup.Rect.Y+2)
 	h.WheelUp(popup.Rect.X+4, popup.Rect.Y+2)
 	h.Press(term.KeyEnter)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
@@ -18,6 +19,10 @@ type ModalProps struct {
 	Height  style.Dimension
 	OnClose func()
 	Footer  matrix.Node
+	TestID  string // names the dialog card
+	// Style is laid over the dialog card's own style (see style.Style.Merge). The card stays
+	// within the terminal whatever MaxWidth / MaxHeight ask for.
+	Style style.Style
 }
 
 type modalComponentProps struct {
@@ -48,6 +53,22 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 	}
 	maxW := max(20, win.W-4)
 	maxH := max(8, win.H-4)
+
+	cardStyle := style.Style{
+		Width:       w,
+		MaxWidth:    maxW,
+		Height:      p.Height,
+		MaxHeight:   maxH,
+		BG:          th.SurfaceOverlay,
+		Border:      th.BorderPreset,
+		BorderColor: th.BorderFocused,
+		Shadow:      true,
+		ShadowColor: th.Shadow,
+		Padding:     style.PadXY(2, 1),
+		Gap:         1,
+	}.Merge(p.Style)
+	cardStyle.MaxWidth = min(cardStyle.MaxWidth, maxW)
+	cardStyle.MaxHeight = min(cardStyle.MaxHeight, maxH)
 
 	bodyPad := style.PadXY(0, 1)
 	// The scrollable viewport is the body's inner height (its rect minus vertical padding).
@@ -145,19 +166,8 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 					// content has no controls.
 					FocusID:   dialogFocus.ID,
 					Focusable: dialogFocus.TabStop,
-					Style: style.Style{
-						Width:       w,
-						MaxWidth:    maxW,
-						Height:      p.Height,
-						MaxHeight:   maxH,
-						BG:          th.SurfaceOverlay,
-						Border:      th.BorderPreset,
-						BorderColor: th.BorderFocused,
-						Shadow:      true,
-						ShadowColor: th.Shadow,
-						Padding:     style.PadXY(2, 1),
-						Gap:         1,
-					},
+					TestID:    p.TestID,
+					Style:     cardStyle,
 					Handlers: matrix.EventHandlers{
 						OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
 					},
@@ -182,6 +192,8 @@ type CommandPaletteProps struct {
 	Open     bool
 	Commands []Command
 	OnClose  func()
+	TestID   string      // names the palette card
+	Style    style.Style // laid over the palette card's own style
 }
 
 // CommandPalette renders a fuzzy-searchable command overlay via Portal.
@@ -199,13 +211,40 @@ type scoredCmd struct {
 
 func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 	th := matrix.UseTheme(c)
+	screen := matrix.UseWindowSize(c)
 	query, setQuery := matrix.UseState(c, "")
 	win, setWin := matrix.UseStateFunc(c, listWindow{})
 	sel, scrollTop := win.sel, win.top
 	setSel := func(i int) { setWin(func(w listWindow) listWindow { w.sel = i; return w }) }
 	paletteFocus := useOverlayFocus(c, true, false, false) // the auto-focused query input takes focus
 
-	const maxVisible = 10
+	// The palette fits the terminal. Around the list the card has its border and padding (two
+	// rows each), the query input (three rows) and the gap below it; above the card are up to
+	// three rows of backdrop, given up first when rows are short. The list gets what is left,
+	// ten rows at most.
+	const paletteChrome = 2 + 2 + 3 + 1
+	maxVisible, topPad, paletteW := 10, 3, 66
+	if screen.H > 0 {
+		topPad = max(0, min(topPad, screen.H-paletteChrome-3))
+		maxVisible = max(1, min(maxVisible, screen.H-paletteChrome-topPad))
+	}
+	if screen.W > 0 {
+		paletteW = max(10, min(paletteW, screen.W-2))
+	}
+	cardStyle := style.Style{
+		Width:       style.Cells(paletteW),
+		MaxWidth:    paletteW,
+		BG:          th.SurfaceOverlay,
+		Border:      th.BorderPreset,
+		BorderColor: th.BorderFocused,
+		Shadow:      true,
+		ShadowColor: th.Shadow,
+		Padding:     style.PadXY(1, 1),
+		Gap:         1,
+	}.Merge(p.Style)
+	if screen.W > 0 {
+		cardStyle.MaxWidth = min(cardStyle.MaxWidth, max(10, screen.W-2))
+	}
 
 	filtered := matrix.UseMemo(c, func() []Command {
 		q := strings.TrimSpace(strings.ToLower(query))
@@ -376,6 +415,10 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 		})
 	}
 
+	if cardStyle.BorderTitle == "" {
+		cardStyle.BorderTitle = fmt.Sprintf("Command Palette (%d/%d)", min(len(filtered), sel+1), len(filtered))
+	}
+
 	return matrix.Portal(
 		matrix.PortalProps{ZIndex: 800, FocusTrap: true},
 		paletteFocus.Tracker,
@@ -388,7 +431,7 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 					BG:             th.Backdrop,
 					JustifyContent: style.JustifyStart,
 					AlignItems:     style.AlignCenter,
-					Padding:        style.PadTRBL(3, 0, 0, 0),
+					Padding:        style.PadTRBL(topPad, 0, 0, 0),
 				},
 				Handlers: matrix.EventHandlers{
 					OnClick: func(_ *matrix.SyntheticMouseEvent) {
@@ -401,17 +444,8 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 			},
 			matrix.Box(
 				matrix.HostProps{
-					Style: style.Style{
-						Width:       style.Cells(66),
-						BG:          th.SurfaceOverlay,
-						Border:      th.BorderPreset,
-						BorderColor: th.BorderFocused,
-						BorderTitle: fmt.Sprintf("Command Palette (%d/%d)", min(len(filtered), sel+1), len(filtered)),
-						Shadow:      true,
-						ShadowColor: th.Shadow,
-						Padding:     style.PadXY(1, 1),
-						Gap:         1,
-					},
+					TestID: p.TestID,
+					Style:  cardStyle,
 					Handlers: matrix.EventHandlers{
 						OnClick: func(ev *matrix.SyntheticMouseEvent) { ev.StopPropagation() },
 						OnWheel: func(ev *matrix.SyntheticMouseEvent) {
@@ -599,26 +633,35 @@ func overlayKeys(fn func(*matrix.SyntheticKeyEvent)) matrix.Node {
 	return matrix.FC(keyCaptureComponent, keyCaptureProps{fn: fn})
 }
 
+// fuzzyScore reports whether needle matches hay - as a substring, or else as a subsequence of
+// its characters in order - and how well: higher is better, a substring beats any subsequence,
+// and runs of consecutive characters beat scattered ones.
+//
+// Characters are code points, not bytes: "é" is one character to find, and is not found in
+// "ñ©" merely because its two bytes each occur somewhere in it. (Compared as encoded, so
+// invalid UTF-8 only ever matches the same invalid bytes.)
 func fuzzyScore(hay, needle string) (int, bool) {
 	if strings.Contains(hay, needle) {
-		return 1000 - len(hay) + len(needle)*10, true
+		return 1000 - utf8.RuneCountInString(hay) + utf8.RuneCountInString(needle)*10, true
 	}
-	hi := 0
 	score := 0
 	streak := 0
-	for i := 0; i < len(needle); i++ {
-		ch := needle[i]
+	for needle != "" {
+		_, nSize := utf8.DecodeRuneInString(needle)
+		ch := needle[:nSize]
+		needle = needle[nSize:]
 		found := false
-		for hi < len(hay) {
-			if hay[hi] == ch {
+		for hay != "" {
+			_, hSize := utf8.DecodeRuneInString(hay)
+			cur := hay[:hSize]
+			hay = hay[hSize:]
+			if cur == ch {
 				found = true
 				streak++
 				score += 10 + streak*5
-				hi++
 				break
 			}
 			streak = 0
-			hi++
 		}
 		if !found {
 			return 0, false

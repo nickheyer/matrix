@@ -53,7 +53,7 @@ func referenceMatchSegments(pat []compiledSegment, pathSegs []string) (matchResu
 			if si < len(pathSegs) {
 				if sub, ok := solve(pi+1, si+1); ok {
 					params := make([]paramEntry, 1+len(sub.params))
-					params[0] = paramEntry{name: seg.name, value: decodePathSegment(pathSegs[si])}
+					params[0] = paramEntry{name: seg.name, value: decodePathSegment(pathSegs[si]), seg: pi}
 					copy(params[1:], sub.params)
 					ranks := make([]uint8, 1+len(sub.ranks))
 					ranks[0] = uint8(segParam)
@@ -72,7 +72,7 @@ func referenceMatchSegments(pat []compiledSegment, pathSegs []string) (matchResu
 			if si < len(pathSegs) {
 				if sub, ok := solve(pi+1, si+1); ok {
 					params := make([]paramEntry, 1+len(sub.params))
-					params[0] = paramEntry{name: seg.name, value: decodePathSegment(pathSegs[si])}
+					params[0] = paramEntry{name: seg.name, value: decodePathSegment(pathSegs[si]), seg: pi}
 					copy(params[1:], sub.params)
 					ranks := make([]uint8, 1+len(sub.ranks))
 					ranks[0] = uint8(segOptional)
@@ -115,7 +115,7 @@ func referenceMatchSegments(pat []compiledSegment, pathSegs []string) (matchResu
 					trailing = 1
 				}
 				return matchResult{
-					params:         []paramEntry{{name: seg.name, value: strings.Join(decoded, "/")}},
+					params:         []paramEntry{{name: seg.name, value: strings.Join(decoded, "/"), seg: pi}},
 					ranks:          ranks,
 					trailingUnused: trailing,
 				}, true
@@ -138,7 +138,7 @@ func referenceMatchSegments(pat []compiledSegment, pathSegs []string) (matchResu
 				}
 				copy(ranks[len(rem):], sub.ranks)
 				params := make([]paramEntry, 1+len(sub.params))
-				params[0] = paramEntry{name: seg.name, value: strings.Join(decoded, "/")}
+				params[0] = paramEntry{name: seg.name, value: strings.Join(decoded, "/"), seg: pi}
 				copy(params[1:], sub.params)
 				trailing := sub.trailingUnused
 				if take == 0 {

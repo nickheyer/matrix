@@ -15,7 +15,11 @@ type Placement uint8
 
 // Placement constants choose how a [Popover] or [Tooltip] aligns relative to its anchor.
 const (
-	PlacementBottomStart Placement = iota
+	// PlacementAuto, the zero value, leaves the choice to the widget: a Popover opens at
+	// PlacementBottomStart, a Tooltip at PlacementTopCenter. Every other placement is taken
+	// as asked for (and still flips to the opposite side where it would not fit).
+	PlacementAuto Placement = iota
+	PlacementBottomStart
 	PlacementBottomCenter
 	PlacementBottomEnd
 	PlacementTopStart
@@ -43,7 +47,7 @@ func computeAnchoredPosition(anchor term.Rect, popW, popH, winW, winH int, place
 
 	var x, y int
 	switch placement {
-	case PlacementBottomStart:
+	case PlacementAuto, PlacementBottomStart:
 		x = anchor.X
 		y = anchor.Y + anchor.H + offset
 		if y+popH > winH && anchor.Y-popH-offset >= 0 {
@@ -113,16 +117,20 @@ type PopoverProps struct {
 	Open                   bool
 	Anchor                 term.Rect // Optional explicit anchor; auto-measured from Trigger when empty
 	Trigger                matrix.Node
-	Placement              Placement
+	Placement              Placement // PlacementAuto (the default) is PlacementBottomStart
 	Offset                 int
 	Width                  style.Dimension
 	Height                 style.Dimension
 	Title                  string
 	FocusTrap              bool
 	KeepOpenOnOutsideClick bool
-	ZIndex                 int // Default 600
-	TestID                 string
-	OnClose                func()
+	ZIndex                 int    // Default 600
+	TestID                 string // names the floating surface
+	// Style is laid over the style of the box the popover puts around Trigger - the part of it
+	// that takes part in the caller's layout (as ContextMenuProps.Style does for the content
+	// a ContextMenu wraps). The floating surface is sized with Width and Height.
+	Style   style.Style
+	OnClose func()
 }
 
 type popoverComponentProps struct {
@@ -151,7 +159,7 @@ func popoverComponent(c *matrix.Ctx, pp popoverComponentProps) matrix.Node {
 		triggerNode = matrix.Box(
 			matrix.HostProps{
 				OnLayout: onTriggerMeasure,
-				Style:    style.Style{AlignSelf: style.AlignStart, HasAlignSelf: true, NoShrink: true},
+				Style:    style.Style{AlignSelf: style.AlignStart, HasAlignSelf: true, NoShrink: true}.Merge(p.Style),
 			},
 			p.Trigger,
 		)
@@ -262,11 +270,14 @@ func popoverComponent(c *matrix.Ctx, pp popoverComponentProps) matrix.Node {
 type TooltipProps struct {
 	Text      string
 	Content   matrix.Node // Optional rich content (overrides Text if non-nil)
-	Placement Placement   // Default PlacementTopCenter
+	Placement Placement   // PlacementAuto (the default) is PlacementTopCenter
 	Delay     time.Duration
 	MaxWidth  int // Default 44
 	Disabled  bool
-	TestID    string
+	TestID    string // names the floating tip
+	// Style is laid over the style of the box the tooltip puts around its child - the part of
+	// it that takes part in the caller's layout (give it FlexGrow to let the child stretch).
+	Style style.Style
 }
 
 type tooltipComponentProps struct {
@@ -331,7 +342,7 @@ func tooltipComponent(c *matrix.Ctx, tp tooltipComponentProps) matrix.Node {
 	wrapped := matrix.Box(
 		matrix.HostProps{
 			OnLayout: onMeasure,
-			Style:    style.Style{AlignSelf: style.AlignStart, HasAlignSelf: true, NoShrink: true},
+			Style:    style.Style{AlignSelf: style.AlignStart, HasAlignSelf: true, NoShrink: true}.Merge(p.Style),
 			Handlers: matrix.EventHandlers{
 				OnMouseEnter: onEnter,
 				OnMouseLeave: onLeave,
@@ -380,7 +391,7 @@ func tooltipComponent(c *matrix.Ctx, tp tooltipComponentProps) matrix.Node {
 	}
 
 	placement := p.Placement
-	if placement == PlacementBottomStart && p.Placement == 0 {
+	if placement == PlacementAuto {
 		// Default tooltip placement: above target, flipping below if near top edge.
 		placement = PlacementTopCenter
 	}
@@ -433,8 +444,8 @@ type ContextMenuProps struct {
 	Open    bool // Controlled open state (when wrapping children, right-click also opens automatically)
 	X, Y    int  // Controlled anchor position (screen cells)
 	OnClose func()
-	TestID  string
-	Style   style.Style
+	TestID  string      // names the floating menu
+	Style   style.Style // style of the box the menu puts around the children it wraps
 }
 
 type contextMenuComponentProps struct {

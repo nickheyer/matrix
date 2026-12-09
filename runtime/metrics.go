@@ -115,9 +115,10 @@ func BuildFlameTree(s *fiber.FiberSnapshot) (*FlameNode, bool) {
 		if n == nil {
 			return nil, false
 		}
-		// Exclude the in-process DevTools Portal subtree completely so DevTools never profiles itself!
-		if n.Tag == fiber.Portal && len(n.Children) > 0 && n.Children[0] != nil &&
-			(n.Children[0].Name == "devtools.devToolsComponent" || n.Children[0].Name == "devToolsComponent") {
+		// Exclude the in-process DevTools Portal subtree completely so DevTools never profiles
+		// itself. The Portal says what it is (vdom.PortalProps.DevTools): no guessing from the
+		// name of whatever component a DevTools factory happens to render.
+		if n.Tag == fiber.Portal && n.DevTools {
 			return nil, false
 		}
 

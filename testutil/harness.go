@@ -195,20 +195,52 @@ func (h *Harness) CellAt(x, y int) term.Cell {
 
 // FindByTestID searches the mounted host layout tree (including portals) for a matching TestID.
 func (h *Harness) FindByTestID(testID string) *layout.Node {
-	snap := h.engine.FiberTreeSnapshot()
-	return findTestIDInSnap(snap, testID)
+	var found *layout.Node
+	h.engine.VisitHostNodes(func(n *layout.Node) bool {
+		if n.TestID == testID {
+			found = n
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // FindAllByTestID returns all mounted host layout nodes matching testID in tree order.
 func (h *Harness) FindAllByTestID(testID string) []*layout.Node {
 	var out []*layout.Node
-	findAllTestIDInSnap(h.engine.FiberTreeSnapshot(), testID, &out)
+	h.engine.VisitHostNodes(func(n *layout.Node) bool {
+		if n.TestID == testID {
+			out = append(out, n)
+		}
+		return true
+	})
 	return out
 }
 
 // FindByText returns the first mounted host text node whose Text contains substr.
 func (h *Harness) FindByText(substr string) *layout.Node {
-	return findTextInSnap(h.engine.FiberTreeSnapshot(), substr)
+	var found *layout.Node
+	h.engine.VisitHostNodes(func(n *layout.Node) bool {
+		if n.Kind == layout.KindText && strings.Contains(n.Text, substr) {
+			found = n
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// FindAllByText returns every mounted host text node whose Text contains substr, in tree order.
+func (h *Harness) FindAllByText(substr string) []*layout.Node {
+	var out []*layout.Node
+	h.engine.VisitHostNodes(func(n *layout.Node) bool {
+		if n.Kind == layout.KindText && strings.Contains(n.Text, substr) {
+			out = append(out, n)
+		}
+		return true
+	})
+	return out
 }
 
 // ClickTestID locates a node by TestID and clicks the center of its bounding Rect.
@@ -239,46 +271,4 @@ func (h *Harness) ClickText(substr string) bool {
 func (h *Harness) Close() {
 	h.engine.Quit()
 	_ = h.mem.Close()
-}
-
-func findTestIDInSnap(s *fiber.FiberSnapshot, id string) *layout.Node {
-	if s == nil || s.Hidden {
-		return nil
-	}
-	if s.Rect != nil && s.Rect.TestID == id {
-		return s.Rect
-	}
-	for _, ch := range s.Children {
-		if found := findTestIDInSnap(ch, id); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func findAllTestIDInSnap(s *fiber.FiberSnapshot, id string, out *[]*layout.Node) {
-	if s == nil || s.Hidden {
-		return
-	}
-	if s.Rect != nil && s.Rect.TestID == id {
-		*out = append(*out, s.Rect)
-	}
-	for _, ch := range s.Children {
-		findAllTestIDInSnap(ch, id, out)
-	}
-}
-
-func findTextInSnap(s *fiber.FiberSnapshot, substr string) *layout.Node {
-	if s == nil || s.Hidden {
-		return nil
-	}
-	if s.Rect != nil && s.Rect.Kind == layout.KindText && strings.Contains(s.Rect.Text, substr) {
-		return s.Rect
-	}
-	for _, ch := range s.Children {
-		if found := findTextInSnap(ch, substr); found != nil {
-			return found
-		}
-	}
-	return nil
 }

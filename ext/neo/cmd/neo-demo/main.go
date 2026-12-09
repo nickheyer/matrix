@@ -1,5 +1,4 @@
-// Command neo-demo launches an interactive TUI showcase of matrix-neo's
-// morphonic surfaces, OKLCH palettes, directional lighting, and components.
+// Command neo-demo is a showcase of ext/neo surfaces, themes and components.
 package main
 
 import (
@@ -59,9 +58,7 @@ func showcaseApp(c *matrix.Ctx) matrix.Node {
 	dialogOpen, setDialogOpen := matrix.UseState(c, false)
 	drawerOpen, setDrawerOpen := matrix.UseState(c, false)
 
-	// Short windows (under 40 rows) drop the outer vertical padding and the gaps whose
-	// space is already provided by the surfaces' own shadow halos, so the whole first tab
-	// stays on screen.
+	// short term: drop outer pad + gaps, shadows give the space
 	win := matrix.UseWindowSize(c)
 	compact := win.H > 0 && win.H < 40
 	outerPad := style.Pad(1)
@@ -115,8 +112,7 @@ func showcaseApp(c *matrix.Ctx) matrix.Node {
 				matrix.HostProps{Style: style.Style{Gap: 1, Width: style.Pct(100)}},
 				neo.Card(neo.CardProps{Title: "Raised +3", Elevation: 3, Shadow: true, Rounded: neo.RadiusNM, FlexGrow: 1},
 					neo.Text(neo.TextProps{Content: "Lit: " + th.Source.String(), Secondary: true})),
-				// Every card reserves the same shadow margin (reference --neo-shadow-margin),
-				// so the inset card's box lines up with its raised siblings.
+				// same shadow margin, boxes line up
 				neo.Card(neo.CardProps{Title: "Inset -3", Elevation: -3, Shadow: true, FlexGrow: 1},
 					neo.Text(neo.TextProps{Content: "Carved OKLCH well", Secondary: true})),
 				neo.Card(neo.CardProps{Title: "Convex +4", Elevation: 4, Convex: true, Shadow: true, FlexGrow: 1},
@@ -191,6 +187,10 @@ func showcaseApp(c *matrix.Ctx) matrix.Node {
 			OnSubmit: func(snap neo.FormSnapshot) {
 				notifs.Info("Form Valid", fmt.Sprintf("%d fields captured", len(snap.Values)))
 			},
+			OnInvalid: func(snap neo.FormSnapshot) {
+				notifs.Warning("Form Invalid", fmt.Sprintf("%d fields need a look", len(snap.Errors)))
+			},
+			OnReset: func() { notifs.Info("Form Reset", "Fields back to start") },
 		},
 		matrix.Row(
 			matrix.HostProps{Style: style.Style{Gap: 1, Width: style.Pct(100)}},
@@ -242,6 +242,7 @@ func showcaseApp(c *matrix.Ctx) matrix.Node {
 				OnChange: setSelectVal,
 			}),
 		),
+		matrix.FC0(formActions),
 	)
 
 	wizardTab := matrix.Col(
@@ -299,5 +300,15 @@ func showcaseApp(c *matrix.Ctx) matrix.Node {
 			Placement: neo.PlacementRight,
 			OnClose:   func() { setDrawerOpen(false) },
 		}, neo.Text(neo.TextProps{Content: fmt.Sprintf("Mode: %s\nSource: %s\nShadowIntensity: %.2f", th.Mode, th.Source, th.ShadowIntensity)})),
+	)
+}
+
+// own component: UseForm needs the form above it
+func formActions(c *matrix.Ctx) matrix.Node {
+	form := neo.UseForm(c)
+	return matrix.Row(
+		matrix.HostProps{Style: style.Style{Gap: 1, AlignItems: style.AlignCenter}},
+		neo.Button(neo.ButtonProps{Label: "Submit", Color: neo.ColorPrimary, Filled: true, OnClick: func() { form.Submit() }}),
+		neo.Button(neo.ButtonProps{Label: "Reset", Flat: true, OnClick: form.Reset}),
 	)
 }

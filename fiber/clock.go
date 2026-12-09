@@ -81,8 +81,8 @@ type fakeTimer struct {
 	interval time.Duration // 0 for one-shot AfterFunc; >0 for repeating Every
 	seq      uint64
 	fn       func()
-	canceled *atomic.Bool
-	heapIdx  int
+	canceled atomic.Bool
+	heapIdx  int // position in the heap, -1 while not scheduled
 }
 
 type fakeTimerHeap []*fakeTimer
@@ -157,21 +157,30 @@ func (c *FakeClock) AfterFunc(d time.Duration, fn func()) Cleanup {
 	if d < 0 {
 		d = 0
 	}
-	canceled := &atomic.Bool{}
 	c.mu.Lock()
 	c.seq++
 	t := &fakeTimer{
 		deadline: c.now.Add(d),
 		seq:      c.seq,
 		fn:       fn,
-		canceled: canceled,
 	}
 	heap.Push(&c.timers, t)
 	c.mu.Unlock()
 
-	return func() {
-		canceled.Store(true)
+	return func() { c.cancel(t) }
+}
+
+// cancel stops t and takes it out of the heap right away: a timer that is canceled long
+// before its deadline (every keystroke re-arming a debounce, say) must not sit there, pinning
+// its callback, until Advance finally gets past it.
+func (c *FakeClock) cancel(t *fakeTimer) {
+	t.canceled.Store(true)
+	c.mu.Lock()
+	if i := t.heapIdx; i >= 0 && i < len(c.timers) && c.timers[i] == t {
+		heap.Remove(&c.timers, i)
 	}
+	t.fn = nil
+	c.mu.Unlock()
 }
 
 // Every schedules fn to fire periodically every d until the returned Cleanup is called.
@@ -179,7 +188,6 @@ func (c *FakeClock) Every(d time.Duration, fn func()) Cleanup {
 	if fn == nil || d <= 0 {
 		return func() {}
 	}
-	canceled := &atomic.Bool{}
 	c.mu.Lock()
 	c.seq++
 	t := &fakeTimer{
@@ -187,14 +195,11 @@ func (c *FakeClock) Every(d time.Duration, fn func()) Cleanup {
 		interval: d,
 		seq:      c.seq,
 		fn:       fn,
-		canceled: canceled,
 	}
 	heap.Push(&c.timers, t)
 	c.mu.Unlock()
 
-	return func() {
-		canceled.Store(true)
-	}
+	return func() { c.cancel(t) }
 }
 
 // NextDeadline returns the earliest scheduled uncanceled timer deadline, if any.
@@ -243,21 +248,19 @@ func (c *FakeClock) Advance(d time.Duration) {
 		}
 		entry := heap.Pop(&c.timers).(*fakeTimer)
 		c.now = entry.deadline
+		fn := entry.fn
 		if entry.interval > 0 && !entry.canceled.Load() {
+			// A repeating timer is rescheduled as the same entry, so the Cleanup handed out
+			// by Every always finds it in the heap.
 			c.seq++
-			next := &fakeTimer{
-				deadline: entry.deadline.Add(entry.interval),
-				interval: entry.interval,
-				seq:      c.seq,
-				fn:       entry.fn,
-				canceled: entry.canceled,
-			}
-			heap.Push(&c.timers, next)
+			entry.deadline = entry.deadline.Add(entry.interval)
+			entry.seq = c.seq
+			heap.Push(&c.timers, entry)
 		}
 		c.mu.Unlock()
 
-		if !entry.canceled.Load() {
-			entry.fn()
+		if fn != nil && !entry.canceled.Load() {
+			fn()
 		}
 	}
 	c.mu.Lock()

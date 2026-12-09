@@ -1,4 +1,4 @@
-package main
+package neo_test
 
 import (
 	"testing"
@@ -9,15 +9,17 @@ import (
 	"github.com/nickheyer/matrix/testutil"
 )
 
-func TestNeoDemoApp(t *testing.T) {
-	h, err := testutil.New(appRoot, 110, 42)
+// The showcase page end to end: theme controls, notifications, dialog and drawer, the tabs,
+// the form with its buttons, and the stepper.
+func TestShowcaseWalkthrough(t *testing.T) {
+	h, err := testutil.New(showcaseRoot, 110, 42)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer h.Close()
 
 	if !h.Contains("matrix-neo") || !h.Contains("Raised +3") {
-		t.Fatalf("expected demo showcase on initial screen:\n%s", h.ScreenText())
+		t.Fatalf("expected the showcase on the initial screen:\n%s", h.ScreenText())
 	}
 
 	// Exercise theme toggle, source rotation, presets, notifications, dialogs, drawers, tabs, and forms.
@@ -75,6 +77,29 @@ func TestNeoDemoApp(t *testing.T) {
 	h.ClickText("Accept Tokens")
 	h.ClickText("Glass")
 
+	// The form's own buttons, which reach it through UseForm: a required field left empty is
+	// reported to OnInvalid, the filled-in form goes to OnSubmit, and Reset puts every field
+	// back where it started.
+	h.ClickText("Submit")
+	h.AdvanceClock(650 * time.Millisecond)
+	if !h.Contains("Form Invalid") {
+		t.Fatalf("expected Submit with an empty required field to report the form invalid:\n%s", h.ScreenText())
+	}
+	h.AdvanceClock(5 * time.Second) // let the toast expire
+	h.ClickText("Ada Lovelace")
+	h.Type("Ada")
+	h.ClickText("Submit")
+	h.AdvanceClock(650 * time.Millisecond)
+	if !h.Contains("Form Valid") || h.Contains("Form Invalid") {
+		t.Fatalf("expected Submit of the filled-in form to reach OnSubmit:\n%s", h.ScreenText())
+	}
+	h.ClickText("Reset")
+	h.AdvanceClock(650 * time.Millisecond)
+	if !h.Contains("Form Reset") || !h.Contains("Ada Lovelace") {
+		t.Fatalf("expected Reset to notify and to empty the name field again (placeholder back):\n%s", h.ScreenText())
+	}
+	h.AdvanceClock(5 * time.Second)
+
 	h.ClickText("Stepper & Collapse")
 	if !h.Contains("Palette") {
 		t.Fatalf("expected Stepper tab content:\n%s", h.ScreenText())
@@ -92,11 +117,11 @@ func TestNeoDemoApp(t *testing.T) {
 	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'q', Mod: term.ModCtrl})
 }
 
-// TestNeoDemoCompactWindowAndRemainingActions drives the showcase in a short (under 40 rows)
+// TestShowcaseCompactWindowAndRemainingActions drives the showcase in a short (under 40 rows)
 // window, where it drops its outer padding to keep the first tab on screen, and exercises the
 // actions the main walkthrough leaves out.
-func TestNeoDemoCompactWindowAndRemainingActions(t *testing.T) {
-	h, err := testutil.New(appRoot, 120, 35)
+func TestShowcaseCompactWindowAndRemainingActions(t *testing.T) {
+	h, err := testutil.New(showcaseRoot, 120, 35)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +140,11 @@ func TestNeoDemoCompactWindowAndRemainingActions(t *testing.T) {
 	clickExact := func(label string) {
 		t.Helper()
 		var nodes []*layout.Node
-		collectText(h.Engine().FiberTreeSnapshot(), func(n *layout.Node) bool { return n.Text == label }, &nodes)
+		for _, n := range h.FindAllByText(label) {
+			if n.Text == label {
+				nodes = append(nodes, n)
+			}
+		}
 		if len(nodes) == 0 || nodes[0].Rect.Empty() {
 			t.Fatalf("no text node %q:\n%s", label, h.ScreenText())
 		}

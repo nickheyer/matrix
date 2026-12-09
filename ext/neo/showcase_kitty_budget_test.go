@@ -1,4 +1,4 @@
-package main
+package neo_test
 
 import (
 	"strings"
@@ -6,15 +6,14 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/fiber"
 	"github.com/nickheyer/matrix/layout"
 	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/testutil"
 )
 
-// kittyDemo drives the full neo-demo showcase on a simulated Kitty-graphics terminal and mirrors
+// kittyShowcase drives the showcase page on a simulated Kitty-graphics terminal and mirrors
 // every emitted byte into both terminal models (real kitty and Konsole semantics).
-type kittyDemo struct {
+type kittyShowcase struct {
 	t    *testing.T
 	h    *testutil.Harness
 	mem  *term.MemoryTerminal
@@ -27,7 +26,7 @@ type wireStats struct {
 	bytes, uploads, puts, deletes int
 }
 
-func newKittyDemo(t *testing.T, w, h int) *kittyDemo {
+func newKittyShowcase(t *testing.T, w, h int) *kittyShowcase {
 	t.Helper()
 	mem := term.NewMemoryTerminal(w, h)
 	caps := mem.Capabilities()
@@ -35,12 +34,12 @@ func newKittyDemo(t *testing.T, w, h int) *kittyDemo {
 	caps.CellWidthPx = 10
 	caps.CellHeightPx = 20
 	mem.SetCapabilities(caps)
-	hs, err := testutil.NewWithOptions(appRoot, w, h, matrix.WithTerminal(mem))
+	hs, err := testutil.NewWithOptions(showcaseRoot, w, h, matrix.WithTerminal(mem))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hs.Close)
-	return &kittyDemo{
+	return &kittyShowcase{
 		t:   t,
 		h:   hs,
 		mem: mem,
@@ -53,7 +52,7 @@ func newKittyDemo(t *testing.T, w, h int) *kittyDemo {
 
 // drain feeds everything written since the last drain into both terminal models, verifies they
 // show exactly the placements the renderer painted, and returns the wire cost.
-func (d *kittyDemo) drain(phase string) wireStats {
+func (d *kittyShowcase) drain(phase string) wireStats {
 	d.t.Helper()
 	out := d.mem.Output()
 	frame := d.h.Engine().MetricsSnapshot().FrameCount
@@ -85,7 +84,7 @@ func (d *kittyDemo) drain(phase string) wireStats {
 }
 
 // expect asserts a phase stayed within its wire budget.
-func (d *kittyDemo) expect(phase string, st wireStats, maxBytes, maxUploads int) {
+func (d *kittyShowcase) expect(phase string, st wireStats, maxBytes, maxUploads int) {
 	d.t.Helper()
 	d.t.Logf("%-22s bytes=%7d uploads=%3d puts=%3d deletes=%3d", phase, st.bytes, st.uploads, st.puts, st.deletes)
 	if st.bytes > maxBytes {
@@ -97,7 +96,7 @@ func (d *kittyDemo) expect(phase string, st wireStats, maxBytes, maxUploads int)
 }
 
 // idle advances the clock at 60fps for dur and returns the accumulated wire cost.
-func (d *kittyDemo) idle(phase string, dur time.Duration) wireStats {
+func (d *kittyShowcase) idle(phase string, dur time.Duration) wireStats {
 	d.t.Helper()
 	var total wireStats
 	for elapsed := time.Duration(0); elapsed < dur; elapsed += 16 * time.Millisecond {
@@ -111,24 +110,11 @@ func (d *kittyDemo) idle(phase string, dur time.Duration) wireStats {
 	return total
 }
 
-func collectText(s *fiber.FiberSnapshot, match func(*layout.Node) bool, out *[]*layout.Node) {
-	if s == nil || s.Hidden {
-		return
-	}
-	if s.Rect != nil && s.Rect.Kind == layout.KindText && match(s.Rect) {
-		*out = append(*out, s.Rect)
-	}
-	for _, ch := range s.Children {
-		collectText(ch, match, out)
-	}
-}
-
 // clickRightmostText clicks the right-most text node containing substr (the header selectors sit
 // at the right edge; the typewriter line that also spells "Light" sits at the left).
-func (d *kittyDemo) clickRightmostText(substr string) {
+func (d *kittyShowcase) clickRightmostText(substr string) {
 	d.t.Helper()
-	var nodes []*layout.Node
-	collectText(d.h.Engine().FiberTreeSnapshot(), func(n *layout.Node) bool { return strings.Contains(n.Text, substr) }, &nodes)
+	nodes := d.h.FindAllByText(substr)
 	var best *layout.Node
 	for _, n := range nodes {
 		if !n.Rect.Empty() && (best == nil || n.Rect.X > best.Rect.X) {
@@ -141,19 +127,19 @@ func (d *kittyDemo) clickRightmostText(substr string) {
 	d.h.Click(best.Rect.X+best.Rect.W/2, best.Rect.Y+best.Rect.H/2)
 }
 
-func (d *kittyDemo) click(text string) {
+func (d *kittyShowcase) click(text string) {
 	d.t.Helper()
 	if !d.h.ClickText(text) {
 		d.t.Fatalf("no text node %q:\n%s", text, d.h.ScreenText())
 	}
 }
 
-// TestNeoDemoKittyWireBudgets is the regression guard for the Kitty rendering path of the whole
+// TestShowcaseKittyWireBudgets is the regression guard for the Kitty rendering path of the whole
 // showcase: every interaction must keep both terminal models consistent, must never pass through
 // a state with missing surfaces, and must stay within a wire budget. Before the content-addressed
 // image store these phases cost megabytes each (mount 5.1 MB, dialog open 3.0 MB, 185 KB/s idle).
-func TestNeoDemoKittyWireBudgets(t *testing.T) {
-	d := newKittyDemo(t, 160, 45)
+func TestShowcaseKittyWireBudgets(t *testing.T) {
+	d := newKittyShowcase(t, 160, 45)
 
 	d.expect("mount", d.drain("mount"), 250_000, 110)
 
@@ -234,16 +220,20 @@ func TestNeoDemoKittyWireBudgets(t *testing.T) {
 	}
 }
 
-// TestNeoDemoKittyOverflowTooltipKeepsImages covers the hover path: the overflow tooltip is
+// TestShowcaseKittyOverflowTooltipKeepsImages covers the hover path: the overflow tooltip is
 // drawn over the page's images when it appears and taken away again. Neither frame may send the
 // images again or rewrite the screen.
-func TestNeoDemoKittyOverflowTooltipKeepsImages(t *testing.T) {
-	d := newKittyDemo(t, 72, 40)
+func TestShowcaseKittyOverflowTooltipKeepsImages(t *testing.T) {
+	d := newKittyShowcase(t, 72, 40)
 	d.drain("mount")
 	d.idle("warmup", 14*time.Second) // past the Coalesce button's two shadow-wave cycles
 
 	var truncated []*layout.Node
-	collectText(d.h.Engine().FiberTreeSnapshot(), func(n *layout.Node) bool { return n.Truncated && !n.Rect.Empty() }, &truncated)
+	for _, n := range d.h.FindAllByText("") {
+		if n.Truncated && !n.Rect.Empty() {
+			truncated = append(truncated, n)
+		}
+	}
 	if len(truncated) == 0 {
 		t.Fatalf("expected at least one truncated text node at 72 columns:\n%s", d.h.ScreenText())
 	}

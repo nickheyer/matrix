@@ -108,6 +108,9 @@ func renderFloatingWindow(l Layout, fw FloatingWindow, maximized bool, th *style
 				Style:  style.Style{Height: style.Cells(1), NoShrink: true},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rt.emitLayout(rt.layoutRef.Current.MinimizeFloating(floatID))
 					},
@@ -193,6 +196,9 @@ func renderFloatingWindow(l Layout, fw FloatingWindow, maximized bool, th *style
 				Style:  style.Style{Height: style.Cells(1), NoShrink: true},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rt.emitLayout(rt.layoutRef.Current.ClosePane(paneID))
 					},
@@ -381,15 +387,32 @@ func renderFloatingWindow(l Layout, fw FloatingWindow, maximized bool, th *style
 	)
 }
 
+// minTrayBarHeight is the height of the tray bar renderMinTrayBar renders.
+const minTrayBarHeight = 1
+
+// minTrayBarShown reports whether the tray bar is rendered for l: always when asked for, and
+// otherwise while there is a minimized window to get back from it.
+func minTrayBarShown(l Layout, showMinBar bool) bool {
+	if showMinBar {
+		return true
+	}
+	for _, fw := range l.Floating {
+		if fw.Minimized {
+			return true
+		}
+	}
+	return false
+}
+
 func renderMinTrayBar(l Layout, showMinBar bool, th *style.Theme, rt *workspaceRuntime) matrix.Node {
+	if !minTrayBarShown(l, showMinBar) {
+		return nil
+	}
 	var minimized []FloatingWindow
 	for _, fw := range l.Floating {
 		if fw.Minimized {
 			minimized = append(minimized, fw)
 		}
-	}
-	if !showMinBar && len(minimized) == 0 {
-		return nil
 	}
 
 	items := make([]matrix.Node, 0, len(minimized)+2)
@@ -410,6 +433,9 @@ func renderMinTrayBar(l Layout, showMinBar bool, th *style.Theme, rt *workspaceR
 				},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rt.emitLayout(rt.layoutRef.Current.RestoreFloating(fid))
 					},
@@ -430,7 +456,7 @@ func renderMinTrayBar(l Layout, showMinBar bool, th *style.Theme, rt *workspaceR
 		matrix.HostProps{
 			TestID: "dock-min-bar",
 			Style: style.Style{
-				Height:   style.Cells(1),
+				Height:   style.Cells(minTrayBarHeight),
 				BG:       th.SurfaceElevated,
 				Padding:  style.PadXY(1, 0),
 				Gap:      1,

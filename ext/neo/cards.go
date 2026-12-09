@@ -541,10 +541,14 @@ type BadgeProps struct {
 	// Tinted is the default appearance and is kept for compatibility.
 	Tinted    bool
 	Elevation int
-	Rounded   Radius
-	OffsetX   int
-	OffsetY   int
-	TestID    string
+	// Rounded shapes the corners of the pixel-mode orb: the default (RadiusNM) and
+	// RadiusPill draw the reference pill; RadiusLG, RadiusSM and RadiusNone square it off
+	// with corners of that radius, as a [Surface] draws them. The text-mode badge is the
+	// bare value and has no corners.
+	Rounded Radius
+	OffsetX int
+	OffsetY int
+	TestID  string
 }
 
 type badgeComponentProps struct {

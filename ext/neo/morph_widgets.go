@@ -272,6 +272,7 @@ const (
 	rangeSliderPx = 20.0
 	rangeFillFrac = 14.0 / 20.0
 	rangeKnobFrac = 18.0 * 0.9 / 20.0
+	rangeTickPx   = 4.0 // NeoRange tick mark: a 0.25rem dot
 
 	// NeoProgressBar 0.5rem (8px) with a 1px border around the 0.375rem (6px) NeoProgress.
 	progressBarPx  = 8.0
@@ -334,13 +335,73 @@ func controlAccent(col ColorRole, pal *Palette) OKLCHColor {
 	return pal.RoleColor(col)
 }
 
-// paintMorphProgress renders the reference NeoProgressBar: a thin pill (8px of a 24px line)
-// holding the fill and buffer bars, with the two-bar indeterminate animation, in Native Pixel
-// and Unified Curved Text modes.
+// Built-in depths of the carved controls: the well a zero Elevation prop draws.
+const (
+	// switchDefaultDepth and rangeDefaultDepth are the reference NeoSwitch and NeoRange default
+	// elevation (DefaultShadowShallowElevation, 2).
+	switchDefaultDepth = 2
+	rangeDefaultDepth  = 2
+	// progressDefaultDepth is the depth of the inset Progress track.
+	progressDefaultDepth = 2
+)
+
+// controlDepth resolves the Elevation prop of a carved control to the depth of its well: the
+// built-in depth def for 0, otherwise |elevation| clamped to the shallow range. The reference
+// switch and range draw their rail at -|elevation|; a positive elevation is the pressed variant
+// of the same carved rail.
+func controlDepth(elev, def int) int {
+	if elev == 0 {
+		return def
+	}
+	return absInt(CoerceElevation(elev, MinShallowElevation, MaxShallowElevation))
+}
+
+// depthTone scales the well tone of a carved control (how far its body is mixed toward the
+// shadow colour) with its depth the way a one-row inset Surface's tone scales with elevation
+// (surfaceWellTone): linearly, the built-in depth def keeping tone exactly.
+func depthTone(tone float64, depth, def int) float64 {
+	if depth == def {
+		return tone
+	}
+	return min(0.70, tone*float64(depth)/float64(def))
+}
+
+// controlWell resolves the lighting of a carved control drawn at depth over the material base.
+// tone and lightElev are its built-in look at depth def: the body is base mixed toward the
+// shadow colour by tone, lit as a well at lightElev. Another depth scales the tone (depthTone)
+// and moves the lighting level for level, so depth def reproduces the built-in look exactly.
+func controlWell(base OKLCHColor, tone float64, lightElev, depth, def int, pal *Palette, src LightSource) morphLighting {
+	if depth != def {
+		lightElev = CoerceElevation(lightElev-(depth-def), MinElevation, -1)
+	}
+	return resolveMorphLighting(SurfaceVisual{Elevation: lightElev}, MixSRGB(base, pal.ShadowDark, depthTone(tone, depth, def)), pal, src)
+}
+
+// tintedMaterial is the material of a tinted control (reference --neo-background-color-tinted,
+// as a tinted Surface uses): the page colour mixed 2% toward the control's currentcolor.
+func tintedMaterial(col ColorRole, pal *Palette) OKLCHColor {
+	return MixSRGB(pal.BG, controlAccent(col, pal), 0.02)
+}
+
+// paintMorphProgress renders a progress bar on the default track, carved progressDefaultDepth
+// deep (see paintMorphProgressTrack).
 func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64, indet bool, tick int, dir ProgressDirection, fillOK, bufOK OKLCHColor, pal *Palette, src LightSource, rm RenderMode) {
+	paintMorphProgressTrack(buf, rect, frac, bufFrac, indet, tick, dir, -progressDefaultDepth, true, fillOK, bufOK, pal, src, rm)
+}
+
+// paintMorphProgressTrack renders the reference NeoProgressBar: a thin pill (8px of a 24px
+// line) holding the fill and buffer bars, with the two-bar indeterminate animation, in Native
+// Pixel and Unified Curved Text modes. elev is the track's elevation: below zero a well carved
+// that deep (-progressDefaultDepth is the built-in look), above zero a track raised that high
+// off the page. Without track only the bars are drawn, on the page.
+func paintMorphProgressTrack(buf *term.Buffer, rect term.Rect, frac, bufFrac float64, indet bool, tick int, dir ProgressDirection, elev int, track bool, fillOK, bufOK OKLCHColor, pal *Palette, src LightSource, rm RenderMode) {
 	if buf == nil || rect.Empty() {
 		return
 	}
+	if elev == 0 || !track {
+		elev = -progressDefaultDepth // without a track there is nothing to raise or carve
+	}
+	raised := elev > 0
 	proto, usePixel := isNativePixelProto(rm, buf.Caps)
 	isVert := dir == ProgressTop || dir == ProgressBottom
 	phase := 0.0
@@ -351,7 +412,17 @@ func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64,
 
 	if !usePixel {
 		canvasCol := pal.BG.ToStyleColor()
-		trackOK := MixSRGB(pal.BG, pal.ShadowDark, 0.30)
+		// Text has no shadows: the track's tone stands in for its relief, darker as it is
+		// carved deeper and, raised, lighter by as much (toward the lit shadow colour).
+		var trackOK OKLCHColor
+		switch {
+		case !track:
+			trackOK = pal.BG
+		case raised:
+			trackOK = MixSRGB(pal.BG, pal.ShadowLight, depthTone(0.30, elev, progressDefaultDepth))
+		default:
+			trackOK = MixSRGB(pal.BG, pal.ShadowDark, depthTone(0.30, -elev, progressDefaultDepth))
+		}
 		cellColor := func(u0, u1 float64) OKLCHColor {
 			col := trackOK
 			span := max(1e-6, u1-u0)
@@ -452,8 +523,8 @@ func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64,
 	}
 	progKey := widgetPixelCacheKey{
 		tag: 0x5053, w: rect.W, h: rect.H,
-		i0: int(dir), i1: int(math.Round(phase * progressIndetPhases)),
-		f0: frac, f1: bufFrac, b0: indet,
+		i0: int(dir) | (elev+MaxElevation)<<4, i1: int(math.Round(phase * progressIndetPhases)),
+		f0: frac, f1: bufFrac, b0: indet, b1: track,
 		c0: fillOK, c1: bufOK,
 		pal: paletteKeyOf(pal),
 		src: src, proto: proto, bufCW: bufCW, bufCH: bufCH, physCW: physCW, physCH: physCH,
@@ -465,7 +536,13 @@ func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64,
 	physW := float64(rect.W * physCW)
 	physH := float64(rect.H * physCH)
 
-	ml := resolveMorphLighting(SurfaceVisual{Elevation: -3}, MixSRGB(pal.BG, pal.ShadowDark, 0.28), pal, src)
+	var ml morphLighting
+	if raised {
+		// Page material lifted off the page, as a raised Surface is.
+		ml = resolveMorphLighting(SurfaceVisual{Elevation: elev}, pal.BG, pal, src)
+	} else {
+		ml = controlWell(pal.BG, 0.28, -3, -elev, progressDefaultDepth, pal, src)
+	}
 	canvas := okRGB(pal.BG)
 	body := okRGB(ml.bodyOK)
 	lit := okRGB(ml.lightPeak)
@@ -483,10 +560,22 @@ func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64,
 	thick := max(4.0, cross*progressBarPx/refLinePx)
 	inner := max(2.0, thick*progressFillPx/progressBarPx)
 	cx, cy := physW*0.5, physH*0.5
+	// A raised track casts its halo and shadow (grown with the elevation, as the loading
+	// matrix's raised tiles cast theirs) inside the strip: its ends step back to make room.
+	var raiseOff, raiseSigma float64
+	if raised {
+		raiseOff = max(0.6, thick*0.5*0.12*float64(elev))
+		raiseSigma = max(0.8, thick*0.5*0.16*float64(elev))
+	}
 	var hx, hy float64
-	if isVert {
+	switch {
+	case raised && isVert:
+		hx, hy = thick*0.5, max(thick*0.5, physH*0.5-0.5-raiseOff-2*raiseSigma)
+	case raised:
+		hx, hy = max(thick*0.5, physW*0.5-0.5-raiseOff-2*raiseSigma), thick*0.5
+	case isVert:
 		hx, hy = thick*0.5, max(thick*0.5, physH*0.5-0.5)
-	} else {
+	default:
 		hx, hy = max(thick*0.5, physW*0.5-0.5), thick*0.5
 	}
 	rad := thick * 0.5
@@ -516,13 +605,8 @@ func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64,
 		return sdRoundedBox(fx, fy, a+half, cy, half, ir, r)
 	}
 
-	pb := rasterWidget(rect, bufCW, bufCH, physCW, physCH, func(fx, fy float64) (float64, float64, float64) {
-		d := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
-		cov := clamp01(0.5 - d)
-		if cov <= 0 {
-			return canvas[0], canvas[1], canvas[2]
-		}
-		in := insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, rad), sigma, body, dark, lit, 0.72, 0.68)
+	// drawBars paints the buffer and value bars over in.
+	drawBars := func(in rgbF, fx, fy float64) rgbF {
 		for _, s := range segs {
 			sc := clamp01(0.5 - segBox(fx, fy, s.lo, s.hi))
 			if sc <= 0 {
@@ -538,7 +622,34 @@ func paintMorphProgress(buf *term.Buffer, rect term.Rect, frac, bufFrac float64,
 			}
 			in = mixRGB(in, c, sc)
 		}
-		out := mixRGB(canvas, in, cov)
+		return in
+	}
+
+	pb := rasterWidget(rect, bufCW, bufCH, physCW, physCH, func(fx, fy float64) (float64, float64, float64) {
+		if !track {
+			out := drawBars(canvas, fx, fy)
+			return out[0], out[1], out[2]
+		}
+		d := sdRoundedBox(fx, fy, cx, cy, hx, hy, rad)
+		cov := clamp01(0.5 - d)
+		if raised {
+			out := canvas
+			if cov < 1 {
+				// Lit halo toward the light, shadow away from it.
+				wL := gaussianShadowWeight(sdRoundedBox(fx-ml.lx*raiseOff, fy-ml.ly*raiseOff, cx, cy, hx, hy, rad), raiseSigma) * 0.55
+				wD := gaussianShadowWeight(sdRoundedBox(fx+ml.lx*raiseOff, fy+ml.ly*raiseOff, cx, cy, hx, hy, rad), raiseSigma) * 0.60
+				out = mixRGB(mixRGB(out, lit, wL), dark, wD)
+			}
+			if cov > 0 {
+				out = mixRGB(out, drawBars(body, fx, fy), cov)
+			}
+			return out[0], out[1], out[2]
+		}
+		if cov <= 0 {
+			return canvas[0], canvas[1], canvas[2]
+		}
+		in := insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, rad), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, rad), sigma, body, dark, lit, 0.72, 0.68)
+		out := mixRGB(canvas, drawBars(in, fx, fy), cov)
 		return out[0], out[1], out[2]
 	})
 	progCS := newCachedPixelStrip(pb)
@@ -601,8 +712,10 @@ func progressSegments(frac, bufFrac float64, indet bool, t float64) []progressSe
 
 // paintMorphSwitch renders the reference NeoSwitchButton: an inset pill rail (18px of the 24px
 // line, 37.2:18 aspect) holding a background-coloured convex toggle (14px) that sits at the
-// rail's left or right cap, in Native Pixel and Unified Curved Text modes.
-func paintMorphSwitch(buf *term.Buffer, rect term.Rect, checked, focused, disabled bool, col ColorRole, pal *Palette, src LightSource, rm RenderMode) {
+// rail's left or right cap, in Native Pixel and Unified Curved Text modes. depth is the carved
+// depth of the rail (switchDefaultDepth for the built-in look); tinted lays the rail on the
+// tinted material (reference .neo-tinted).
+func paintMorphSwitch(buf *term.Buffer, rect term.Rect, checked, focused, disabled bool, col ColorRole, depth int, tinted bool, pal *Palette, src LightSource, rm RenderMode) {
 	if buf == nil || rect.Empty() {
 		return
 	}
@@ -612,17 +725,22 @@ func paintMorphSwitch(buf *term.Buffer, rect term.Rect, checked, focused, disabl
 	if col != ColorDefault {
 		accentOK = pal.RoleColor(col)
 	}
+	material := pal.BG
+	if tinted {
+		material = tintedMaterial(col, pal)
+	}
 	lighting := func() (ml morphLighting, railOK, knobOK OKLCHColor) {
-		ml = resolveMorphLighting(SurfaceVisual{Elevation: -2}, MixSRGB(pal.BG, pal.ShadowDark, 0.25), pal, src)
+		ml = controlWell(material, 0.25, -2, depth, switchDefaultDepth, pal, src)
 		railOK = ml.bodyOK
 		if checked {
 			railOK = accentOK
 		}
 		knobOK = pal.BG
 		if disabled {
-			// Reference .neo-disabled: flat, transparent rail (10% currentcolor when checked),
-			// toggle filled with the disabled text colour, 1px border.
-			railOK = pal.BG
+			// Reference .neo-disabled: flat, transparent rail over the button's material (10%
+			// currentcolor when checked, which also covers the tint), toggle filled with the
+			// disabled text colour, 1px border.
+			railOK = material
 			if checked {
 				railOK = MixSRGB(pal.BG, pal.FG, 0.10)
 			}
@@ -670,7 +788,7 @@ func paintMorphSwitch(buf *term.Buffer, rect term.Rect, checked, focused, disabl
 	physCW, physCH := physicalCellPixels(buf.Caps)
 	swKey := widgetPixelCacheKey{
 		tag: 0x5358, w: rect.W, h: rect.H,
-		i0: int(col), b0: checked, b2: focused, b3: disabled,
+		i0: int(col), i1: depth, b0: checked, b1: tinted, b2: focused, b3: disabled,
 		pal: paletteKeyOf(pal),
 		src: src, proto: proto, bufCW: bufCW, bufCH: bufCH, physCW: physCW, physCH: physCH,
 	}
@@ -972,18 +1090,37 @@ func paintMorphLoadingMatrix(buf *term.Buffer, rect term.Rect, dim, tick int, ba
 // paintMorphRange renders the reference NeoRange slider: a carved pill groove (20px of the 24px
 // line) with a 30%-currentcolor fill bar (14px) up to a background-coloured convex handle
 // (16.2px) that travels between the groove's cap centres, in Native Pixel and Text modes.
-func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bool, accentOK OKLCHColor, pal *Palette, src LightSource, rm RenderMode) {
+// depth is the carved depth of the groove (rangeDefaultDepth for the built-in look). steps > 1
+// marks steps+1 evenly spaced ticks along the handle's travel (reference ticks: 4px dots of
+// 15% currentcolor, full currentcolor up to the value), under the handle.
+func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bool, accentOK OKLCHColor, depth, steps int, pal *Palette, src LightSource, rm RenderMode) {
 	if buf == nil || rect.Empty() {
 		return
 	}
 	ratio = clamp01(ratio)
+	if steps < 2 {
+		steps = 0 // the reference draws ticks only for more than one step
+	}
 	fillOK := MixSRGB(pal.BG, accentOK, 0.30)
 	proto, usePixel := isNativePixelProto(rm, buf.Caps)
 	if !usePixel {
 		canvasCol := pal.BG.ToStyleColor()
-		trackCol := MixSRGB(pal.BG, pal.ShadowDark, 0.42).ToStyleColor()
+		trackCol := MixSRGB(pal.BG, pal.ShadowDark, depthTone(0.42, depth, rangeDefaultDepth)).ToStyleColor()
 		fillCol := MixSRGB(pal.BG, accentOK, 0.55).ToStyleColor()
 		thumbX := rect.X + int(math.Round(ratio*float64(max(0, rect.W-1))))
+		// A tick mark takes the cell nearest its position, drawn only when every mark has a
+		// cell to itself with a plain one between: denser marks would cover the whole track.
+		var ticks []int8 // per cell: 0 none, 1 mark beyond the value, 2 mark up to the value
+		if steps > 0 && rect.W-1 >= 2*steps {
+			ticks = make([]int8, rect.W)
+			for i := 0; i <= steps; i++ {
+				mark := int8(1)
+				if float64(i)/float64(steps) <= ratio+1e-9 {
+					mark = 2
+				}
+				ticks[int(math.Round(float64(i)*float64(rect.W-1)/float64(steps)))] = mark
+			}
+		}
 		for i := 0; i < rect.W; i++ {
 			x := rect.X + i
 			if x == thumbX {
@@ -1004,6 +1141,19 @@ func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bo
 			if x < thumbX {
 				fg = fillCol
 			}
+			if ticks != nil && ticks[i] != 0 {
+				switch i {
+				case 0:
+					ch = '┝'
+				case rect.W - 1:
+					ch = '┥'
+				default:
+					ch = '┿'
+				}
+				if ticks[i] == 2 {
+					fg = accentOK.ToStyleColor()
+				}
+			}
 			buf.SetCell(x, rect.Y, term.Cell{Rune: ch, Width: 1, FG: fg, BG: canvasCol})
 		}
 		return
@@ -1011,8 +1161,14 @@ func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bo
 
 	bufCW, bufCH := term.SubcellDimensions(proto, buf.Caps)
 	physCW, physCH := physicalCellPixels(buf.Caps)
+	// Snap the knob to quarter pixels along the strip, as the progress bar does its ends:
+	// finer positions are not visible, and a dragged slider then reuses one raster (and one
+	// uploaded image) per visible position instead of minting one per float value.
+	q := float64(max(1, rect.W*physCW) * 4)
+	ratio = math.Round(ratio*q) / q
 	rngKey := widgetPixelCacheKey{
 		tag: 0x524F, w: rect.W, h: rect.H,
+		i0: depth, i1: steps,
 		f0: ratio, b0: focused, c0: accentOK,
 		pal: paletteKeyOf(pal),
 		src: src, proto: proto, bufCW: bufCW, bufCH: bufCH, physCW: physCW, physCH: physCH,
@@ -1024,12 +1180,13 @@ func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bo
 	physW := float64(rect.W * physCW)
 	physH := float64(rect.H * physCH)
 
-	ml := resolveMorphLighting(SurfaceVisual{Elevation: -2}, MixSRGB(pal.BG, pal.ShadowDark, 0.25), pal, src)
+	ml := controlWell(pal.BG, 0.25, -2, depth, rangeDefaultDepth, pal, src)
 	canvas := okRGB(pal.BG)
 	body := okRGB(ml.bodyOK)
 	lit := okRGB(ml.lightPeak)
 	dark := okRGB(ml.darkPeak)
 	fill := okRGB(fillOK)
+	acc := okRGB(accentOK)
 	knob := okRGB(pal.BG)
 	prim := okRGB(pal.Primary)
 
@@ -1047,6 +1204,14 @@ func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bo
 	fillL := cx - hx + (hy - fillHY)
 	fillR := max(fillL+2*fillHY, knobCX)
 	fillHX := (fillR - fillL) * 0.5
+	// Tick marks sit where the handle's centre stands at each step. A mark counts as reached
+	// within half a quantum of the snapped ratio, so it depends only on the cache key.
+	tickX0, tickPitch := cx-hx+hy, 0.0
+	if steps > 0 {
+		tickPitch = 2 * (hx - hy) / float64(steps)
+	}
+	tickR := max(1.0, hy*rangeTickPx/rangeSliderPx)
+	reached := ratio + 0.5/q
 
 	pb := rasterWidget(rect, bufCW, bufCH, physCW, physCH, func(fx, fy float64) (float64, float64, float64) {
 		col := canvas
@@ -1055,6 +1220,21 @@ func paintMorphRange(buf *term.Buffer, rect term.Rect, ratio float64, focused bo
 			in := insetWell(sdRoundedBox(fx+offX, fy+offY, cx, cy, hx, hy, hy), sdRoundedBox(fx-offX, fy-offY, cx, cy, hx, hy, hy), sigma, body, dark, lit, 0.78, 0.72)
 			if fc := clamp01(0.5 - sdRoundedBox(fx, fy, fillL+fillHX, cy, fillHX, fillHY, fillHY)); fc > 0 {
 				in = mixRGB(in, fill, fc)
+			}
+			if tickPitch > 0 {
+				// Only the marks nearest this pixel can cover it.
+				j := int(math.Round((fx - tickX0) / tickPitch))
+				for i := max(0, j-1); i <= min(steps, j+1); i++ {
+					tc := clamp01(0.5 - (math.Hypot(fx-(tickX0+float64(i)*tickPitch), fy-cy) - tickR))
+					if tc <= 0 {
+						continue
+					}
+					if float64(i)/float64(steps) <= reached {
+						in = mixRGB(in, acc, tc)
+					} else {
+						in = mixRGB(in, acc, tc*0.15)
+					}
+				}
 			}
 			col = mixRGB(col, in, cov)
 		}
@@ -1458,12 +1638,19 @@ func paintMorphBadge(buf *term.Buffer, rect term.Rect, wrapPad style.Edges, p Ba
 	bufCW, bufCH := term.SubcellDimensions(proto, buf.Caps)
 	physCW, physCH := physicalCellPixels(buf.Caps)
 	palKey := paletteKeyOf(pal)
+	// The default orb is the reference pill, a half ellipse in each cap. A smaller Rounded
+	// preset squares it off: corners of the preset's radius as a Surface draws them
+	// (radiusPixels), elliptical where the cap is narrower than that radius.
+	cornerR := 0.0
+	if p.Rounded != RadiusNM && p.Rounded != RadiusPill {
+		cornerR = radiusPixels(p.Rounded, float64(physCH), float64(physCH))
+	}
 
 	renderOrbCap := func(cx int, isRight bool, tag uint32) {
 		capRect := term.Rect{X: cx, Y: by, W: 1, H: 1}
 		orbKey := widgetPixelCacheKey{
 			tag: tag, w: 1, h: 1,
-			i0: int(col), i1: p.Elevation, b0: isRight, b1: tinted, b2: p.Filled,
+			i0: int(col), i1: p.Elevation, f0: cornerR, b0: isRight, b1: tinted, b2: p.Filled,
 			pal: palKey,
 			src: src, proto: proto, bufCW: bufCW, bufCH: bufCH, physCW: physCW, physCH: physCH,
 		}
@@ -1512,6 +1699,17 @@ func paintMorphBadge(buf *term.Buffer, rect term.Rect, wrapPad style.Edges, p Ba
 			capCX = 0
 		}
 		capCY := float64(physCH) * 0.5
+		// cornerDist is the signed distance to the squared-off cap outline: the outer edge
+		// capRX from the seam, the top and bottom capRY from the centre line, and the two
+		// outer corners rounded with radii rx, ry.
+		rx, ry := min(cornerR, capRX), min(cornerR, capRY)
+		cornerDist := func(x, y float64) float64 {
+			u, v := math.Abs(x-capCX), math.Abs(y-capCY)
+			if eu, ev := u-(capRX-rx), v-(capRY-ry); eu > 0 && ev > 0 {
+				return (math.Hypot(eu/rx, ev/ry) - 1.0) * min(rx, ry)
+			}
+			return max(u-capRX, v-capRY)
+		}
 		for sy := 0; sy < bufCH; sy++ {
 			py := ((float64(sy) + 0.5) / float64(bufCH)) * float64(physCH)
 			rowOff := sy * bufCW * 4
@@ -1520,12 +1718,18 @@ func paintMorphBadge(buf *term.Buffer, rect term.Rect, wrapPad style.Edges, p Ba
 				dx := (px - capCX) / max(1.0, capRX)
 				dy := (py - capCY) / max(1.0, capRY)
 				d := (math.Hypot(dx, dy) - 1.0) * min(capRX, capRY)
+				if cornerR > 0 {
+					d = cornerDist(px, py)
+				}
 				cov := clamp01(0.5 - d)
 
 				// Soft directional Gaussian drop shadow outside orb cap.
 				sdx := (px - shdOffX - capCX) / max(1.0, capRX)
 				sdy := (py - shdOffY - capCY) / max(1.0, capRY)
 				ds := (math.Hypot(sdx, sdy) - 1.0) * min(capRX, capRY)
+				if cornerR > 0 {
+					ds = cornerDist(px-shdOffX, py-shdOffY)
+				}
 				ws := gaussianShadowWeight(ds, shdSig) * shdStrength
 
 				// Tactile 3D dome shading that tapers smoothly to 0 at the seam px == capCX

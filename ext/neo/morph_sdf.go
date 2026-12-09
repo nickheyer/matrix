@@ -1252,6 +1252,20 @@ type stripBuilder struct {
 	spanRows       int
 }
 
+// sideSpan returns the pixel rows of a side strip (left or right of rect, between the top
+// and bottom strips) that repeat row ref: rows ref+1 through end-1. Down a side every pixel
+// term varies only within the reach of the corners, so the margin is the one along the top
+// and bottom strips with the axes swapped, measured from the top and bottom edges of rect.
+func (sb *stripBuilder) sideSpan(strip term.Rect) (ref, end int) {
+	geom := sb.geom
+	marginPy := geom.padY + geom.radius + float64(strip.W)*geom.cw + sb.ct.maxReach + geom.ch + 4.0
+	midY0 := int(math.Ceil(marginPy / (float64(sb.physCH) / float64(sb.bufCH))))
+	startRow := (strip.Y - sb.rect.Y) * sb.bufCH
+	ref = max(0, midY0-startRow)
+	end = min(strip.H*sb.bufCH, sb.rect.H*sb.bufCH-midY0-startRow)
+	return ref, end
+}
+
 func (sb *stripBuilder) build(strip term.Rect, horizSpan bool) *term.PixelBuffer {
 	if strip.Empty() {
 		return nil
@@ -1269,6 +1283,16 @@ func (sb *stripBuilder) build(strip term.Rect, horizSpan bool) *term.PixelBuffer
 			pb.Pix[off+2] = b
 			pb.Pix[off+3] = a
 		}
+		// raster evaluates pixels [sx0, sx1) of row sy.
+		raster := func(sy, sx0, sx1 int) {
+			py := relStartY + (float64(sy)+0.5)*stepY
+			dstRow := sy * pb.Width * 4
+			for sx := sx0; sx < sx1; sx++ {
+				px := relStartX + (float64(sx)+0.5)*stepX
+				r, g, b, a := evalMorphPixel(px, py, geom, ct, sb.uniformRGB)
+				put(dstRow+sx*4, r, g, b, a)
+			}
+		}
 
 		// Along a straight edge every column is identical: rasterize the two corner regions
 		// and repeat one column across the middle.
@@ -1278,36 +1302,38 @@ func (sb *stripBuilder) build(strip term.Rect, horizSpan bool) *term.PixelBuffer
 			midX1 := pb.Width - midX0
 			if midX0 > 0 && midX1 > midX0+4 && midX1 < pb.Width {
 				for sy := 0; sy < pb.Height; sy++ {
-					py := relStartY + (float64(sy)+0.5)*stepY
+					raster(sy, 0, midX0+1)
 					dstRow := sy * pb.Width * 4
-					for sx := 0; sx <= midX0; sx++ {
-						px := relStartX + (float64(sx)+0.5)*stepX
-						r, g, b, a := evalMorphPixel(px, py, geom, ct, sb.uniformRGB)
-						put(dstRow+sx*4, r, g, b, a)
-					}
 					refOff := dstRow + midX0*4
 					r0, g0, b0, a0 := pb.Pix[refOff], pb.Pix[refOff+1], pb.Pix[refOff+2], pb.Pix[refOff+3]
 					for sx := midX0 + 1; sx < midX1; sx++ {
 						put(dstRow+sx*4, r0, g0, b0, a0)
 					}
-					for sx := midX1; sx < pb.Width; sx++ {
-						px := relStartX + (float64(sx)+0.5)*stepX
-						r, g, b, a := evalMorphPixel(px, py, geom, ct, sb.uniformRGB)
-						put(dstRow+sx*4, r, g, b, a)
+					raster(sy, midX1, pb.Width)
+				}
+				return pb
+			}
+		}
+
+		// Likewise every row of a side strip is identical between the rows level with the
+		// corner regions: rasterize those and repeat one row down the middle.
+		if !horizSpan {
+			if ref, end := sb.sideSpan(strip); end > ref+4 {
+				rowBytes := pb.Width * 4
+				refRow := pb.Pix[ref*rowBytes : (ref+1)*rowBytes]
+				for sy := 0; sy < pb.Height; sy++ {
+					if sy > ref && sy < end {
+						copy(pb.Pix[sy*rowBytes:(sy+1)*rowBytes], refRow)
+						continue
 					}
+					raster(sy, 0, pb.Width)
 				}
 				return pb
 			}
 		}
 
 		for sy := 0; sy < pb.Height; sy++ {
-			py := relStartY + (float64(sy)+0.5)*stepY
-			dstRow := sy * pb.Width * 4
-			for sx := 0; sx < pb.Width; sx++ {
-				px := relStartX + (float64(sx)+0.5)*stepX
-				r, g, b, a := evalMorphPixel(px, py, geom, ct, sb.uniformRGB)
-				put(dstRow+sx*4, r, g, b, a)
-			}
+			raster(sy, 0, pb.Width)
 		}
 		return pb
 	}
@@ -1534,7 +1560,7 @@ func paintCurvedTextPerimeter(buf *term.Buffer, rect, body term.Rect, cfg Surfac
 		}
 		rimCol := rimOK.ToStyleColor()
 		putRim := func(cx, cy int, ch rune) {
-			buf.SetCell(cx, cy, term.Cell{Rune: ch, Width: 1, FG: rimCol, BG: canvasCol})
+			buf.SetCell(cx, cy, term.Cell{Rune: ch, Width: 1, FG: rimCol, BG: snapshotCellBG(snapshotBG, cx, cy, canvasCol)})
 		}
 		putRim(x0, y0, '╭')
 		putRim(x1, y0, '╮')
@@ -1551,7 +1577,7 @@ func paintCurvedTextPerimeter(buf *term.Buffer, rect, body term.Rect, cfg Surfac
 		return
 	}
 
-	// 5. Glass surfaces (elevated): clean curved outline ╭─╮│╰─╯ on exact canvas BG
+	// 5. Glass surfaces (elevated): clean curved outline ╭─╮│╰─╯ over the backdrop
 	//    (no outer box halo, no inner white moat).
 	if cfg.Glass {
 		paintCurvedTextGlass(buf, rect, body, halo, cfg, ml, pal, bodyOK, snapshotBG)
@@ -1560,8 +1586,8 @@ func paintCurvedTextPerimeter(buf *term.Buffer, rect, body term.Rect, cfg Surfac
 
 	// 6. Unified outlined directional surfaces (Raised, Convex, Inset, Pressed, Tinted,
 	//    Outlined Color — both multi-row cards/toasts and 3-row buttons/inputs/tabs):
-	//    clean curved Bezier outline ╭─╮│╰─╯ on exact canvas BG with zero blur or BG smudges.
-	paintDirectionalBezierSurface(buf, body, cfg, ml, pal, topLit, leftLit)
+	//    clean curved Bezier outline ╭─╮│╰─╯ over the backdrop with zero blur or BG smudges.
+	paintDirectionalBezierSurface(buf, body, cfg, ml, pal, topLit, leftLit, snapshotBG)
 }
 
 func paintSolidFilledBlock(buf *term.Buffer, body term.Rect, cfg SurfaceVisual, ml morphLighting, pal *Palette, snapshotBG *bgSnapshot) {
@@ -1648,6 +1674,7 @@ func paintCurvedTextGlass(buf *term.Buffer, rect, body term.Rect, halo int, cfg 
 	// Unshadowed multi-row Glass: keep unlit edges open (lit curved rim only).
 	isCapsule := isCompactCapsule(rect, body, cfg)
 	if !cfg.Shadow && !isCapsule {
+		litCol := litRim.ToStyleColor()
 		for y := y0; y <= y1; y++ {
 			for x := x0; x <= x1; x++ {
 				isT, isB, isL, isR := (y == y0), (y == y1), (x == x0), (x == x1)
@@ -1678,14 +1705,14 @@ func paintCurvedTextGlass(buf *term.Buffer, rect, body term.Rect, halo int, cfg 
 					ch = '│'
 				}
 				bg := snapshotCellBG(snapshotBG, x, y, canvasCol)
-				buf.SetCell(x, y, term.Cell{Rune: ch, Width: 1, FG: litRim.ToStyleColor(), BG: bg})
+				buf.SetCell(x, y, term.Cell{Rune: ch, Width: 1, FG: litCol, BG: bg})
 			}
 		}
 		return
 	}
 
 	// Shadowed Glass card (Glass +2) & 3-row Glass button:
-	// Crisp curved outline on exact canvas BG (no outer white box halo, no smudges).
+	// Crisp curved outline over the backdrop (no outer white box halo, no smudges).
 	shdA := clamp01((0.35 + 0.30*ml.elevNorm) * pal.GlassShadowDark.A)
 	shdRim := pal.GlassShadowDark.WithAlpha(shdA).BlendOver(pal.BG)
 	if pal.Mode == ModeLight {
@@ -1694,74 +1721,95 @@ func paintCurvedTextGlass(buf *term.Buffer, rect, body term.Rect, halo int, cfg 
 		shdRim = MixSRGB(shdRim, baseBorder, 0.45)
 	}
 	midRim := MixSRGB(litRim, shdRim, 0.5)
+	paintShadedOutline(buf, body, newSRGBMix(midRim, litRim), newSRGBMix(midRim, shdRim), 0.20, 0.80, topLit, leftLit, snapshotBG, canvasCol)
+}
+
+// paintShadedOutline paints the curved outline ╭─╮│╰─╯ of body, shaded from the mid color
+// (toNear.a, toFar.a) toward the near color (toNear.b) along the two edges facing the light
+// and toward the far color (toFar.b) along the other two. At nearness w to the light (1 at
+// the end of an edge toward it, 0 at the other end) a lit edge mixes lo+span*w of the near
+// color and an unlit one lo+span*(1-w) of the far color. The corner facing the light takes
+// the near color, the opposite one the far color, the other two the mid color. Each cell
+// keeps the background behind the surface (snapshotBG, or canvasCol where it has none).
+//
+// Every cell is shaded on its own, so only cells inside the clip are shaded.
+func paintShadedOutline(buf *term.Buffer, body term.Rect, toNear, toFar srgbMix, lo, span float64, topLit, leftLit bool, snapshotBG *bgSnapshot, canvasCol style.Color) {
+	x0, y0 := body.X, body.Y
+	x1, y1 := body.X+body.W-1, body.Y+body.H-1
 	spanX := float64(max(1, x1-x0))
 	spanY := float64(max(1, y1-y0))
-
-	for x := x0 + 1; x < x1; x++ {
-		u := float64(x-x0) / spanX
-		nearX := 1.0 - u
-		if !leftLit {
-			nearX = u
+	clip := buf.Clip()
+	inRow := func(y int) bool { return y >= clip.Y && y < clip.Y+clip.H }
+	inCol := func(x int) bool { return x >= clip.X && x < clip.X+clip.W }
+	put := func(x, y int, ch rune, fg OKLCHColor) {
+		buf.SetCell(x, y, term.Cell{Rune: ch, Width: 1, FG: fg.ToStyleColor(), BG: snapshotCellBG(snapshotBG, x, y, canvasCol)})
+	}
+	edge := func(lit bool, w float64) OKLCHColor {
+		if lit {
+			return toNear.at(lo + span*w)
 		}
-		var topFG, botFG OKLCHColor
-		if topLit {
-			topFG = MixSRGB(midRim, litRim, 0.20+0.80*nearX)
-			botFG = MixSRGB(midRim, shdRim, 0.20+0.80*(1.0-nearX))
-		} else {
-			topFG = MixSRGB(midRim, shdRim, 0.20+0.80*(1.0-nearX))
-			botFG = MixSRGB(midRim, litRim, 0.20+0.80*nearX)
-		}
-		buf.SetCell(x, y0, term.Cell{Rune: '─', Width: 1, FG: topFG.ToStyleColor(), BG: canvasCol})
-		buf.SetCell(x, y1, term.Cell{Rune: '─', Width: 1, FG: botFG.ToStyleColor(), BG: canvasCol})
+		return toFar.at(lo + span*(1.0-w))
 	}
 
-	for y := y0 + 1; y < y1; y++ {
-		v := float64(y-y0) / spanY
-		nearY := 1.0 - v
-		if !topLit {
-			nearY = v
+	if topIn, botIn := inRow(y0), inRow(y1); topIn || botIn {
+		for x := max(x0+1, clip.X); x < min(x1, clip.X+clip.W); x++ {
+			u := float64(x-x0) / spanX
+			nearX := 1.0 - u
+			if !leftLit {
+				nearX = u
+			}
+			if topIn {
+				put(x, y0, '─', edge(topLit, nearX))
+			}
+			if botIn {
+				put(x, y1, '─', edge(!topLit, nearX))
+			}
 		}
-		var leftFG, rightFG OKLCHColor
-		if leftLit {
-			leftFG = MixSRGB(midRim, litRim, 0.20+0.80*nearY)
-			rightFG = MixSRGB(midRim, shdRim, 0.20+0.80*(1.0-nearY))
-		} else {
-			leftFG = MixSRGB(midRim, shdRim, 0.20+0.80*(1.0-nearY))
-			rightFG = MixSRGB(midRim, litRim, 0.20+0.80*nearY)
-		}
-		buf.SetCell(x0, y, term.Cell{Rune: '│', Width: 1, FG: leftFG.ToStyleColor(), BG: canvasCol})
-		buf.SetCell(x1, y, term.Cell{Rune: '│', Width: 1, FG: rightFG.ToStyleColor(), BG: canvasCol})
 	}
 
-	type gCorner struct {
+	if leftIn, rightIn := inCol(x0), inCol(x1); leftIn || rightIn {
+		for y := max(y0+1, clip.Y); y < min(y1, clip.Y+clip.H); y++ {
+			v := float64(y-y0) / spanY
+			nearY := 1.0 - v
+			if !topLit {
+				nearY = v
+			}
+			if leftIn {
+				put(x0, y, '│', edge(leftLit, nearY))
+			}
+			if rightIn {
+				put(x1, y, '│', edge(!leftLit, nearY))
+			}
+		}
+	}
+
+	type corner struct {
 		cx, cy int
 		isT    bool
 		isL    bool
 		ch     rune
 	}
-	for _, c := range [4]gCorner{
+	for _, c := range [4]corner{
 		{x0, y0, true, true, '╭'},
 		{x1, y0, true, false, '╮'},
 		{x0, y1, false, true, '╰'},
 		{x1, y1, false, false, '╯'},
 	} {
-		fgOK := midRim
-		if c.isT == topLit && c.isL == leftLit {
-			fgOK = litRim
-		} else if c.isT != topLit && c.isL != leftLit {
-			fgOK = shdRim
+		if !clip.Contains(c.cx, c.cy) {
+			continue
 		}
-		buf.SetCell(c.cx, c.cy, term.Cell{Rune: c.ch, Width: 1, FG: fgOK.ToStyleColor(), BG: canvasCol})
+		fg := toNear.a
+		if c.isT == topLit && c.isL == leftLit {
+			fg = toNear.b
+		} else if c.isT != topLit && c.isL != leftLit {
+			fg = toFar.b
+		}
+		put(c.cx, c.cy, c.ch, fg)
 	}
 }
 
-func paintDirectionalBezierSurface(buf *term.Buffer, body term.Rect, cfg SurfaceVisual, ml morphLighting, pal *Palette, topLit, leftLit bool) {
+func paintDirectionalBezierSurface(buf *term.Buffer, body term.Rect, cfg SurfaceVisual, ml morphLighting, pal *Palette, topLit, leftLit bool, snapshotBG *bgSnapshot) {
 	canvasCol := pal.BG.ToStyleColor()
-	x0, y0 := body.X, body.Y
-	x1, y1 := body.X+body.W-1, body.Y+body.H-1
-	spanX := float64(max(1, x1-x0))
-	spanY := float64(max(1, y1-y0))
-
 	isCarved := cfg.Elevation < 0
 	baseBorder := pal.Border.BlendOver(pal.BG)
 
@@ -1807,64 +1855,5 @@ func paintDirectionalBezierSurface(buf *term.Buffer, body term.Rect, cfg Surface
 	if isCarved {
 		nearEdge, farEdge = shdEdge, litEdge
 	}
-
-	// Horizontal curved borders (y0 = top, y1 = bottom) on exact canvas BG (zero halo smudges).
-	for x := x0 + 1; x < x1; x++ {
-		u := float64(x-x0) / spanX
-		nearX := 1.0 - u
-		if !leftLit {
-			nearX = u
-		}
-		var topFG, botFG OKLCHColor
-		if topLit {
-			topFG = MixSRGB(midEdge, nearEdge, 0.25+0.75*nearX)
-			botFG = MixSRGB(midEdge, farEdge, 0.25+0.75*(1.0-nearX))
-		} else {
-			topFG = MixSRGB(midEdge, farEdge, 0.25+0.75*(1.0-nearX))
-			botFG = MixSRGB(midEdge, nearEdge, 0.25+0.75*nearX)
-		}
-		buf.SetCell(x, y0, term.Cell{Rune: '─', Width: 1, FG: topFG.ToStyleColor(), BG: canvasCol})
-		buf.SetCell(x, y1, term.Cell{Rune: '─', Width: 1, FG: botFG.ToStyleColor(), BG: canvasCol})
-	}
-
-	// Vertical curved borders (x0 = left, x1 = right) on exact surface canvas BG.
-	for y := y0 + 1; y < y1; y++ {
-		v := float64(y-y0) / spanY
-		nearY := 1.0 - v
-		if !topLit {
-			nearY = v
-		}
-		var leftFG, rightFG OKLCHColor
-		if leftLit {
-			leftFG = MixSRGB(midEdge, nearEdge, 0.25+0.75*nearY)
-			rightFG = MixSRGB(midEdge, farEdge, 0.25+0.75*(1.0-nearY))
-		} else {
-			leftFG = MixSRGB(midEdge, farEdge, 0.25+0.75*(1.0-nearY))
-			rightFG = MixSRGB(midEdge, nearEdge, 0.25+0.75*nearY)
-		}
-		buf.SetCell(x0, y, term.Cell{Rune: '│', Width: 1, FG: leftFG.ToStyleColor(), BG: canvasCol})
-		buf.SetCell(x1, y, term.Cell{Rune: '│', Width: 1, FG: rightFG.ToStyleColor(), BG: canvasCol})
-	}
-
-	// 4 smooth curved corners (╭ ╮ ╰ ╯) on exact surface canvas BG (zero backdrop moat).
-	type bCorner struct {
-		cx, cy int
-		isT    bool
-		isL    bool
-		ch     rune
-	}
-	for _, c := range [4]bCorner{
-		{x0, y0, true, true, '╭'},
-		{x1, y0, true, false, '╮'},
-		{x0, y1, false, true, '╰'},
-		{x1, y1, false, false, '╯'},
-	} {
-		fgOK := midEdge
-		if c.isT == topLit && c.isL == leftLit {
-			fgOK = nearEdge
-		} else if c.isT != topLit && c.isL != leftLit {
-			fgOK = farEdge
-		}
-		buf.SetCell(c.cx, c.cy, term.Cell{Rune: c.ch, Width: 1, FG: fgOK.ToStyleColor(), BG: canvasCol})
-	}
+	paintShadedOutline(buf, body, newSRGBMix(midEdge, nearEdge), newSRGBMix(midEdge, farEdge), 0.25, 0.75, topLit, leftLit, snapshotBG, canvasCol)
 }

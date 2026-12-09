@@ -10,7 +10,7 @@
                              │                   │
                              │   Count: 0        │
                              │                   │
-                             │     Increment     │
+                             │   ▸ Increment ◂   │
                              │                   │
                              ╰───────────────────╯
 
@@ -31,7 +31,7 @@
 07: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
 08: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..32 fg=default bg=#1a1b26] [33..40 fg=#7aa2f7 bg=#1a1b26 bold] [41..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
 09: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
-10: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..32 fg=default bg=#1a1b26] [33..34 fg=default bg=#7aa2f7] [35..43 fg=#15161e bg=#7aa2f7 bold] [44..45 fg=default bg=#7aa2f7] [46..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
+10: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..32 fg=default bg=#1a1b26] [33..34 fg=#15161e bg=#7aa2f7 bold] [35..43 fg=#15161e bg=#7aa2f7 bold,underline] [44..45 fg=#15161e bg=#7aa2f7 bold] [46..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
 11: [0..28 fg=default bg=#16161e] [29..29 fg=#3b4261 bg=#1a1b26] [30..48 fg=default bg=#1a1b26] [49..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
 12: [0..28 fg=default bg=#16161e] [29..49 fg=#3b4261 bg=#1a1b26] [50..79 fg=default bg=#16161e]
 13: [0..79 fg=default bg=#16161e]

@@ -59,6 +59,7 @@ type inspectNode struct {
 	Key              string
 	Hidden           bool
 	Strict           bool
+	DevTools         bool // a Portal marked as developer tooling: never listed
 	HookCount        int
 	Hooks            []fiber.HookSnapshot
 	RenderCount      uint64
@@ -93,13 +94,25 @@ type devToolsData struct {
 	onClose       func()
 }
 
+// flameDepth returns the depth of the deepest node of the flamegraph under n, which is at depth d.
+func flameDepth(n *runtime.FlameNode, d int) int {
+	if n == nil {
+		return 0
+	}
+	deepest := d
+	for _, ch := range n.Children {
+		deepest = max(deepest, flameDepth(ch, d+1))
+	}
+	return deepest
+}
+
 func inspectFromFiber(s *fiber.FiberSnapshot) *inspectNode {
 	if s == nil {
 		return nil
 	}
 	var rect *term.Rect
-	if s.Rect != nil {
-		r := s.Rect.Rect
+	if s.HasBounds {
+		r := s.Bounds
 		rect = &r
 	}
 	n := &inspectNode{
@@ -108,6 +121,7 @@ func inspectFromFiber(s *fiber.FiberSnapshot) *inspectNode {
 		Key:              s.Key,
 		Hidden:           s.Hidden,
 		Strict:           s.Strict,
+		DevTools:         s.DevTools,
 		HookCount:        s.HookCount,
 		Hooks:            s.Hooks,
 		RenderCount:      s.RenderCount,
@@ -289,7 +303,7 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 		if n == nil {
 			return
 		}
-		if n.Name == "Portal" && d > 0 && len(n.Children) > 0 && strings.Contains(n.Children[0].Name, "devToolsComponent") {
+		if n.DevTools {
 			return
 		}
 		flat = append(flat, flatFiber{node: n, depth: d})
@@ -303,23 +317,43 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 		selectedIdx = max(0, len(flat)-1)
 	}
 
-	// Highlight selected Fiber bounding box on the inspected app.
+	// Highlight selected Fiber bounding box on the inspected app. The highlight follows the
+	// node: the tree is refreshed all the time, and the row that stays selected can come to
+	// hold another node (one mounted or unmounted above it) or the same node somewhere else
+	// (it moved or was resized), so the effect depends on which node it is and where.
+	var selID uint64
+	var selRect term.Rect
+	selHasRect := false
+	if tab == "tree" && selectedIdx >= 0 && selectedIdx < len(flat) {
+		selID = flat[selectedIdx].node.ID
+		if r := flat[selectedIdx].node.Rect; r != nil {
+			selRect, selHasRect = *r, true
+		}
+	}
 	matrix.UseEffect(c, func() matrix.Cleanup {
 		if data.setHighlight == nil {
 			return nil
 		}
-		if tab == "tree" && selectedIdx >= 0 && selectedIdx < len(flat) && flat[selectedIdx].node.Rect != nil {
-			r := *flat[selectedIdx].node.Rect
+		if selHasRect {
+			r := selRect
 			data.setHighlight(&r)
 			return func() { data.setHighlight(nil) }
 		}
 		data.setHighlight(nil)
 		return func() { data.setHighlight(nil) }
-	}, tab, selectedIdx)
+	}, tab, selectedIdx, selID, selHasRect, selRect)
 
 	commits := data.metrics.Commits
 	if commitOffset >= len(commits) {
 		commitOffset = max(0, len(commits)-1)
+	}
+	// How deep the flamegraph of the commit on show is: as far as it scrolls.
+	flameMaxDepth := 0
+	if len(commits) > 0 {
+		flameMaxDepth = flameDepth(commits[max(0, len(commits)-1-commitOffset)].Root, 0)
+	}
+	if flameScrollY > flameMaxDepth {
+		flameScrollY = flameMaxDepth
 	}
 
 	matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
@@ -371,7 +405,9 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 		case term.KeyDown:
 			if tab == "flame" {
 				ev.StopPropagation()
-				setFlameScrollY(flameScrollY + 1)
+				// Not past the deepest row: a scroll position beyond it would show nothing
+				// more and take as many presses of Up to come back from.
+				setFlameScrollY(min(flameMaxDepth, flameScrollY+1))
 			}
 		}
 	})
@@ -575,23 +611,7 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 			}
 			rec := commits[curIdx]
 
-			maxDepth := 0
-			var calcDepth func(n *runtime.FlameNode, d int)
-			calcDepth = func(n *runtime.FlameNode, d int) {
-				if n == nil {
-					return
-				}
-				if d > maxDepth {
-					maxDepth = d
-				}
-				for _, ch := range n.Children {
-					calcDepth(ch, d+1)
-				}
-			}
-			calcDepth(rec.Root, 0)
-			if flameScrollY > maxDepth {
-				flameScrollY = maxDepth
-			}
+			maxDepth := flameMaxDepth
 
 			flameCanvas := matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
 				if r.Empty() || rec.Root == nil {

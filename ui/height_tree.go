@@ -152,6 +152,10 @@ func (t *heightTree) resize(n, defaultHeight int) {
 			t.measured = n
 			t.measuredTotal = t.bitPrefix(n)
 		}
+		// Rows not read yet are estimated at the default height, and rows whose heightAt
+		// reports none take it when they are read: both from now on at the default asked for
+		// here. Rows already read keep the height they were read with.
+		t.est = defaultHeight
 		t.n = n
 		return
 	}

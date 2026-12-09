@@ -282,13 +282,18 @@ type TextAreaProps struct {
 	LineNumbers   bool
 	SoftWrap      bool
 	ReadOnly      bool
+	TabSize       int  // Width of a tab stop in cells (the editor's default when 0)
+	TabIndents    bool // Tab inserts indentation instead of moving focus to the next widget
 	FocusID       string
+	AutoFocus     bool
+	TestID        string
 	Style         style.Style
 	HighlightLine func(lineIdx int, text string) style.Color
 	Highlighter   editor.Highlighter
 	Diagnostics   []editor.Diagnostic
 	GutterMarks   map[int]editor.GutterMark
 	OnChange      func(string)
+	OnCursor      func(line, runeCol int) // Called when the primary caret moves
 }
 
 // TextArea renders a multi-line scrollable text/code editor powered by the O(log N) Piece-Table
@@ -309,14 +314,19 @@ func TextArea(props TextAreaProps) matrix.Node {
 		Document:    props.Document,
 		Value:       props.Value,
 		OnChange:    props.OnChange,
+		OnCursor:    props.OnCursor,
 		ReadOnly:    props.ReadOnly,
 		LineNumbers: props.LineNumbers,
 		SoftWrap:    props.SoftWrap,
+		TabSize:     props.TabSize,
+		TabIndents:  props.TabIndents,
 		Highlighter: hl,
 		Diagnostics: props.Diagnostics,
 		GutterMarks: props.GutterMarks,
 		FocusID:     props.FocusID,
+		AutoFocus:   props.AutoFocus,
 		Style:       props.Style,
+		TestID:      props.TestID,
 	})
 }
 

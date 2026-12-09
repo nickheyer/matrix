@@ -1472,7 +1472,12 @@ func (b *goCSTBuilder) parseValueSpec(kind string) *cstNode {
 	}
 	if b.peek().tok == token.ASSIGN {
 		spec.addChild("", b.anon(b.next()))
-		for b.peek().tok != token.EOF {
+		// Only parse a value that is there: with it missing (`x =` while
+		// typing) the next token is the ')' closing a var block, the '}'
+		// closing a function body or a ';', and parsing it as an expression
+		// would turn it into an ERROR and leave the block open to swallow the
+		// declarations after it.
+		for b.startsExpr() {
 			spec.addChild("value", b.parseExpr(0))
 			if b.peek().tok == token.COMMA {
 				spec.addChild("", b.anon(b.next()))
@@ -2990,8 +2995,17 @@ func (t *tomlCSTBuilder) parsePair() *cstNode {
 		pair.addChild("", newLeaf(t.pt, "=", false, eq, eq+1))
 		t.pos++
 		t.skipHSpace()
-		if t.pos < len(t.src) && t.src[t.pos] != '\n' && t.src[t.pos] != '#' {
-			pair.addChild("", t.parseValue())
+		// With the value missing (`{a = , b = 1}`, `{a = }`, typical while
+		// typing) the pair ends at the ',' or '}': parsed as a value it would
+		// be an ERROR that takes the inline table's separator or its closing
+		// brace. Outside an inline table the delimiter is still left over and
+		// reported as an error, just not as this pair's value.
+		if t.pos < len(t.src) {
+			switch t.src[t.pos] {
+			case '\n', '#', ',', '}':
+			default:
+				pair.addChild("", t.parseValue())
+			}
 		}
 	}
 	t.skipHSpace()
@@ -3234,11 +3248,7 @@ func (t *tomlCSTBuilder) parseScalar() *cstNode {
 	}
 
 	i := t.pos
-	for i < n {
-		c := t.src[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#' || c == ',' || c == ']' || c == '}' {
-			break
-		}
+	for i < n && !endsTOMLScalar(t.src, i) {
 		i++
 	}
 	if i == int(start) {
@@ -3261,55 +3271,113 @@ func (t *tomlCSTBuilder) parseScalar() *cstNode {
 	return newLeaf(t.pt, "ERROR", true, start, uint32(i))
 }
 
+// endsTOMLScalar reports whether a bare scalar (a number, a boolean, a date or time) ends at
+// src[i]: at the end of the input, at whitespace, at a comment, or at a delimiter of the array
+// or inline table the value is in.
+func endsTOMLScalar(src []byte, i int) bool {
+	if i >= len(src) {
+		return true
+	}
+	switch src[i] {
+	case ' ', '\t', '\n', '\r', '#', ',', ']', '}':
+		return true
+	}
+	return false
+}
+
+// matchTOMLDateTime recognises a TOML (RFC 3339) date, time or date-time at pos and returns
+// its node type and where it ends; "" when there is none. A value counts only when it is
+// whole: every field in range, a complete HH:MM:SS (with at least one digit after a '.'), an
+// offset of "Z" or "+HH:MM" - and only after a date - and a scalar delimiter right behind
+// it. Anything else that merely starts like a date or a time ("1979-05-27T07:", "25:00:00",
+// "1979-05-27abc") is left to the caller, which makes one invalid scalar of it up to the
+// next delimiter instead of a date followed by stray text.
+//
+// A date and a time may be separated by a single space instead of the "T". A space also
+// ends a scalar, so a date followed by a space and something that is not a whole time is
+// that date, and the rest is not part of the value.
 func matchTOMLDateTime(src []byte, pos int) (string, int) {
-	// Check YYYY-MM-DD (10 bytes) or HH:MM:SS (8 bytes).
-	rem := src[pos:]
-	if len(rem) >= 10 && isDigits(rem[0:4]) && rem[4] == '-' && isDigits(rem[5:7]) && rem[7] == '-' && isDigits(rem[8:10]) {
-		end := pos + 10
+	if end, ok := matchTOMLDate(src, pos); ok {
 		if end < len(src) && (src[end] == 'T' || src[end] == 't' || src[end] == ' ') {
-			if end+8 < len(src) && isDigits(src[end+1:end+3]) && src[end+3] == ':' {
-				end = consumeTimeAndOffset(src, end+1)
-				if hasOffsetSuffix(src[pos:end]) {
-					return "offset_date_time", end
+			if tEnd, offset, ok := matchTOMLTime(src, end+1, true); ok && endsTOMLScalar(src, tEnd) {
+				if offset {
+					return "offset_date_time", tEnd
 				}
-				return "local_date_time", end
+				return "local_date_time", tEnd
 			}
 		}
-		return "local_date", end
+		if endsTOMLScalar(src, end) {
+			return "local_date", end
+		}
+		return "", pos
 	}
-	if len(rem) >= 8 && isDigits(rem[0:2]) && rem[2] == ':' && isDigits(rem[3:5]) && rem[5] == ':' && isDigits(rem[6:8]) {
-		end := consumeTimeAndOffset(src, pos)
+	if end, _, ok := matchTOMLTime(src, pos, false); ok && endsTOMLScalar(src, end) {
 		return "local_time", end
 	}
 	return "", pos
 }
 
-func consumeTimeAndOffset(src []byte, pos int) int {
-	n := len(src)
-	i := pos
-	for i < n {
-		c := src[i]
-		if (c >= '0' && c <= '9') || c == ':' || c == '.' || c == 'Z' || c == 'z' || c == '+' || c == '-' {
-			i++
-			continue
-		}
-		break
+// tomlTwoDigits reads the two-digit number at src[i:], which must be at most max.
+func tomlTwoDigits(src []byte, i, max int) (int, bool) {
+	if i+2 > len(src) || !isDigits(src[i:i+2]) {
+		return 0, false
 	}
-	return i
+	v := int(src[i]-'0')*10 + int(src[i+1]-'0')
+	return v, v <= max
 }
 
-func hasOffsetSuffix(b []byte) bool {
-	if len(b) == 0 {
-		return false
+// matchTOMLDate matches YYYY-MM-DD at pos (month 01-12, day 01-31).
+func matchTOMLDate(src []byte, pos int) (end int, ok bool) {
+	if pos+10 > len(src) || !isDigits(src[pos:pos+4]) || src[pos+4] != '-' || src[pos+7] != '-' {
+		return pos, false
 	}
-	if bytes.ContainsAny(b, "Zz") {
-		return true
+	month, okM := tomlTwoDigits(src, pos+5, 12)
+	day, okD := tomlTwoDigits(src, pos+8, 31)
+	if !okM || !okD || month == 0 || day == 0 {
+		return pos, false
 	}
-	// Look for +HH:MM or -HH:MM after position 10 (past date).
-	if len(b) > 10 {
-		return bytes.ContainsAny(b[10:], "+-")
+	return pos + 10, true
+}
+
+// matchTOMLTime matches HH:MM:SS at pos (seconds up to 60, for a leap second), an optional
+// fraction and - where allowOffset says so - an optional offset, "Z" or "+HH:MM". offset
+// reports whether there was one.
+func matchTOMLTime(src []byte, pos int, allowOffset bool) (end int, offset, ok bool) {
+	if pos+8 > len(src) || src[pos+2] != ':' || src[pos+5] != ':' {
+		return pos, false, false
 	}
-	return false
+	_, okH := tomlTwoDigits(src, pos, 23)
+	_, okM := tomlTwoDigits(src, pos+3, 59)
+	_, okS := tomlTwoDigits(src, pos+6, 60)
+	if !okH || !okM || !okS {
+		return pos, false, false
+	}
+	end = pos + 8
+	if end < len(src) && src[end] == '.' {
+		digits := end + 1
+		for digits < len(src) && src[digits] >= '0' && src[digits] <= '9' {
+			digits++
+		}
+		if digits == end+1 {
+			return pos, false, false // a '.' with no digits after it
+		}
+		end = digits
+	}
+	if !allowOffset || end >= len(src) {
+		return end, false, true
+	}
+	switch src[end] {
+	case 'Z', 'z':
+		return end + 1, true, true
+	case '+', '-':
+		_, okOH := tomlTwoDigits(src, end+1, 23)
+		_, okOM := tomlTwoDigits(src, end+4, 59)
+		if !okOH || !okOM || src[end+3] != ':' {
+			return pos, false, false
+		}
+		return end + 6, true, true
+	}
+	return end, false, true
 }
 
 func isDigits(b []byte) bool {

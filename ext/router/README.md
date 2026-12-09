@@ -84,6 +84,15 @@ func main() {
 }
 ```
 
+## Demo
+
+[`cmd/router-demo`](cmd/router-demo) is a runnable multi-screen tour of everything above:
+
+```bash
+cd ext/router
+go run ./cmd/router-demo
+```
+
 ## Verification
 
 ```bash

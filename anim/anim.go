@@ -29,19 +29,21 @@ type Spring struct {
 	Config   SpringConfig
 }
 
-// withDefaults fills every unset (zero or negative) field with its default, so a partially
-// specified or zero-value SpringConfig describes a usable spring.
+// withDefaults fills every unset (zero or negative) or unusable (NaN, infinite) field with its
+// default, so a partially specified or zero-value SpringConfig describes a usable spring.
 func (c SpringConfig) withDefaults() SpringConfig {
-	if c.Mass <= 0 {
+	// !(x > 0) rather than x <= 0: it is also true for NaN, which must not survive as a
+	// parameter of the simulation. Infinite values are as unusable.
+	if !(c.Mass > 0) || math.IsInf(c.Mass, 0) {
 		c.Mass = 1
 	}
-	if c.Stiffness <= 0 {
+	if !(c.Stiffness > 0) || math.IsInf(c.Stiffness, 0) {
 		c.Stiffness = 180
 	}
-	if c.Damping <= 0 {
+	if !(c.Damping > 0) || math.IsInf(c.Damping, 0) {
 		c.Damping = 24
 	}
-	if c.Precision <= 0 {
+	if !(c.Precision > 0) || math.IsInf(c.Precision, 0) {
 		c.Precision = 0.005
 	}
 	return c
@@ -64,6 +66,9 @@ func (s *Spring) Step(dt float64) float64 {
 	if dt <= 0 {
 		return s.Value
 	}
+	if s.nonFinite() {
+		return s.snap()
+	}
 	// Clamp large frame spikes to keep physics stable.
 	if dt > 0.064 {
 		dt = 0.064
@@ -84,17 +89,42 @@ func (s *Spring) Step(dt float64) float64 {
 		s.Value += s.Velocity * h
 		rem -= h
 	}
-	if s.IsSettled() {
-		s.Value = s.Target
-		s.Velocity = 0
+	if s.nonFinite() || s.IsSettled() {
+		// Settled - or the integration left the numbers (a NaN or infinite Config field, a
+		// stiffness no step size can hold): either way the spring is at its target now.
+		return s.snap()
 	}
 	return s.Value
 }
 
-// IsSettled reports whether the spring has reached its target within Precision.
+// nonFinite reports whether the spring's state cannot be simulated: a NaN or infinite Value,
+// Velocity or Target. Every comparison with NaN is false, so such a spring would never be
+// found settled and whatever steps it until it is (UseSpring's 60fps animation) would spin
+// forever.
+func (s *Spring) nonFinite() bool {
+	return !isFinite(s.Value) || !isFinite(s.Velocity) || !isFinite(s.Target)
+}
+
+// snap puts the spring at rest on its target, whatever that is, and returns it.
+func (s *Spring) snap() float64 {
+	s.Value = s.Target
+	s.Velocity = 0
+	return s.Value
+}
+
+func isFinite(f float64) bool {
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+// IsSettled reports whether the spring has reached its target within Precision. A spring
+// whose Value, Velocity or Target is NaN or infinite has nowhere left to go and counts as
+// settled; the next Step puts it on its target.
 func (s *Spring) IsSettled() bool {
+	if s.nonFinite() {
+		return true
+	}
 	precision := s.Config.Precision
-	if precision <= 0 {
+	if !(precision > 0) || math.IsInf(precision, 0) {
 		precision = 0.005
 	}
 	return math.Abs(s.Value-s.Target) <= precision && math.Abs(s.Velocity) <= precision

@@ -2,6 +2,7 @@ package matrix
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"time"
 
@@ -59,6 +60,11 @@ type (
 	AppHandle = fiber.AppHandle
 	// RuntimeServices is an alias for [fiber.RuntimeServices].
 	RuntimeServices = fiber.RuntimeServices
+	// FocusSubscriber is an alias for [fiber.FocusSubscriber], the optional extension of
+	// RuntimeServices that reports keyboard focus moves.
+	FocusSubscriber = fiber.FocusSubscriber
+	// SpringConfig is an alias for [anim.SpringConfig], the spring [UseSpring] animates with.
+	SpringConfig = anim.SpringConfig
 	// Clock is an alias for [fiber.Clock].
 	Clock = fiber.Clock
 	// FakeClock is an alias for [fiber.FakeClock].
@@ -105,6 +111,10 @@ type (
 	Capabilities = term.Capabilities
 	// PixelBuffer is an alias for [term.PixelBuffer].
 	PixelBuffer = term.PixelBuffer
+	// Buffer is an alias for [term.Buffer], the cell grid a [Canvas] draws into.
+	Buffer = term.Buffer
+	// Terminal is an alias for [term.Terminal], the backend interface [WithTerminal] accepts.
+	Terminal = term.Terminal
 	// GraphicsMode is an alias for [term.GraphicsMode].
 	GraphicsMode = term.GraphicsMode
 
@@ -114,6 +124,19 @@ type (
 	Options = runtime.Options
 	// DevToolsFactory is an alias for [runtime.DevToolsFactory].
 	DevToolsFactory = runtime.DevToolsFactory
+)
+
+// Spring presets for [UseSpring], re-exported from package anim. They are variables there,
+// and copies here: assign a custom [SpringConfig] where you use one rather than to these.
+var (
+	// SpringSnappy is fast and crisp, ideal for focus rings and tab indicators.
+	SpringSnappy = anim.SpringSnappy
+	// SpringSmooth is fluid with zero overshoot, ideal for drawers and progress bars.
+	SpringSmooth = anim.SpringSmooth
+	// SpringBouncy gives slight playful overshoot.
+	SpringBouncy = anim.SpringBouncy
+	// SpringGentle is calm and subtle.
+	SpringGentle = anim.SpringGentle
 )
 
 // NewFakeClock creates a deterministic Clock for testing time-based Hooks and keymaps.
@@ -213,7 +236,7 @@ func WithTimeSlice(d time.Duration) Option { return func(o *Options) { o.TimeSli
 func WithInlineMode() Option { return func(o *Options) { o.Inline = true } }
 
 // WithTerminal injects a custom [term.Terminal] backend implementation.
-func WithTerminal(t term.Terminal) Option { return func(o *Options) { o.Terminal = t } }
+func WithTerminal(t Terminal) Option { return func(o *Options) { o.Terminal = t } }
 
 // WithClock overrides the runtime [Clock] (for example with [NewFakeClock] in tests).
 func WithClock(clk Clock) Option { return func(o *Options) { o.Clock = clk } }
@@ -271,11 +294,27 @@ func BuildOptions(opts ...Option) Options {
 	return o
 }
 
-// Run launches a Matrix TUI application with the given root component and optional Options struct.
+// soleOptions resolves the optional Options argument of Run, RunContext and NewEngine: none
+// means DefaultOptions, one is used as given. More than one is an error rather than a guess -
+// an Options value is a complete configuration (its zero fields mean "off", not "unset"), so
+// several cannot be merged, and quietly using only the first would drop the rest. To combine
+// independent settings use the functional options (RunWith, RunWithContext, NewEngineWith).
+func soleOptions(fn string, opts []Options) (Options, error) {
+	switch len(opts) {
+	case 0:
+		return DefaultOptions(), nil
+	case 1:
+		return opts[0], nil
+	}
+	return Options{}, fmt.Errorf("matrix: %s accepts at most one Options value, got %d (combine settings with functional options instead)", fn, len(opts))
+}
+
+// Run launches a Matrix TUI application with the given root component and optional Options
+// struct (at most one; passing several is an error).
 func Run(root func(c *Ctx) Node, opts ...Options) error {
-	o := DefaultOptions()
-	if len(opts) > 0 {
-		o = opts[0]
+	o, err := soleOptions("Run", opts)
+	if err != nil {
+		return err
 	}
 	eng, err := runtime.NewEngine(root, o)
 	if err != nil {
@@ -290,11 +329,11 @@ func RunWith(root func(c *Ctx) Node, opts ...Option) error {
 }
 
 // RunContext launches a Matrix TUI application with the given root component and cancels
-// cleanly when ctx is done.
+// cleanly when ctx is done. It takes at most one Options value, like Run.
 func RunContext(ctx context.Context, root func(c *Ctx) Node, opts ...Options) error {
-	o := DefaultOptions()
-	if len(opts) > 0 {
-		o = opts[0]
+	o, err := soleOptions("RunContext", opts)
+	if err != nil {
+		return err
 	}
 	eng, err := runtime.NewEngine(root, o)
 	if err != nil {
@@ -310,10 +349,11 @@ func RunWithContext(ctx context.Context, root func(c *Ctx) Node, opts ...Option)
 }
 
 // NewEngine creates a Matrix runtime Engine without immediately starting the terminal loop.
+// It takes at most one Options value, like Run.
 func NewEngine(root func(c *Ctx) Node, opts ...Options) (*Engine, error) {
-	o := DefaultOptions()
-	if len(opts) > 0 {
-		o = opts[0]
+	o, err := soleOptions("NewEngine", opts)
+	if err != nil {
+		return nil, err
 	}
 	return runtime.NewEngine(root, o)
 }
@@ -326,6 +366,9 @@ func NewEngineWith(root func(c *Ctx) Node, opts ...Option) (*Engine, error) {
 // --- VDOM Element Constructors ---
 
 // Box creates a Flexbox layout container (default Column direction).
+//
+// Element constructors keep the children slice they are given rather than copying it. When
+// spreading a slice of your own (Box(props, kids...)), do not modify its elements afterwards.
 func Box(props HostProps, children ...Node) *Element {
 	return vdom.Box(props, children...)
 }
@@ -363,12 +406,17 @@ func TextProps(content string, props HostProps) *Element {
 }
 
 // Canvas renders custom cell-level graphics (charts, Braille plots, heatmaps).
-func Canvas(draw func(buf *term.Buffer, rect term.Rect), props HostProps) *Element {
+func Canvas(draw func(buf *Buffer, rect Rect), props HostProps) *Element {
 	return vdom.Canvas(draw, props)
 }
 
 // PixelCanvas renders an RGBA PixelBuffer automatically sized to the target rect and resolved
 // GraphicsMode (Kitty -> Sixel -> HalfBlock under GraphicsAuto), then blits it to the terminal.
+//
+// The PixelBuffer handed to draw is transparent, and it is only draw's for the duration of the
+// call: buffers are pooled by size and recycled between paints (as soon as the terminal no
+// longer shows their pixels), so a canvas that repaints every frame does not allocate a
+// framebuffer per frame. Do not keep the buffer; copy what you need out of it.
 func PixelCanvas(mode GraphicsMode, draw func(pb *PixelBuffer), props HostProps) *Element {
 	return vdom.Canvas(func(buf *term.Buffer, rect term.Rect) {
 		if draw == nil || rect.Empty() {
@@ -376,10 +424,22 @@ func PixelCanvas(mode GraphicsMode, draw func(pb *PixelBuffer), props HostProps)
 		}
 		resolved := term.ResolveGraphicsMode(mode, buf.Caps)
 		sx, sy := term.SubcellDimensions(resolved, buf.Caps)
-		pb := term.NewPixelBuffer(rect.W*sx, rect.H*sy)
+		pb := buf.AcquirePixels(rect.W*sx, rect.H*sy)
+		defer buf.ReleasePixels(pb)
 		draw(pb)
 		buf.DrawImage(rect, pb, resolved)
 	}, props)
+}
+
+// Keyed gives a node the reconciliation key that identifies it among its siblings, and returns
+// it. Widgets return a Node rather than an *Element, so this is how one of them is keyed
+// (ui.Button(...) in a list, an editor per open tab) without a type assertion; a nil node, or
+// one that is not an element, is returned as it is.
+func Keyed(key string, n Node) Node {
+	if el, ok := n.(*Element); ok && el != nil {
+		return el.WithKey(key)
+	}
+	return n
 }
 
 // Spacer expands to consume available FlexGrow space between siblings.
@@ -551,7 +611,7 @@ func UseInterval(c *Ctx, d time.Duration, fn func()) {
 
 // UseSpring animates a float64 smoothly toward target using damped spring physics at 60fps,
 // dropping to 0% CPU once settled.
-func UseSpring(c *Ctx, target float64, cfg anim.SpringConfig) float64 {
+func UseSpring(c *Ctx, target float64, cfg SpringConfig) float64 {
 	return fiber.UseSpring(c, target, cfg)
 }
 
@@ -573,6 +633,14 @@ func UseKey(c *Ctx, fn func(*SyntheticKeyEvent)) {
 // UseScopedKey subscribes to keyboard events either globally or only when scopeID is focused.
 func UseScopedKey(c *Ctx, scopeID string, global bool, fn func(*SyntheticKeyEvent)) {
 	fiber.UseScopedKey(c, scopeID, global, fn)
+}
+
+// UseKeyCapture subscribes to keyboard events before the focused element and the [UseKey]
+// subscribers see them; a handler that stops propagation keeps the event from all of them.
+// It is for keys whose meaning is settled before they are anybody's input (the key that
+// continues a chord in progress); ordinary shortcuts belong in [UseKey].
+func UseKeyCapture(c *Ctx, fn func(*SyntheticKeyEvent)) {
+	fiber.UseKeyCapture(c, fn)
 }
 
 // UseMeasure returns an OnLayout callback for [HostProps].OnLayout paired with the last measured [Rect].

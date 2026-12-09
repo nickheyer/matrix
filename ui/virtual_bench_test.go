@@ -152,7 +152,7 @@ func benchMillionRowTable(b *testing.B, mode tableHeightMode, keyed bool) (h *te
 		}
 		switch mode {
 		case tableModeRowHeightAt:
-			p.RowHeightAt = func(i int) int { return 1 + ((span.first + i) * 5) & 3 }
+			p.RowHeightAt = func(i int) int { return 1 + ((span.first+i)*5)&3 }
 			p.CellValue = func(i int, k string) (string, style.Color, style.TextAttr) {
 				return k + ids[benchPrepends+span.first+i], style.NoColor, 0
 			}

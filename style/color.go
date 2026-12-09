@@ -52,45 +52,54 @@ func ANSI16(idx uint8) Color {
 }
 
 // Hex parses #RGB, #RRGGBB, or #RRGGBBAA hex strings (with or without leading '#').
+// Anything else - a wrong length, a character that is not a hex digit - is NoColor: a typo
+// in a color must not quietly turn into opaque black.
 func Hex(s string) Color {
 	s = strings.TrimPrefix(strings.TrimSpace(s), "#")
 	switch len(s) {
 	case 3:
-		r := hexDigit(s[0]) * 17
-		g := hexDigit(s[1]) * 17
-		b := hexDigit(s[2]) * 17
-		return RGB(r, g, b)
-	case 6:
-		r := hexByte(s[0], s[1])
-		g := hexByte(s[2], s[3])
-		b := hexByte(s[4], s[5])
-		return RGB(r, g, b)
-	case 8:
-		r := hexByte(s[0], s[1])
-		g := hexByte(s[2], s[3])
-		b := hexByte(s[4], s[5])
-		a := hexByte(s[6], s[7])
-		return RGBA(r, g, b, a)
+		r, ok1 := hexDigit(s[0])
+		g, ok2 := hexDigit(s[1])
+		b, ok3 := hexDigit(s[2])
+		if !ok1 || !ok2 || !ok3 {
+			return NoColor
+		}
+		return RGB(r*17, g*17, b*17)
+	case 6, 8:
+		var ch [4]uint8
+		ch[3] = 255
+		for i := 0; i < len(s)/2; i++ {
+			v, ok := hexByte(s[2*i], s[2*i+1])
+			if !ok {
+				return NoColor
+			}
+			ch[i] = v
+		}
+		return RGBA(ch[0], ch[1], ch[2], ch[3])
 	default:
 		return NoColor
 	}
 }
 
-func hexDigit(c byte) uint8 {
+// hexDigit returns the value of one hex digit; ok is false for any other character.
+func hexDigit(c byte) (v uint8, ok bool) {
 	switch {
 	case c >= '0' && c <= '9':
-		return c - '0'
+		return c - '0', true
 	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10
+		return c - 'a' + 10, true
 	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10
+		return c - 'A' + 10, true
 	default:
-		return 0
+		return 0, false
 	}
 }
 
-func hexByte(hi, lo byte) uint8 {
-	return (hexDigit(hi) << 4) | hexDigit(lo)
+// hexByte returns the value of two hex digits; ok is false unless both are hex digits.
+func hexByte(hi, lo byte) (v uint8, ok bool) {
+	h, ok1 := hexDigit(hi)
+	l, ok2 := hexDigit(lo)
+	return h<<4 | l, ok1 && ok2
 }
 
 // IsSet returns true if the color is anything other than ColorNone.
@@ -132,8 +141,34 @@ func (c Color) ResolveRGB() (uint8, uint8, uint8) {
 	}
 }
 
-// BlendOver performs Porter-Duff source-over compositing of c over dst.
+// The colors BlendOver assumes lie beneath everything when it is not told: a typical dark and
+// a typical light terminal background. The style package cannot know what the terminal's
+// default background really is; whoever does (the renderer, from the terminal's answer to an
+// OSC 11 query) passes it to BlendOverBackdrop instead.
+var (
+	AssumedDarkBackdrop  = RGB(18, 20, 28)
+	AssumedLightBackdrop = RGB(250, 250, 250)
+)
+
+// BlendOver performs Porter-Duff source-over compositing of c over dst, taking
+// AssumedDarkBackdrop for what lies beneath when dst names no color of its own (see
+// BlendOverBackdrop).
 func (c Color) BlendOver(dst Color) Color {
+	return c.BlendOverBackdrop(dst, AssumedDarkBackdrop)
+}
+
+// BlendOverBackdrop performs Porter-Duff source-over compositing of c over dst.
+//
+// A translucent c over an opaque dst gives the opaque mix. Over a dst that is translucent
+// itself the result is translucent too: its alpha is what the two cover together, and its
+// color the mix weighted by how much of each still shows, so that compositing the result over
+// whatever comes next gives the same as compositing dst and then c over it. An opaque c, a
+// palette color, hides dst; a fully transparent c, or no color, leaves it.
+//
+// When dst names no color of its own - NoColor, or Default, the terminal's default background -
+// backdrop is the color that is actually there. An unset backdrop stands for
+// AssumedDarkBackdrop.
+func (c Color) BlendOverBackdrop(dst, backdrop Color) Color {
 	if c.Kind == ColorNone {
 		return dst
 	}
@@ -143,18 +178,33 @@ func (c Color) BlendOver(dst Color) Color {
 	if c.A == 0 {
 		return dst
 	}
-	var dr, dg, db uint8
 	if dst.Kind == ColorNone || dst.Kind == ColorDefault {
-		dr, dg, db = 18, 20, 28
-	} else {
-		dr, dg, db = dst.ResolveRGB()
+		dst = backdrop
+		if dst.Kind == ColorNone || dst.Kind == ColorDefault {
+			dst = AssumedDarkBackdrop
+		}
 	}
-	alpha := uint32(c.A)
-	inv := 255 - alpha
-	r := uint8((uint32(c.R)*alpha + uint32(dr)*inv + 127) / 255)
-	g := uint8((uint32(c.G)*alpha + uint32(dg)*inv + 127) / 255)
-	b := uint8((uint32(c.B)*alpha + uint32(db)*inv + 127) / 255)
-	return RGB(r, g, b)
+	dr, dg, db := dst.ResolveRGB()
+	sa := uint32(c.A)
+	if dst.Kind != ColorRGB || dst.A == 255 {
+		inv := 255 - sa
+		return RGB(
+			uint8((uint32(c.R)*sa+uint32(dr)*inv+127)/255),
+			uint8((uint32(c.G)*sa+uint32(dg)*inv+127)/255),
+			uint8((uint32(c.B)*sa+uint32(db)*inv+127)/255),
+		)
+	}
+	// Translucent over translucent. With alphas as fractions: outA = sa + da*(1-sa), and each
+	// channel is (s*sa + d*da*(1-sa)) / outA. Everything below is scaled by 255.
+	rest := uint32(dst.A) * (255 - sa) // dst's share
+	outA := sa*255 + rest
+	if outA == 0 {
+		return NoColor
+	}
+	mix := func(s, d uint8) uint8 {
+		return uint8((uint32(s)*sa*255 + uint32(d)*rest + outA/2) / outA)
+	}
+	return RGBA(mix(c.R, dr), mix(c.G, dg), mix(c.B, db), uint8((outA+127)/255))
 }
 
 // Lerp linearly interpolates between c and other by t in [0, 1].

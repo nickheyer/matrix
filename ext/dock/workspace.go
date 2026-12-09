@@ -198,10 +198,12 @@ func workspaceComponent(c *matrix.Ctx, props WorkspaceProps) matrix.Node {
 	}
 	slots := slotsRef.Current
 
+	areaRef := matrix.UseRef(c, term.Rect{}) // where floating windows go, as of the last render
 	reg := matrix.UseMemo(c, func() *keymap.Registry {
-		return keymap.MustNewStrict(KeymapBindings(
+		return keymap.MustNewStrict(keymapBindings(
 			func() Layout { return layoutRef.Current },
 			emitLayout,
+			func() term.Rect { return areaRef.Current },
 		)...)
 	}, matrix.OnMount)
 	keymap.UseKeymap(c, reg, keymap.WithEnabled(props.EnableKeymap))
@@ -235,7 +237,10 @@ func workspaceComponent(c *matrix.Ctx, props WorkspaceProps) matrix.Node {
 		if _, ok := l.Panes[maxPaneID]; ok {
 			maxInRoot = subtreeContainsPane(l.Root, maxPaneID)
 			for _, fw := range l.Floating {
-				if fw.PaneID == maxPaneID {
+				// A minimized window is in the tray, not on screen: its pane cannot be the one
+				// that fills the workspace. (Taken for maximized, it would hide the tiled
+				// layout and the tray and show nothing in their place.)
+				if fw.PaneID == maxPaneID && !fw.Minimized {
 					maxInFloating = true
 					break
 				}
@@ -320,6 +325,12 @@ func workspaceComponent(c *matrix.Ctx, props WorkspaceProps) matrix.Node {
 	if area.Empty() {
 		area = term.Rect{W: win.W, H: win.H}
 	}
+	// Floating windows are kept inside the area, and the tray bar's row at the bottom of the
+	// workspace is not part of it: a window there would cover the bar, or be covered by it.
+	if maxPaneID == "" && minTrayBarShown(l, props.ShowMinBar) {
+		area.H = max(0, area.H-minTrayBarHeight)
+	}
+	areaRef.Current = area
 
 	rt := &workspaceRuntime{
 		ctl:               ctl,
@@ -527,6 +538,9 @@ func renderMaxBanner(th *style.Theme, pane PaneMeta, rt *workspaceRuntime) matri
 				},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rt.emitLayout(rt.layoutRef.Current.RestoreMaximize())
 					},
@@ -764,16 +778,28 @@ func renderTabGroup(l Layout, group *Node, th *style.Theme, rt *workspaceRuntime
 	if groupHasMax {
 		topBar = renderMaxBanner(th, l.Panes[maxID], rt)
 	} else {
+		// The bar is as wide as the group's body slot, less the maximize button.
+		stripW := 0
+		if body, ok := rt.slots.slots["g:"+groupID]; ok {
+			stripW = body.W - groupMaxButtonWidth
+		}
+		scrollX, selectedMaxW := tabStripView(l, group, activeIdx, stripW)
+
 		tabButtons := make([]matrix.Node, 0, len(group.Tabs))
 		for i, pid := range group.Tabs {
 			pane := l.Panes[pid]
 			isSelected := i == activeIdx
 			isGlobalActive := pid == l.ActivePaneID
-			tabButtons = append(tabButtons, renderTabHeaderButton(pane, groupID, len(group.Tabs), isSelected, isGlobalActive, th, rt))
+			maxW := 0
+			if isSelected {
+				maxW = selectedMaxW
+			}
+			tabButtons = append(tabButtons, renderTabHeaderButton(pane, groupID, len(group.Tabs), isSelected, isGlobalActive, maxW, th, rt))
 		}
 
 		tabBarLeft := matrix.Row(
 			matrix.HostProps{
+				ScrollX: scrollX,
 				Style: style.Style{
 					FlexGrow:  1,
 					FlexBasis: style.Cells(0),
@@ -794,6 +820,9 @@ func renderTabGroup(l Layout, group *Node, th *style.Theme, rt *workspaceRuntime
 				},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rt.emitLayout(rt.layoutRef.Current.ToggleMaximize(activeTabID))
 					},
@@ -864,7 +893,44 @@ func renderTabGroup(l Layout, group *Node, th *style.Theme, rt *workspaceRuntime
 	).WithKey("group-" + groupID)
 }
 
-func renderTabHeaderButton(pane PaneMeta, groupID string, tabCount int, selected, globalActive bool, th *style.Theme, rt *workspaceRuntime) matrix.Node {
+// groupMaxButtonWidth is the width of a tab bar's maximize button (padding and glyph).
+const groupMaxButtonWidth = 3
+
+// tabHeaderWidth is the width renderTabHeaderButton lays pane's tab out at: padding, label,
+// and a gap and a glyph for each of the float and close buttons.
+func tabHeaderWidth(pane PaneMeta) int {
+	w := 2 + term.StringWidth(paneDisplayLabel(pane))
+	if pane.Floatable {
+		w += 2
+	}
+	if pane.Closable {
+		w += 2
+	}
+	return w
+}
+
+// tabStripView keeps the selected tab of group (index activeIdx) in a tab strip stripW cells
+// wide: it returns how far to scroll the strip, and the width to cap the selected tab at (0
+// for none) when the tab alone is wider than the strip. An unmeasured strip is not scrolled.
+func tabStripView(l Layout, group *Node, activeIdx, stripW int) (scrollX, selectedMaxW int) {
+	if stripW <= 0 {
+		return 0, 0
+	}
+	end, x := 0, 0
+	for i, pid := range group.Tabs {
+		w := tabHeaderWidth(l.Panes[pid])
+		if i == activeIdx {
+			if w > stripW {
+				w, selectedMaxW = stripW, stripW
+			}
+			end = x + w
+		}
+		x += w + 1 // the strip's gap
+	}
+	return max(0, end-stripW), selectedMaxW
+}
+
+func renderTabHeaderButton(pane PaneMeta, groupID string, tabCount int, selected, globalActive bool, maxW int, th *style.Theme, rt *workspaceRuntime) matrix.Node {
 	fg := th.TextSecondary
 	bg := style.NoColor
 	attrs := style.AttrNone
@@ -881,8 +947,13 @@ func renderTabHeaderButton(pane PaneMeta, groupID string, tabCount int, selected
 
 	paneID := pane.ID
 	label := paneDisplayLabel(pane)
+	labelStyle := style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapNone, NoShrink: true}
+	if maxW > 0 {
+		// A tab capped to the strip shortens its label, never its buttons.
+		labelStyle.TextWrap, labelStyle.NoShrink = style.WrapTruncate, false
+	}
 	var items []matrix.Node
-	items = append(items, matrix.Text(label, style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapNone, NoShrink: true}))
+	items = append(items, matrix.Text(label, labelStyle))
 
 	if pane.Floatable {
 		items = append(items, matrix.Box(
@@ -891,6 +962,9 @@ func renderTabHeaderButton(pane PaneMeta, groupID string, tabCount int, selected
 				Style:  style.Style{Height: style.Cells(1), NoShrink: true},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rect := defaultFloatRectForPane(pane, len(rt.layoutRef.Current.Floating), rt.area)
 						rt.emitLayout(rt.layoutRef.Current.UndockToFloat(paneID, rect))
@@ -911,6 +985,9 @@ func renderTabHeaderButton(pane PaneMeta, groupID string, tabCount int, selected
 				Style:  style.Style{Height: style.Cells(1), NoShrink: true},
 				Handlers: matrix.EventHandlers{
 					OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+						if ev.Button != term.MouseLeft {
+							return // the button acts on the left mouse button only
+						}
 						ev.StopPropagation()
 						rt.emitLayout(rt.layoutRef.Current.ClosePane(paneID))
 					},
@@ -931,6 +1008,7 @@ func renderTabHeaderButton(pane PaneMeta, groupID string, tabCount int, selected
 				Padding:  style.PadXY(1, 0),
 				Gap:      1,
 				Height:   style.Cells(1),
+				MaxWidth: maxW,
 				NoShrink: true,
 			},
 			Handlers: matrix.EventHandlers{
@@ -1054,6 +1132,11 @@ func paneHostComponent(c *matrix.Ctx, p paneHostProps) matrix.Node {
 	}
 	paneID := p.pane.ID
 	ctl := p.ctl
+	activate := func(_ *matrix.SyntheticMouseEvent) {
+		if ctl != nil {
+			ctl.focusPane(paneID)
+		}
+	}
 	return matrix.Box(
 		matrix.HostProps{
 			TestID: "dock-pane-" + paneID,
@@ -1063,12 +1146,12 @@ func paneHostComponent(c *matrix.Ctx, p paneHostProps) matrix.Node {
 				FlexGrow: 1,
 				Overflow: style.OverflowHidden,
 			},
+			// A press activates the pane. Content that keeps the mouse-down to itself (an editor
+			// placing its caret) still lets the click that follows it through, and content that
+			// takes the click (a button) lets the mouse-down through, so both are listened to.
 			Handlers: matrix.EventHandlers{
-				OnMouseDown: func(_ *matrix.SyntheticMouseEvent) {
-					if ctl != nil {
-						ctl.focusPane(paneID)
-					}
-				},
+				OnMouseDown: activate,
+				OnClick:     activate,
 			},
 		},
 		body,
@@ -1219,6 +1302,12 @@ func absInt(v int) int {
 //   - alt+]: next tab in active group
 //   - alt+[: previous tab in active group
 func KeymapBindings(getLayout func() Layout, onChange func(Layout)) []keymap.Binding {
+	return keymapBindings(getLayout, onChange, nil)
+}
+
+// keymapBindings is KeymapBindings for a caller that knows the area floating windows are
+// placed in (the Workspace does; getArea may be nil).
+func keymapBindings(getLayout func() Layout, onChange func(Layout), getArea func() term.Rect) []keymap.Binding {
 	apply := func(fn func(Layout) Layout) {
 		if getLayout == nil || onChange == nil {
 			return
@@ -1284,12 +1373,13 @@ func KeymapBindings(getLayout func() Layout, onChange func(Layout)) []keymap.Bin
 					if !ok || !meta.Floatable {
 						return l
 					}
-					rect := term.Rect{
-						X: 6,
-						Y: 3,
-						W: max(meta.MinW, 32),
-						H: max(meta.MinH, 10),
+					// Placed like a window floated with the mouse: sized for the workspace and
+					// stepped away from the windows already floating, not always on one spot.
+					var area term.Rect
+					if getArea != nil {
+						area = getArea()
 					}
+					rect := defaultFloatRectForPane(meta, len(l.Floating), area)
 					return l.UndockToFloat(l.ActivePaneID, rect)
 				})
 			},

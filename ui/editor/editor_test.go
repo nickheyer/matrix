@@ -417,7 +417,7 @@ func TestFirstMatchAtAndFirstCursorAt(t *testing.T) {
 		{0, 0},
 		{2, 0},
 		{4, 0},
-		{5, 1},  // End is exclusive: match 0 ended at 5, so skip to lineMatches[1] (match 2)
+		{5, 1}, // End is exclusive: match 0 ended at 5, so skip to lineMatches[1] (match 2)
 		{19, 1},
 		{24, 1},
 		{25, 2}, // skip match 2, go to lineMatches[2] (match 3)
@@ -445,8 +445,8 @@ func TestFirstMatchAtAndFirstCursorAt(t *testing.T) {
 		want int
 	}{
 		{0, 0},
-		{3, 0},  // End() >= 3 matches caret at 3
-		{4, 1},  // past caret at 3 -> reversed selection
+		{3, 0}, // End() >= 3 matches caret at 3
+		{4, 1}, // past caret at 3 -> reversed selection
 		{8, 1},
 		{12, 1}, // End() == 12 >= 12
 		{13, 2},

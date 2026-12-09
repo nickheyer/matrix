@@ -711,7 +711,7 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 					},
 				},
 				toolbar,
-				editor.CodeEditor(editor.Props{
+				matrix.Keyed(tabCopy.path, editor.CodeEditor(editor.Props{
 					Document:    tabCopy.doc,
 					LineNumbers: true,
 					SoftWrap:    softWrap,
@@ -733,7 +733,7 @@ func explorerComponent(c *matrix.Ctx, props explorerProps) matrix.Node {
 						Width:       style.Pct(100),
 						BorderTitle: filepath.Base(tabCopy.path),
 					},
-				}).WithKey(tabCopy.path),
+				})),
 			)
 
 		case kindBinary:

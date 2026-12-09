@@ -112,6 +112,44 @@ func (m *Matcher) Reset() {
 	}
 }
 
+// continuePending offers ev to the chord in progress, prefix. A key that completes the chord,
+// continues it, or is the Escape that cancels it is handled; any other key ends the chord and
+// is left unhandled, an ordinary key again.
+func (m *Matcher) continuePending(active []compiledBinding, prefix Sequence, ev term.KeyEvent) MatchResult {
+	candidate := append(prefix, StrokeFromEvent(ev))
+	exact, hasLonger := matchEntries(active, candidate)
+	if exact != nil {
+		m.Reset()
+		b := exact.binding
+		return MatchResult{Handled: true, Binding: &b}
+	}
+	if hasLonger {
+		disp := m.setPending(candidate)
+		return MatchResult{Handled: true, Pending: disp}
+	}
+	// Esc that does not continue the chord cancels it without leaking to modals/views.
+	if ev.Key == term.KeyEscape {
+		m.Reset()
+		return MatchResult{Handled: true}
+	}
+	m.Reset()
+	return MatchResult{}
+}
+
+// continueChord is HandleKey for a key that has not been offered to the focused element yet:
+// it acts only on a chord in progress (see continuePending) and leaves every other key alone,
+// the first key of a chord included.
+func (m *Matcher) continueChord(ev term.KeyEvent, ctx EvalContext) MatchResult {
+	m.mu.Lock()
+	reg := m.registry
+	prefix := append(Sequence(nil), m.pending...)
+	m.mu.Unlock()
+	if reg == nil || len(prefix) == 0 {
+		return MatchResult{}
+	}
+	return m.continuePending(reg.activeEntries(ctx), prefix, ev)
+}
+
 // HandleKey evaluates ev against all active bindings in ctx, advancing or completing chords.
 // Does NOT automatically invoke result.Binding.Run; call Dispatch to evaluate and execute.
 func (m *Matcher) HandleKey(ev term.KeyEvent, ctx EvalContext) MatchResult {
@@ -133,25 +171,10 @@ func (m *Matcher) HandleKey(ev term.KeyEvent, ctx EvalContext) MatchResult {
 	stroke := StrokeFromEvent(ev)
 
 	if hasPending {
-		candidate := append(prefix, stroke)
-		exact, hasLonger := matchEntries(active, candidate)
-		if exact != nil {
-			m.Reset()
-			b := exact.binding
-			return MatchResult{Handled: true, Binding: &b}
+		if res := m.continuePending(active, prefix, ev); res.Handled {
+			return res
 		}
-		if hasLonger {
-			disp := m.setPending(candidate)
-			return MatchResult{Handled: true, Pending: disp}
-		}
-		// Esc that does not continue the chord cancels it without leaking to modals/views.
-		if ev.Key == term.KeyEscape {
-			m.Reset()
-			return MatchResult{Handled: true}
-		}
-
-		// Chord failed to match: clear prefix and fall through to try stroke fresh!
-		m.Reset()
+		// Chord failed to match: the prefix is cleared; fall through to try stroke fresh!
 	}
 
 	fresh := Sequence{stroke}

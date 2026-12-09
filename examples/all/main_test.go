@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -123,33 +125,53 @@ func TestLauncherBuildFailureAndExit(t *testing.T) {
 	}
 }
 
-func TestBuildNeoModuleDemoBinary(t *testing.T) {
+// Every extension module ships a demo under ext/<name>/cmd/<name>-demo, and the gallery lists
+// each of them with the module directory it has to be built in.
+func TestExtensionDemosAreRegisteredAndBuild(t *testing.T) {
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		t.Fatalf("findRepoRoot failed: %v", err)
 	}
-
-	var neoDemo Demo
-	found := false
+	demos := map[string]Demo{}
 	for _, d := range defaultDemos() {
-		if d.ID == "neo" {
-			neoDemo = d
-			found = true
-			break
+		if _, dup := demos[d.ID]; dup {
+			t.Fatalf("demo id %q is registered twice", d.ID)
 		}
-	}
-	if !found {
-		t.Fatal("expected neo demo in defaultDemos()")
-	}
-	if neoDemo.runCommand() != "cd ext/neo && go run ./cmd/neo-demo" {
-		t.Fatalf("unexpected runCommand: %q", neoDemo.runCommand())
+		demos[d.ID] = d
 	}
 
-	binPath, err := buildDemoBinary(context.Background(), repoRoot, t.TempDir(), neoDemo)
+	mods, err := os.ReadDir(filepath.Join(repoRoot, "ext"))
 	if err != nil {
-		t.Fatalf("buildDemoBinary(neo) failed: %v", err)
+		t.Fatal(err)
 	}
-	if binPath == "" {
-		t.Fatal("expected non-empty compiled binary path")
+	built := 0
+	for _, m := range mods {
+		if !m.IsDir() {
+			continue
+		}
+		name := m.Name()
+		t.Run(name, func(t *testing.T) {
+			d, ok := demos[name]
+			if !ok {
+				t.Fatalf("ext/%s has no demo in defaultDemos()", name)
+			}
+			if want := "cd ext/" + name + " && go run ./cmd/" + name + "-demo"; d.runCommand() != want {
+				t.Fatalf("runCommand = %q, want %q", d.runCommand(), want)
+			}
+			if d.Title == "" || d.Summary == "" || d.Controls == "" || len(d.Highlights) != 3 {
+				t.Fatalf("gallery entry of %q is incomplete: %+v", name, d)
+			}
+			binPath, err := buildDemoBinary(context.Background(), repoRoot, t.TempDir(), d)
+			if err != nil {
+				t.Fatalf("buildDemoBinary(%s) failed: %v", name, err)
+			}
+			if info, err := os.Stat(binPath); err != nil || info.Size() == 0 {
+				t.Fatalf("no binary at %q: %v", binPath, err)
+			}
+		})
+		built++
+	}
+	if built != 6 {
+		t.Fatalf("found %d extension modules under ext/, want 6", built)
 	}
 }

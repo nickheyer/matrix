@@ -35,6 +35,7 @@ func reconcileSingleElement(returnFiber, currentFirstChild *Fiber, el *vdom.Elem
 				deleteRemainingChildren(returnFiber, child.Sibling)
 				existing := useFiber(child, el)
 				existing.Return = returnFiber
+				inheritMode(existing, returnFiber)
 				return existing
 			}
 			// Key matched but type changed — delete old and remaining siblings.
@@ -48,10 +49,7 @@ func reconcileSingleElement(returnFiber, currentFirstChild *Fiber, el *vdom.Elem
 
 	created := createFiberFromElement(el, lanes)
 	created.Return = returnFiber
-	created.Mode = returnFiber.Mode
-	if created.Tag == StrictMode {
-		created.Mode |= ModeStrict
-	}
+	inheritMode(created, returnFiber)
 	created.Flags |= Placement
 	return created
 }
@@ -112,10 +110,7 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *Fiber, newChildren [
 			}
 			newFiber := createFiberFromElement(el, lanes)
 			newFiber.Return = returnFiber
-			newFiber.Mode = returnFiber.Mode
-			if newFiber.Tag == StrictMode {
-				newFiber.Mode |= ModeStrict
-			}
+			inheritMode(newFiber, returnFiber)
 			lastPlacedIndex = placeChild(newFiber, lastPlacedIndex, newIdx)
 			if previousNewFiber == nil {
 				resultingFirstChild = newFiber
@@ -128,7 +123,8 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *Fiber, newChildren [
 	}
 
 	// Pass 2: Build O(1) lookup map of remaining old fibers keyed by Key (or Index if unkeyed).
-	existingChildren := mapRemainingChildren(oldFiber)
+	remainingOld := oldFiber
+	existingChildren := mapRemainingChildren(returnFiber, remainingOld)
 	for ; newIdx < len(newChildren); newIdx++ {
 		el, _ := newChildren[newIdx].(*vdom.Element)
 		if el == nil {
@@ -154,9 +150,15 @@ func reconcileChildrenArray(returnFiber, currentFirstChild *Fiber, newChildren [
 		}
 	}
 
-	// Any remaining old fibers in the map were removed.
-	for _, orphan := range existingChildren {
-		deleteChild(returnFiber, orphan)
+	// Any old fibers still in the map were removed. They are deleted in sibling order, never in
+	// map iteration order: the order of Deletions is the order their cleanups run in, and it
+	// must be the same on every run.
+	if len(existingChildren) > 0 {
+		for ch := remainingOld; ch != nil; ch = ch.Sibling {
+			if existingChildren[childMapKey(ch)] == ch {
+				deleteChild(returnFiber, ch)
+			}
+		}
 	}
 
 	return resultingFirstChild
@@ -190,18 +192,12 @@ func updateElement(returnFiber, current *Fiber, el *vdom.Element, lanes Lanes) *
 	if current != nil && sameElementType(current, el) {
 		existing := useFiber(current, el)
 		existing.Return = returnFiber
-		existing.Mode = returnFiber.Mode
-		if existing.Tag == StrictMode {
-			existing.Mode |= ModeStrict
-		}
+		inheritMode(existing, returnFiber)
 		return existing
 	}
 	created := createFiberFromElement(el, lanes)
 	created.Return = returnFiber
-	created.Mode = returnFiber.Mode
-	if created.Tag == StrictMode {
-		created.Mode |= ModeStrict
-	}
+	inheritMode(created, returnFiber)
 	return created
 }
 
@@ -244,16 +240,37 @@ func deleteRemainingChildren(returnFiber, currentFirstChild *Fiber) {
 	}
 }
 
-func mapRemainingChildren(currentFirstChild *Fiber) map[any]*Fiber {
+// mapRemainingChildren indexes the old fibers that the linear pass did not consume by key (or
+// by index when unkeyed). Of two old siblings sharing a key only the later one can be found
+// again; the earlier one is deleted here and now, or it would be neither matched nor deleted
+// and its effects and state would leak.
+func mapRemainingChildren(returnFiber, currentFirstChild *Fiber) map[any]*Fiber {
 	m := make(map[any]*Fiber)
 	for ch := currentFirstChild; ch != nil; ch = ch.Sibling {
-		if ch.Key != "" {
-			m[ch.Key] = ch
-		} else {
-			m[ch.Index] = ch
+		k := childMapKey(ch)
+		if prev, dup := m[k]; dup {
+			deleteChild(returnFiber, prev)
 		}
+		m[k] = ch
 	}
 	return m
+}
+
+func childMapKey(f *Fiber) any {
+	if f.Key != "" {
+		return f.Key
+	}
+	return f.Index
+}
+
+// inheritMode gives child the mode of the parent it is being rendered under. Every path that
+// hands a fiber to the work loop goes through here, so a mode change at the root (StrictMode
+// toggled on a mounted tree) reaches whatever renders next.
+func inheritMode(child, parent *Fiber) {
+	child.Mode = parent.Mode
+	if child.Tag == StrictMode {
+		child.Mode |= ModeStrict
+	}
 }
 
 func sameElementType(f *Fiber, el *vdom.Element) bool {

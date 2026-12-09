@@ -108,11 +108,18 @@ func Typewriter(props TypewriterProps) matrix.Node {
 	return matrix.FC(typewriterComponent, props)
 }
 
-func typewriterComponent(c *matrix.Ctx, p TypewriterProps) matrix.Node {
-	th := UseTheme(c)
+// typewriterComponent shows nothing while there are no lines. The animation is a component of
+// its own, so that it runs the same hooks on every render and lines given after none play from
+// the start, as on mount.
+func typewriterComponent(_ *matrix.Ctx, p TypewriterProps) matrix.Node {
 	if len(p.Lines) == 0 {
 		return matrix.Text("", p.Style)
 	}
+	return matrix.FC(typewriterLinesComponent, p)
+}
+
+func typewriterLinesComponent(c *matrix.Ctx, p TypewriterProps) matrix.Node {
+	th := UseTheme(c)
 
 	// Reference typewriter.utils.ts defaults: write 120ms, delete 80ms per character; loop
 	// mode deletes right after writing unless a pause is configured.
@@ -290,8 +297,9 @@ type MarkProps struct {
 	TestID        string
 }
 
-// Mark renders Text with every occurrence of Filter highlighted using Neo's
-// accent highlight background and bold contrast color.
+// Mark renders Text with every occurrence of Filter (ignoring case unless CaseSensitive) in
+// bold, in the palette's highlight text color or the role color of Color. Like the reference
+// NeoMark it paints no background of its own: matches keep the background they are drawn on.
 func Mark(props MarkProps) matrix.Node {
 	return matrix.FC(markComponent, props)
 }

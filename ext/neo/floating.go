@@ -85,6 +85,10 @@ func dialogComponent(c *matrix.Ctx, dp dialogComponentProps) matrix.Node {
 		return nil
 	}
 	if !dp.props.Open {
+		// What is left of a closing dialog is its fading backdrop, if it had one.
+		if dp.props.Backdrop != nil && !*dp.props.Backdrop {
+			return nil
+		}
 		return backdropOnly(th, level, 500)
 	}
 	return matrix.FC(dialogBodyComponent, overlayBodyProps[dialogComponentProps]{inner: dp, level: level})
@@ -207,11 +211,9 @@ type DialogConfirmProps struct {
 	OnClose      func()
 }
 
-// DialogConfirm renders a confirmation [Dialog] with Cancel and Confirm buttons.
+// DialogConfirm renders a confirmation [Dialog] with Cancel and Confirm buttons. It opens and
+// closes as Dialog does, backdrop fade included.
 func DialogConfirm(props DialogConfirmProps) matrix.Node {
-	if !props.Open {
-		return nil
-	}
 	return matrix.FC(dialogConfirmComponent, props)
 }
 
@@ -271,8 +273,9 @@ func dialogConfirmComponent(c *matrix.Ctx, props DialogConfirmProps) matrix.Node
 		}),
 	)
 
+	// The Dialog stays mounted while closed, so that it can play its exit.
 	return Dialog(DialogProps{
-		Open:    true,
+		Open:    props.Open,
 		Title:   props.Title,
 		Glass:   props.Glass,
 		Rounded: props.Rounded,
@@ -1785,7 +1788,9 @@ func menuOverlayComponent(c *matrix.Ctx, mp menuOverlayProps) matrix.Node {
 			rows = append(rows, Divider(DividerProps{Elevation: -2}).(*matrix.Element).WithKey(fmt.Sprintf("div-%d", idx)))
 			continue
 		}
-		isHi := idx == mp.hiIdx
+		// A disabled item is never drawn highlighted: the arrow keys and the pointer pass it by,
+		// though the menu may open with the highlight on it.
+		isHi := idx == mp.hiIdx && !item.Disabled
 		bg := style.NoColor
 		fg := th.Palette.FG.ToStyleColor()
 		if item.Color != ColorDefault {
@@ -1817,7 +1822,11 @@ func menuOverlayComponent(c *matrix.Ctx, mp menuOverlayProps) matrix.Node {
 					NoShrink:       true,
 				},
 				Handlers: matrix.EventHandlers{
-					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) { mp.setHiIdx(idx) },
+					OnMouseEnter: func(_ *matrix.SyntheticMouseEvent) {
+						if !item.Disabled {
+							mp.setHiIdx(idx)
+						}
+					},
 					OnClick: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()
 						mp.selectItem(item)

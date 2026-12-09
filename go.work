@@ -1,0 +1,15 @@
+go 1.26.0
+
+use (
+	.
+	./ext/dock
+	./ext/neo
+	./ext/router
+	./ext/ssh
+	./ext/syntax
+	./ext/web
+)
+
+// The extension modules require the core at a released version. Inside this repository that
+// version is this checkout, also before it has been tagged.
+replace github.com/nickheyer/matrix v1.0.0 => ./

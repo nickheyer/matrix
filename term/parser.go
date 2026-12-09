@@ -16,6 +16,51 @@ type InputParser struct {
 	inPaste    bool
 	pasteBuf   bytes.Buffer
 	pasteSplit bool // Part of the paste in progress has already been emitted
+	// discard is set while the rest of an OSC, DCS or APC string that was too long to hold is
+	// being thrown away, up to its terminator.
+	discard stringDiscard
+}
+
+// stringDiscard says which kind of control string the parser is discarding the rest of.
+type stringDiscard uint8
+
+const (
+	discardNone stringDiscard = iota
+	discardOSC                // ends at BEL or ST
+	discardDCS                // DCS or APC: ends at ST only
+)
+
+// maxStringSequence is the most of an OSC, DCS or APC string the parser holds on to while it
+// waits for the terminator. No reply the parser understands is anywhere near this long; a
+// longer string is discarded as it arrives.
+const maxStringSequence = 4096
+
+// stringOverflow is what parseOSC and parseStringSequence return for a string that reached
+// maxStringSequence without ending; Feed then discards the rest of it.
+type stringOverflow struct{ kind stringDiscard }
+
+func (stringOverflow) isEvent() {}
+
+// skipString consumes what b holds of a control string being discarded and reports whether
+// the string ended: at its terminator (BEL for an OSC, ST for all), which is consumed, or at
+// an ESC that starts something else, which is left for the parser (the string was cut off). A
+// trailing ESC is left unconsumed until the byte after it says which of the two it is.
+func skipString(b []byte, kind stringDiscard) (consumed int, done bool) {
+	for i, c := range b {
+		switch {
+		case c == 0x07 && kind == discardOSC:
+			return i + 1, true
+		case c == 0x1b:
+			if i+1 >= len(b) {
+				return i, false
+			}
+			if b[i+1] == '\\' {
+				return i + 2, true
+			}
+			return i, true
+		}
+	}
+	return len(b), false
 }
 
 // maxPasteChunk is the most a single PasteEvent carries. A bracketed paste has no size limit of
@@ -34,6 +79,19 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 	var events []Event
 
 	for len(p.buf) > 0 {
+		// The rest of a control string that was too long to hold: dropped as it arrives. A
+		// string has no size limit of its own, and until it ends nothing in it is input - its
+		// bytes used to be handed on as typed keys from the size limit onwards.
+		if p.discard != discardNone {
+			n, done := skipString(p.buf, p.discard)
+			p.buf = p.buf[n:]
+			if done {
+				p.discard = discardNone
+				continue
+			}
+			break
+		}
+
 		// Inside bracketed paste mode: accumulate until ESC[201~
 		if p.inPaste {
 			endIdx := bytes.Index(p.buf, []byte("\x1b[201~"))
@@ -75,6 +133,8 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 					p.inPaste = true
 					p.pasteSplit = false
 					p.pasteBuf.Reset()
+				case stringOverflow:
+					p.discard = ev.(stringOverflow).kind
 				default:
 					events = append(events, ev)
 				}
@@ -161,7 +221,9 @@ func (p *InputParser) emitPaste(events []Event, final bool) []Event {
 // ESC [ M, ESC O followed by modifier digits, or any of these after an extra ESC). Such input
 // resolves to Alt+key shortcuts if no follow-up protocol bytes arrive before the flush deadline.
 func (p *InputParser) HasPendingEscape() bool {
-	if p.inPaste {
+	if p.inPaste || p.discard != discardNone {
+		// Inside a paste, or a control string being discarded, an ESC is waiting for the
+		// rest of its terminator, not for a flush to turn it into a key.
 		return false
 	}
 	return ambiguousEscapePrefix(p.buf)
@@ -291,7 +353,6 @@ func parseEscEsc(b []byte, flush bool) (Event, int, bool) {
 }
 
 func parseOSC(b []byte) (Event, int, bool) {
-	const maxOSCLen = 4096
 	for i := 2; i < len(b); i++ {
 		c := b[i]
 		if c == 0x07 { // BEL terminator
@@ -309,15 +370,14 @@ func parseOSC(b []byte) (Event, int, bool) {
 			// Aborted/malformed OSC followed by a new escape sequence: preserve new ESC.
 			return nil, i, false
 		}
-		if i >= maxOSCLen {
-			return nil, i, false
+		if i >= maxStringSequence {
+			return stringOverflow{kind: discardOSC}, i, false
 		}
 	}
 	return nil, 0, true
 }
 
 func parseStringSequence(b []byte, isAPC bool) (Event, int, bool) {
-	const maxSeqLen = 4096
 	for i := 2; i < len(b); i++ {
 		if b[i] == 0x1b {
 			if i+1 >= len(b) {
@@ -332,8 +392,8 @@ func parseStringSequence(b []byte, isAPC bool) (Event, int, bool) {
 			}
 			return nil, i, false
 		}
-		if i >= maxSeqLen {
-			return nil, i, false
+		if i >= maxStringSequence {
+			return stringOverflow{kind: discardDCS}, i, false
 		}
 	}
 	return nil, 0, true
@@ -471,6 +531,18 @@ func parseCSI(b []byte, flush bool) (Event, int, bool) {
 			}
 
 			return parseCSIKey(params, final), consumed, false
+		}
+		if c < 0x20 || c >= 0x7f {
+			// Nothing of a CSI sequence: an ESC (the next sequence has begun), another
+			// control byte, DEL, or a byte of non-ASCII text. The sequence was cut short -
+			// or never was one: ESC [ followed by this is Alt+[ typed by hand. Either way it
+			// ends here, and what follows is parsed for what it is instead of being scanned
+			// over in search of a final byte ('[' and 'O' of the next sequence are final
+			// bytes, and would complete this one).
+			if i == 2 {
+				return KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, 2, false
+			}
+			return nil, i, false
 		}
 		if c == '$' && i > 2 && allDigits(b[2:i]) {
 			// rxvt reports Shift+<tilde key> with '$' in place of '~' (ESC [ 3 $). A DECRPM
@@ -633,6 +705,13 @@ func parseCSIKey(params string, final byte) Event {
 	case 'Q':
 		return KeyEvent{Key: KeyF2, Mod: mod}
 	case 'R':
+		if p1 > 1 {
+			// A cursor position report (CSI row ; col R), the reply to a request some other
+			// part of the program made - never a key. F3 is CSI R or CSI 1 ; modifiers R.
+			// (A report from row 1 cannot be told from a modified F3; xterm has the same
+			// ambiguity and answers DECXCPR, with a '?', to avoid it.)
+			return nil
+		}
 		return KeyEvent{Key: KeyF3, Mod: mod}
 	case 'S':
 		return KeyEvent{Key: KeyF4, Mod: mod}
@@ -722,6 +801,10 @@ var kittyKeypadKeys = [...]KeyEvent{
 func kittyKeyEvent(cp int, mod ModMask, repeat bool) Event {
 	ke := KeyEvent{Mod: mod, Repeat: repeat}
 	switch {
+	case cp < 0 || cp > utf8.MaxRune:
+		// Not a code point at all. Checked on the int, before anything narrows it to a rune:
+		// 1<<32 + 'A' would wrap around into the letter.
+		ke.Key = KeyUnknown
 	case cp == 9:
 		ke.Key = KeyTab
 		if mod.Has(ModShift) {

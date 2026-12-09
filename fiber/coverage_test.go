@@ -629,7 +629,7 @@ func TestRealClockFormattingLanesPositionChangedAndReconcilerEdges(t *testing.T)
 	}
 
 	rec := NewReconciler(nil, nil)
-	rec.StrictMode = true
+	rec.SetStrictMode(true)
 	var setPhase func(int)
 	memoLeaf := func(c *Ctx, label string) vdom.Node {
 		return vdom.Text(label, vdom.HostProps{})
@@ -689,7 +689,7 @@ func TestRealClockFormattingLanesPositionChangedAndReconcilerEdges(t *testing.T)
 	if len(rec.Portals()) != 0 {
 		t.Fatalf("expected 0 Portals after phase 2, got %d", len(rec.Portals()))
 	}
-	rec.StrictMode = false
+	rec.SetStrictMode(false)
 	rec.Render(nil)
 	flushAll(rec)
 	rec.Unmount()

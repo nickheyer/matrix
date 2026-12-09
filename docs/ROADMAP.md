@@ -106,7 +106,7 @@ This document defines the complete end-state architecture of `github.com/nickhey
   - **Remote Out-of-Process DevTools:** Expose a Unix domain socket (`MATRIX_DEVTOOLS_SOCK`) so a second terminal can run `matrix-devtools attach` without covering a single cell of the app under inspection.
 - **Testing & Quality (`testutil`):**
   - Deterministic virtual terminal (`testutil.New`), synthetic key/mouse/drag/wheel/paste/resize drivers, semantic queries (`FindByTestID`, `FindByText`, `FindByRole`), deterministic fake clock (`AdvanceClock`) for testing `UseInterval`/`UseSpring`/`UseDebounce` without real sleeps.
-  - **Golden Snapshot Testing:** `h.AssertSnapshot(t, "name")` comparing plain text + ANSI style diffs with `-update` flag.
+  - **Golden Snapshot Testing:** `h.AssertSnapshot(t, "name")` comparing plain text + ANSI style diffs with `-matrix.update` flag.
   - **Fuzzing & Benchmark Gates:** Continuous fuzzing of the ANSI input parser, Flexbox layout solver, and keyed reconciler; `benchstat` regression gates in CI.
 - **Accessibility & Graceful Degradation:**
   - Full keyboard-only operation for every widget, high-contrast light/dark themes, `NO_COLOR` compliance, and non-TTY fallback rendering for piped/CI output.
@@ -128,7 +128,7 @@ This document defines the complete end-state architecture of `github.com/nickhey
 - Declarative `keymap` package: multi-key chords (`g g`, `ctrl+x ctrl+s`, `space f f`), modal modes (`ModeNormal`/`ModeInsert`/`ModeVisual`), focus scopes, `When` predicates, startup conflict validation (`NewStrict`), host-interception awareness (VS Code/tmux/screen), and automatic `StatusBar`, `CommandPalette`, and `HelpModal` adapters.
 - Tested `examples/` gallery (`neodos`, `3d-renderer`, `explorer`, `dom`, `kanban`, `counter`) + VHS demo tapes in `docs/demos/` (Bubble Tea migration guide planned for `v1.0`).
 - Additional Hooks: `UseDebounce`, `UseThrottle`, `UseClipboard`, `UseMediaQuery`, `UseSyncExternalStore` (+ `UseSyncExternalStoreWithEqual`), `UseApp`, and deterministic Clock-backed `UseInterval`.
-- `testutil` golden snapshot testing (`AssertSnapshot` / `AssertPlainSnapshot` with `MATRIX_UPDATE_SNAPSHOTS=1` / `-update`), semantic queries (`FindByText`, `ClickText`, `FindAllByTestID`, `WaitFor`), and deterministic `FakeClock` (`AdvanceClock`).
+- `testutil` golden snapshot testing (`AssertSnapshot` / `AssertPlainSnapshot` with `MATRIX_UPDATE_SNAPSHOTS=1` / `-matrix.update`), semantic queries (`FindByText`, `ClickText`, `FindAllByTestID`, `WaitFor`), and deterministic `FakeClock` (`AdvanceClock`).
 
 ### `v0.3` — Rich Graphics, Grid & Editor Engine *(Complete)*
 - Active terminal capability probing (`term/probe.go`, `term/parser.go`, `runtime/engine.go`): single-reader DA1-fenced startup queries (`DECRQM 2026/2031`, `OSC 11`, `CSI ? u`, `XTVERSION`, `CSI 16 t`, `KittyGraphics`, `DA1`), live DEC Mode 2031 dark/light notifications, `WithAutoTheme`, and 2-byte Alt-key escape disambiguation.
@@ -159,16 +159,16 @@ This document defines the complete end-state architecture of `github.com/nickhey
 
 Before tagging and merging `v1.0.0`, complete Tracks 1–5 in order so every bug fix lands before the zero-logic-change readability rewrite and v1.0.0 is ready to tag.
 
-### Track 1 — Audit Fixes & Hardening ([docs/TODOS.md](TODOS.md))
+### Track 1 — Audit Fixes & Hardening ([docs/TODOS.md](TODOS.md)) *(Complete)*
 
-All 90 verified bugs, concurrency hazards, hot-path allocations, security gaps, and build/doc drifts across core, UI, tooling, and all six `ext/*` modules are tracked in [docs/TODOS.md](TODOS.md).
+All 90 verified bugs, concurrency hazards, hot-path allocations, security gaps, and build/doc drifts across core, UI, tooling, and all six `ext/*` modules are tracked in [docs/TODOS.md](TODOS.md). All are closed, each with what was actually found and done where that differs from the audit's claim; ten more that the Track 2 demos ran into are listed and closed there as well. The one step left open is the `v1.0.0` tag of item 88, which belongs to Track 5.
 
 1. **Critical correctness & concurrency first:** `StartTransition` lane priority inside urgent events (`fiber/workloop.go`), `FocusManager.Unregister` `-1` index panic (`runtime/focus.go`), `UseMediaQuery`/`UseFocus`/`UseSyncExternalStoreWithEqual`/`UseStream` hook state/drain fixes (`fiber/hooks.go`), `Resource.subscribe` dedup & panic recovery (`fiber/component.go`), OSC 8 `LinkID` frame aliasing (`term/diff.go`, `term/cell.go`), `ZIndex != 0` incremental clip pruning (`layout/paint.go`), conditional hooks in `ext/neo`, `Tree()`/`oldTree.Edit` data race in `ext/syntax`, and connection/lifecycle bounds in `ext/ssh` & `ext/web`.
 2. **Widget, layout & parser edge cases:** Editor `SoftWrap` scrollbar and multi-line regex AST (`ui/editor`), `VirtualTable`/`Combobox`/`Select`/`CommandPalette` responsiveness and rune matching (`ui`), CSS Grid percentage intrinsic sizing (`layout/grid.go`), `style.Hex` validation (`style/color.go`), and TOML/Go CST recovery (`ext/syntax/builtin_parsers.go`).
 
-### Track 2 — Comprehensive `ext/*` Runnable Example Suite
+### Track 2 — Comprehensive `ext/*` Runnable Example Suite *(Complete)*
 
-`ext/neo/cmd/neo-demo` is currently the only extension with a runnable example binary. Every extension module must ship a comprehensive, compile-ready demo application under `ext/<name>/cmd/<name>-demo/`.
+Every extension module ships a comprehensive, compile-ready demo application under `ext/<name>/cmd/<name>-demo/`, listed in the examples gallery (`make dev`); `examples/all` has a test that builds each of them.
 
 **Authoring Rules (Non-Negotiable):**
 - **1–3 `.go` files max** per extension demo (`main.go` + optional `views.go` / `data.go`).
@@ -183,7 +183,7 @@ All 90 verified bugs, concurrency hazards, hot-path allocations, security gaps, 
 | `ext/ssh` | `ext/ssh/cmd/ssh-demo` | Multi-user SSH server: `LoadOrGenerateHostKey` / `AutoGenerateHostKey`, auth flags (`NoClientAuth`, password, authorized keys), `Chain` middleware, `UseSession` metadata + `ActiveSessions()`, graceful `Shutdown(ctx)` |
 | `ext/web` | `ext/web/cmd/web-demo` | Browser TUI server: `WithAutoTheme`, `?user=` query via `UseSession`, live `UseWindowSize`, `SetTitle`, `CopyClipboard`, active session counter, graceful `Shutdown(ctx)` |
 | `ext/syntax` | `ext/syntax/cmd/syntax-demo` | Interactive CodeEditor + `ui.MarkdownWith`: switch Go/JSON/TOML/Python/Markdown samples, toggle `EngineAuto`/`EngineTreeSitter`/`EngineChroma`, swap Matrix themes vs. Chroma styles, inspect `Tree()` & `Query.Captures` |
-| `ext/neo` | `ext/neo/cmd/neo-demo` *(polish)* | Trim wordy inline comments to caveman style and add Submit/Reset buttons wired to `neo.UseForm(c)` so `FormProps.OnSubmit` is exercisable |
+| `ext/neo` | `ext/neo/cmd/neo-demo` *(polish)* | Trim wordy inline comments to caveman style and add Submit/Reset buttons wired to `neo.UseForm(c)` so `FormProps.OnSubmit` is exercisable (its tests moved out of `cmd/` to a showcase fixture, `ext/neo/showcase_*_test.go`) |
 
 ### Track 3 — Readable Imported-Package Standard & Zero-Logic-Change Rewrite
 
@@ -250,7 +250,8 @@ Because `matrix` and `ext/*` are imported directly into external Go codebases an
 
 ### Track 5 — `v1.0.0` Module & Tag Hygiene
 
-- Remove `replace` directives from all six `ext/*/go.mod` files, add a repo-root `go.work` for local multi-module development, and tag `v1.0.0` before tagging `ext/*/v*` so `go install github.com/nickheyer/matrix/ext/.../cmd/...@v1.0.0` works cleanly.
+- *(Done)* The `replace` directives are gone from all six `ext/*/go.mod` files and a repo-root `go.work` carries the local multi-module wiring (its one `replace` maps the core at `v1.0.0` to this checkout, so the workspace builds before the tag exists). `make tidy` tidies the extension modules against this checkout.
+- Tag `v1.0.0` before tagging `ext/*/v*` so `go install github.com/nickheyer/matrix/ext/.../cmd/...@v1.0.0` works cleanly. Until that tag is published, `go mod tidy` and `GOWORK=off` builds inside `ext/*` cannot resolve the core; once it is, run `go mod tidy` in each extension module to record the core's checksums.
 
 ---
 

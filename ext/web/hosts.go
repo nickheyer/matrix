@@ -134,8 +134,8 @@ func normalizeHost(h string) (string, bool) {
 			host, port, hasPort = h[:i], h[i+1:], true
 		}
 		host = strings.TrimSuffix(strings.ToLower(host), ".")
-		if host == "" {
-			return "", false
+		if host == "" || host[0] == '.' || strings.Contains(host, "..") {
+			return "", false // an empty label
 		}
 		for i := 0; i < len(host); i++ {
 			c := host[i]
@@ -151,10 +151,15 @@ func normalizeHost(h string) (string, bool) {
 		if len(port) > 5 {
 			return "", false
 		}
+		n := 0
 		for i := 0; i < len(port); i++ {
 			if port[i] < '0' || port[i] > '9' {
 				return "", false
 			}
+			n = n*10 + int(port[i]-'0')
+		}
+		if n > 65535 {
+			return "", false
 		}
 	}
 	return host, true

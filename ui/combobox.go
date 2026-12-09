@@ -52,7 +52,10 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 	focus := matrix.UseFocus(c, matrix.FocusOpts{ID: p.FocusID, AutoFocus: p.AutoFocus})
 
 	open, setOpen := matrix.UseState(c, false)
-	query, setQuery := matrix.UseState(c, "")
+	// The query is changed functionally: a key appends to what the key before it left, also
+	// when several are handled before the next render.
+	query, setQueryFn := matrix.UseStateFunc(c, "")
+	setQuery := func(q string) { setQueryFn(func(string) string { return q }) }
 	lw, setWin := matrix.UseStateFunc(c, listWindow{})
 	idx, scrollTop := lw.sel, lw.top
 	setIdx := func(i int) { setWin(func(w listWindow) listWindow { w.sel = i; return w }) }
@@ -73,6 +76,10 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 	if maxVisible <= 0 {
 		maxVisible = 8
 	}
+	// No more rows than the terminal can show: the dropdown is at most win.H-2 rows high, two
+	// of them its border. Rows beyond that would be laid out but clipped, and the highlight
+	// could walk onto one of them.
+	maxVisible = max(1, min(maxVisible, win.H-4))
 
 	selectedSet := make(map[string]bool, len(p.Values)+1)
 	if p.Multi {
@@ -110,21 +117,54 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 	if idx >= len(filtered) {
 		idx = max(0, len(filtered)-1)
 	}
+	// The highlight never rests on an option that cannot be chosen: where it would (the list
+	// was just opened or filtered and starts with a disabled option), it is shown - and Enter
+	// acts - on the nearest enabled one instead.
+	if e := enabledFrom(filtered, idx, 1); e >= 0 {
+		idx = e
+	} else if e := enabledFrom(filtered, idx, -1); e >= 0 {
+		idx = e
+	}
+	if idx < scrollTop {
+		scrollTop = idx
+	} else if idx >= scrollTop+maxVisible {
+		scrollTop = idx - maxVisible + 1
+	}
 	if scrollTop > maxScroll {
 		scrollTop = maxScroll
 	}
 	if scrollTop < 0 {
 		scrollTop = 0
 	}
+	shownIdx := idx
 
 	// Relative highlight moves compose functionally (several wheel notches / key repeats can be
-	// handled before the next render).
+	// handled before the next render). They step over disabled options, and stay put when
+	// there is no enabled option further in that direction.
 	moveBy := func(delta int) {
-		if len(filtered) == 0 {
+		if len(filtered) == 0 || delta == 0 {
 			return
 		}
-		n := len(filtered)
-		setWin(func(w listWindow) listWindow { return w.moveBy(delta, n, visibleCount) })
+		opts, n := filtered, len(filtered)
+		step := 1
+		if delta < 0 {
+			step = -1
+		}
+		setWin(func(w listWindow) listWindow {
+			from := w.clamp(n, visibleCount).sel
+			if w.sel == lw.sel {
+				from = shownIdx // the stored highlight is the one that was shown moved off a disabled option
+			}
+			to := enabledFrom(opts, max(0, min(n-1, from+delta)), step)
+			if to < 0 || (to-from)*step <= 0 {
+				// Nothing enabled at or beyond the target: the last enabled one on the way there.
+				to = enabledFrom(opts, max(0, min(n-1, from+delta)), -step)
+				if to < 0 || (to-from)*step <= 0 {
+					return w.moveTo(from, n, visibleCount)
+				}
+			}
+			return w.moveTo(to, n, visibleCount)
+		})
 	}
 
 	toggleMulti := func(val string) {
@@ -223,8 +263,13 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 		case ev.Key == term.KeyBackspace:
 			ev.StopPropagation()
 			if query != "" {
-				segs := segmentClusters(query)
-				setQuery(query[:segs.off[segs.count()-1]])
+				setQueryFn(func(q string) string {
+					if q == "" {
+						return q
+					}
+					segs := segmentClusters(q)
+					return q[:segs.off[segs.count()-1]]
+				})
 				setIdx(0)
 				setScrollTop(0)
 			} else if p.Multi && len(p.Values) > 0 && p.OnChangeMulti != nil {
@@ -235,7 +280,7 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 			if !open {
 				setOpen(true)
 			} else {
-				setQuery(query + " ")
+				setQueryFn(func(q string) string { return q + " " })
 				setIdx(0)
 				setScrollTop(0)
 			}
@@ -244,10 +289,25 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 			if !open {
 				setOpen(true)
 			}
-			setQuery(query + string(ev.Rune))
+			typed := sanitizeSingleLine(string(ev.Rune))
+			setQueryFn(func(q string) string { return q + typed })
 			setIdx(0)
 			setScrollTop(0)
 		}
+	}
+
+	// Pasted text is typed text: it goes into the query, as one line, and opens the list.
+	handlePaste := func(ev term.PasteEvent) {
+		pasted := sanitizeSingleLine(ev.Text)
+		if pasted == "" {
+			return
+		}
+		if !open {
+			setOpen(true)
+		}
+		setQueryFn(func(q string) string { return q + pasted })
+		setIdx(0)
+		setScrollTop(0)
 	}
 
 	// Build display string for trigger box.
@@ -352,6 +412,7 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 			OnLayout:  onMeasure,
 			Handlers: matrix.EventHandlers{
 				OnKeyDown: handleKey,
+				OnPaste:   handlePaste,
 				OnClick: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
 					focus.Focus()
@@ -487,7 +548,7 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 			},
 			matrix.Box(
 				matrix.HostProps{
-					TestID: p.TestID + "-dropdown",
+					TestID: subTestID(p.TestID, "dropdown"),
 					Style: style.Style{
 						Position:    style.PositionAbsolute,
 						Left:        style.IntPtr(x),
@@ -525,6 +586,17 @@ func comboboxComponent(c *matrix.Ctx, p ComboboxProps) matrix.Node {
 	)
 
 	return matrix.Fragment(trigger, dropdown)
+}
+
+// enabledFrom returns the index of the first enabled option at or after i in the direction of
+// step (+1 or -1), or -1 when there is none.
+func enabledFrom(opts []ComboboxOption, i, step int) int {
+	for ; i >= 0 && i < len(opts); i += step {
+		if !opts[i].Disabled {
+			return i
+		}
+	}
+	return -1
 }
 
 // sliceIdentity returns a comparable identity for s's backing array, so memoized derivations

@@ -101,3 +101,45 @@ func TestLerpClampAndEasingMidpoints(t *testing.T) {
 		t.Fatalf("EaseOutBack(0.7)=%f expected overshoot > 1.0", got)
 	}
 }
+
+// A spring fed NaN or an infinity must come to rest instead of reporting "not settled" for
+// ever (every comparison with NaN is false), which would keep its animation loop spinning.
+func TestSpringNonFiniteStateSettles(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	cases := []struct {
+		name string
+		s    Spring
+	}{
+		{"NaN value", Spring{Value: nan, Target: 10, Config: SpringSmooth}},
+		{"Inf value", Spring{Value: inf, Target: 10, Config: SpringSmooth}},
+		{"NaN velocity", Spring{Value: 1, Velocity: nan, Target: 10, Config: SpringSmooth}},
+		{"-Inf velocity", Spring{Value: 1, Velocity: -inf, Target: 10, Config: SpringSmooth}},
+		{"NaN target", Spring{Value: 1, Target: nan, Config: SpringSmooth}},
+		{"Inf target", Spring{Value: 1, Target: inf, Config: SpringSmooth}},
+		{"NaN stiffness", Spring{Value: 1, Target: 10, Config: SpringConfig{Stiffness: nan}}},
+		{"Inf stiffness", Spring{Value: 1, Target: 10, Config: SpringConfig{Stiffness: inf}}},
+		{"NaN damping and mass", Spring{Value: 1, Target: 10, Config: SpringConfig{Damping: nan, Mass: nan}}},
+		{"NaN precision", Spring{Value: 1, Target: 10, Config: SpringConfig{Precision: nan}}},
+		{"huge stiffness", Spring{Value: 1, Target: 10, Config: SpringConfig{Stiffness: 1e300, Mass: 1e-300}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.s
+			steps := 0
+			for ; steps < 2000 && !s.IsSettled(); steps++ {
+				s.Step(1.0 / 60)
+			}
+			if !s.IsSettled() {
+				t.Fatalf("still not settled after %d frames: %+v", steps, s)
+			}
+			got := s.Step(1.0 / 60)
+			sameTarget := got == s.Target || (math.IsNaN(got) && math.IsNaN(s.Target))
+			if !sameTarget || s.Velocity != 0 {
+				t.Fatalf("at rest the spring is at %v with velocity %v, target %v", got, s.Velocity, s.Target)
+			}
+			if isFinite(tc.s.Target) && got != tc.s.Target {
+				t.Fatalf("a spring with the finite target %v came to rest at %v", tc.s.Target, got)
+			}
+		})
+	}
+}

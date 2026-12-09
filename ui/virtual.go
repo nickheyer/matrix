@@ -720,6 +720,13 @@ func runtimeNow(c *matrix.Ctx) func() time.Time {
 	return time.Now
 }
 
+// letterKey reports whether ev is the letter r typed on its own (Shift apart, which some
+// terminals report with an upper-case letter). With Ctrl, Alt or Super it is another key, which
+// a widget's single-letter shortcuts must not take from the application's key bindings.
+func letterKey(ev *matrix.SyntheticKeyEvent, r rune) bool {
+	return ev.Key == term.KeyRune && ev.Rune == r && ev.Mod&^term.ModShift == 0
+}
+
 // vlWindow returns the rows [start, end) a variable-height list renders at scroll offset scroll:
 // the rows that intersect the viewport plus overscan rows on either side.
 func vlWindow(t *heightTree, scroll, viewH, overscan int) (start, end int) {
@@ -743,6 +750,7 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 	scrollState, setScrollPos := matrix.UseStateFunc(c, 0)
 	keep := matrix.UseRef(c, vlKeep{})
 	prevSelectedRef := matrix.UseRef(c, p.Selected)
+	mountRevealedRef := matrix.UseRef(c, false) // the selection the list mounted with has been revealed
 	_, setMeasureVer := matrix.UseStateFunc(c, 0)
 	// Auto-measured mode bookkeeping: the first visible row of the previous render (rows above
 	// it that change height shift the scroll offset so visible content stays put) and the row
@@ -936,9 +944,16 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 	})
 
 	// When Selected jumps externally (e.g. via keymap "g g" or "G"), keep it scrolled into view
-	// without fighting independent mouse-wheel scrolling.
+	// without fighting independent mouse-wheel scrolling. The selection the list mounts with is
+	// revealed the same way, once: when the viewport has been measured, which the first render
+	// does not know the height of.
+	measured := measuredH > 0
 	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
-		if p.Selected == prevSelectedRef.Current {
+		mountReveal := measured && !mountRevealedRef.Current
+		if measured {
+			mountRevealedRef.Current = true
+		}
+		if p.Selected == prevSelectedRef.Current && !mountReveal {
 			return nil
 		}
 		prevSelectedRef.Current = p.Selected
@@ -953,7 +968,7 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 			setScrollPos(func(int) int { return nextScroll - shift })
 		}
 		return nil
-	}, p.Selected, viewH, isVariable)
+	}, p.Selected, viewH, isVariable, measured)
 
 	// setScrollBy / setScrollTo are user-driven scrolls: they end any pending reveal.
 	setScrollBy := func(delta int) {
@@ -1006,10 +1021,10 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 
 	handleKey := func(ev *matrix.SyntheticKeyEvent) {
 		switch {
-		case ev.Key == term.KeyUp || (ev.Key == term.KeyRune && ev.Rune == 'k'):
+		case ev.Key == term.KeyUp || letterKey(ev, 'k'):
 			ev.StopPropagation()
 			moveSelection(p.Selected - 1)
-		case ev.Key == term.KeyDown || (ev.Key == term.KeyRune && ev.Rune == 'j'):
+		case ev.Key == term.KeyDown || letterKey(ev, 'j'):
 			ev.StopPropagation()
 			moveSelection(p.Selected + 1)
 		case ev.Key == term.KeyPageUp || ev.Matches("ctrl+u"):
@@ -1021,7 +1036,7 @@ func virtualListComponent(c *matrix.Ctx, p VirtualListProps) matrix.Node {
 		case ev.Key == term.KeyHome:
 			ev.StopPropagation()
 			moveSelection(0)
-		case ev.Key == term.KeyEnd || (ev.Key == term.KeyRune && ev.Rune == 'G'):
+		case ev.Key == term.KeyEnd || letterKey(ev, 'G'):
 			ev.StopPropagation()
 			moveSelection(p.ItemCount - 1)
 		case ev.Key == term.KeyEnter:
@@ -1385,11 +1400,11 @@ type VirtualTableProps struct {
 	// other than with the rows around the viewport (a sort). Selected and the row arguments of
 	// the callbacks remain indexes.
 	RowKey             func(row int) string
-	RowHeight          int                 // Default / estimated height per row in cells (default 1)
-	RowHeightAt        func(row int) int   // Optional variable height per row (default 1 cell)
-	VariableHeight     bool                // Measure dynamic row heights automatically via OnLayout
-	HeightVersion      int                 // Bump to rebuild cached heights when RowHeightAt values change
-	Overscan           int                 // Extra rows rendered outside viewport in variable-height mode (default 2)
+	RowHeight          int               // Default / estimated height per row in cells (default 1)
+	RowHeightAt        func(row int) int // Optional variable height per row (default 1 cell)
+	VariableHeight     bool              // Measure dynamic row heights automatically via OnLayout
+	HeightVersion      int               // Bump to rebuild cached heights when RowHeightAt values change
+	Overscan           int               // Extra rows rendered outside viewport in variable-height mode (default 2)
 	Selected           int
 	SortKey            string
 	SortDesc           bool
@@ -1483,6 +1498,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 	setScrollX := func(v int) { setScrollXFn(func(int) int { return v }) }
 	setActiveColIdx := func(v int) { setActiveColIdxFn(func(int) int { return v }) }
 	prevSelRef := matrix.UseRef(c, p.Selected)
+	mountRevealedRef := matrix.UseRef(c, false) // the selection the table mounted with has been revealed
 
 	measuredSize, setMeasuredSize := matrix.UseState(c, term.Rect{})
 	measuredRef := matrix.UseRef(c, term.Rect{})
@@ -1498,7 +1514,11 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 	localOrder, setLocalOrder := matrix.UseState(c, []string(nil))
 	resizeDrag, setResizeDrag := matrix.UseState(c, colResizeDrag{})
 	reorderDrag, setReorderDrag := matrix.UseState(c, colReorderDrag{})
-	editSt, setEditSt := matrix.UseState(c, cellEditState{})
+	editSt, setEditStFn := matrix.UseStateFunc(c, cellEditState{})
+	// liveEdit is the edit as the handlers have left it, readable at once: several of them can
+	// run before the next render (two keys in one read, a key and the Enter that commits it),
+	// and each has to build on what the one before it did, not on the state of the last render.
+	liveEdit := matrix.UseRef(c, cellEditState{})
 	headerRectsRef := matrix.UseRef(c, map[string]term.Rect{})
 	lastClickRef := matrix.UseRef(c, lastCellClick{})
 	clockNow := runtimeNow(c) // double-click timing
@@ -1630,52 +1650,76 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 		scrollVisible = viewH
 		scrollTotal = totalH
 	}
+	// Column widths depend on the width left beside the vertical scrollbar; the horizontal
+	// scrollbar the columns may need takes a row, and with one row less the rows may no longer
+	// fit - which brings in the vertical scrollbar after all, and makes the columns narrower.
+	// So the columns are resolved for a given availTableW, and resolved again if the vertical
+	// scrollbar turns out to be needed only because of the horizontal one.
 	hasVScroll := scrollTotal > scrollVisible
-	availTableW := viewW
-	if hasVScroll {
-		availTableW = max(1, availTableW-1)
-	}
-
-	resolvedW := make(map[string]int, len(displayCols))
-	hasFixedWidthOverride := func(col Column) (int, bool) {
-		if p.ColumnWidths != nil {
-			if w, ok := p.ColumnWidths[col.Key]; ok && w > 0 {
+	var availTableW int
+	var resolvedW map[string]int
+	var leftPinnedW, midTotalW, rightPinnedW, pinSepW, midViewportW, maxScrollX int
+	// flexGrow is, for each flexible column, the flex-grow its cells are laid out with where
+	// the layout engine rather than resolvedW sizes them: its weight, scaled so that the
+	// weights of all flexible columns add up to their number. (Flexbox hands out only part of
+	// the free space when the factors sum to less than one; the columns of a table always
+	// share all of it.)
+	flexGrow := make(map[string]float64, len(displayCols))
+	resolveColumns := func() {
+		availTableW = viewW
+		if hasVScroll {
+			availTableW = max(1, availTableW-1)
+		}
+		resolvedW = make(map[string]int, len(displayCols))
+		fixedWidth := func(col Column) (int, bool) {
+			if p.ColumnWidths != nil {
+				if w, ok := p.ColumnWidths[col.Key]; ok && w > 0 {
+					return w, true
+				}
+			}
+			if w, ok := localWidths[col.Key]; ok && w > 0 {
 				return w, true
 			}
-		}
-		if w, ok := localWidths[col.Key]; ok && w > 0 {
-			return w, true
-		}
-		if !col.Width.IsAuto() {
-			if w, ok := col.Width.Resolve(availTableW); ok && w > 0 {
-				return w, true
+			if !col.Width.IsAuto() {
+				if w, ok := col.Width.Resolve(availTableW); ok && w > 0 {
+					return w, true
+				}
 			}
+			return 0, false
 		}
-		return 0, false
-	}
+		flexOf := func(col Column) float64 {
+			if col.FlexGrow <= 0 {
+				return 1
+			}
+			return col.FlexGrow
+		}
 
-	fixedSum := 0
-	flexSum := 0.0
-	for _, col := range displayCols {
-		if w, ok := hasFixedWidthOverride(col); ok {
-			resolvedW[col.Key] = w
-			fixedSum += w
-		} else {
-			g := col.FlexGrow
-			if g <= 0 {
-				g = 1
+		fixedSum := 0
+		flexSum, flexCount := 0.0, 0
+		for _, col := range displayCols {
+			if w, ok := fixedWidth(col); ok {
+				resolvedW[col.Key] = w
+				fixedSum += w
+			} else {
+				flexSum += flexOf(col)
+				flexCount++
 			}
-			flexSum += g
 		}
-	}
-	remW := max(0, availTableW-fixedSum)
-	for _, col := range displayCols {
-		if _, ok := resolvedW[col.Key]; !ok {
-			g := col.FlexGrow
-			if g <= 0 {
-				g = 1
+		clear(flexGrow)
+		for _, col := range displayCols {
+			if _, ok := resolvedW[col.Key]; !ok {
+				flexGrow[col.Key] = flexOf(col) / flexSum * float64(flexCount)
 			}
-			w := int(math.Floor(float64(remW) * g / max(1.0, flexSum)))
+		}
+		remW := max(0, availTableW-fixedSum)
+		for _, col := range displayCols {
+			if _, ok := resolvedW[col.Key]; ok {
+				continue
+			}
+			// FlexGrow values are weights: each flexible column gets its share of the width
+			// that is left, whatever the weights add up to (two columns of 0.5 fill it like
+			// two columns of 1 do). flexSum is positive: every weight is.
+			w := int(math.Floor(float64(remW) * flexOf(col) / flexSum))
 			minW := col.MinWidth
 			if minW <= 0 {
 				minW = max(6, term.StringWidth(col.Title)+4)
@@ -1685,33 +1729,28 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 			}
 			resolvedW[col.Key] = w
 		}
-	}
 
-	leftPinnedW, midTotalW, rightPinnedW := 0, 0, 0
-	for _, col := range leftCols {
-		leftPinnedW += resolvedW[col.Key]
+		leftPinnedW, midTotalW, rightPinnedW = 0, 0, 0
+		for _, col := range leftCols {
+			leftPinnedW += resolvedW[col.Key]
+		}
+		for _, col := range midCols {
+			midTotalW += resolvedW[col.Key]
+		}
+		for _, col := range rightCols {
+			rightPinnedW += resolvedW[col.Key]
+		}
+		pinSepW = 0
+		if len(leftCols) > 0 {
+			pinSepW++
+		}
+		if len(rightCols) > 0 {
+			pinSepW++
+		}
+		midViewportW = max(1, availTableW-leftPinnedW-rightPinnedW-pinSepW)
+		maxScrollX = max(0, midTotalW-midViewportW)
 	}
-	for _, col := range midCols {
-		midTotalW += resolvedW[col.Key]
-	}
-	for _, col := range rightCols {
-		rightPinnedW += resolvedW[col.Key]
-	}
-	pinSepW := 0
-	if len(leftCols) > 0 {
-		pinSepW++
-	}
-	if len(rightCols) > 0 {
-		pinSepW++
-	}
-	midViewportW := max(1, availTableW-leftPinnedW-rightPinnedW-pinSepW)
-	maxScrollX := max(0, midTotalW-midViewportW)
-	if scrollX > maxScrollX {
-		scrollX = maxScrollX
-	}
-	if scrollX < 0 {
-		scrollX = 0
-	}
+	resolveColumns()
 
 	// Adjust vertical scroll viewport height if horizontal indicator bar is shown.
 	showHBar := maxScrollX > 0
@@ -1725,9 +1764,23 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 			maxScroll = max(0, htree.totalHeight()-viewH)
 			scrollVisible = viewH
 		}
+		if !hasVScroll && scrollTotal > scrollVisible {
+			// The rows fitted until the horizontal bar took its row. The vertical scrollbar
+			// takes a column in turn; that leaves the columns no less in need of the
+			// horizontal bar (the viewport shrinks by the full column, the columns by at most
+			// as much), so this settles it.
+			hasVScroll = true
+			resolveColumns()
+		}
 		if nextKeyed != nil && autoMeasured && p.RowCount > 0 && nextReveal >= 0 {
 			scrollPos = revealOffset(htree, nextReveal, scrollPos, viewH)
 		}
+	}
+	if scrollX > maxScrollX {
+		scrollX = maxScrollX
+	}
+	if scrollX < 0 {
+		scrollX = 0
 	}
 
 	if scrollPos > maxScroll {
@@ -1801,8 +1854,16 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 		return revealOffset(htree, row, cur, viewH)
 	}
 
+	// A selection that changes is scrolled into view, and so is the one the table mounts with,
+	// once: when the viewport has been measured, which the first render does not know the
+	// height of.
+	measured := measuredSize.H > 0
 	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
-		if p.Selected == prevSelRef.Current {
+		mountReveal := measured && !mountRevealedRef.Current
+		if measured {
+			mountRevealedRef.Current = true
+		}
+		if p.Selected == prevSelRef.Current && !mountReveal {
 			return nil
 		}
 		prevSelRef.Current = p.Selected
@@ -1817,7 +1878,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 			setScrollPosFn(func(int) int { return nextScroll - shift })
 		}
 		return nil
-	}, p.Selected, viewH, isVariable)
+	}, p.Selected, viewH, isVariable, measured)
 
 	scrollYBy := func(delta int) {
 		revealRef.Current = -1
@@ -1892,9 +1953,17 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 	if editStale {
 		editSt = cellEditState{}
 	}
+	liveEdit.Current = editSt
+	// applyEdit changes the edit in progress: at once in liveEdit, and as a functional state
+	// update, so that every change is applied to the one before it in the order they were made.
+	applyEdit := func(fn func(cellEditState) cellEditState) {
+		liveEdit.Current = fn(liveEdit.Current)
+		setEditStFn(fn)
+	}
+	endEdit := func(cellEditState) cellEditState { return cellEditState{} }
 	matrix.UseLayoutEffect(c, func() matrix.Cleanup {
 		if editStale {
-			setEditSt(cellEditState{})
+			setEditStFn(endEdit)
 		}
 		return nil
 	}, editStale)
@@ -1907,35 +1976,44 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 		if p.CellValue != nil {
 			initial, _, _ = p.CellValue(row, col.Key)
 		}
+		// The field edits one line of text. A value with line breaks, tabs or other control
+		// characters in it is edited as the single line it is shown as - what typing and
+		// pasting into the field are held to as well.
+		initial = sanitizeSingleLine(initial)
 		key := ""
 		if nextKeyed != nil {
 			key = p.RowKey(row)
 			keep.Current.editRow = row
 		}
-		setEditSt(cellEditState{
+		started := cellEditState{
 			active: true,
 			row:    row,
 			key:    key,
 			colKey: col.Key,
 			value:  initial,
 			cursor: len(initial),
-		})
+		}
+		applyEdit(func(cellEditState) cellEditState { return started })
 	}
 
 	commitEdit := func() {
-		if !editSt.active {
+		e := liveEdit.Current
+		if !e.active {
 			return
 		}
-		r, k, val := editRow, editSt.colKey, editSt.value
-		setEditSt(cellEditState{})
+		r := editRow
+		if !editSt.active || editSt.key != e.key || editSt.colKey != e.colKey {
+			r = e.row // started since the last render: its row has not been followed anywhere yet
+		}
+		applyEdit(endEdit)
 		if p.OnCellEdit != nil {
-			p.OnCellEdit(r, k, val)
+			p.OnCellEdit(r, e.colKey, e.value)
 		}
 	}
 
 	cancelEdit := func() {
-		if editSt.active {
-			setEditSt(cellEditState{})
+		if liveEdit.Current.active {
+			applyEdit(endEdit)
 		}
 	}
 
@@ -2014,7 +2092,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 				return style.Cells(w), 0, true
 			}
 		}
-		return col.Width, col.FlexGrow, !col.Width.IsAuto()
+		return col.Width, flexGrow[col.Key], !col.Width.IsAuto()
 	}
 
 	// Build header cell helper.
@@ -2057,7 +2135,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 			maxW := col.MaxWidth
 			gripNode = matrix.Box(
 				matrix.HostProps{
-					TestID: "col-resize-" + col.Key,
+					TestID: subTestID(p.TestID, "col-resize-"+col.Key),
 					Style:  style.Style{Width: style.Cells(1), Height: style.Cells(1), NoShrink: true},
 					Handlers: matrix.EventHandlers{
 						OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
@@ -2119,7 +2197,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 
 		return matrix.Box(
 			matrix.HostProps{
-				TestID: "col-hdr-" + col.Key,
+				TestID: subTestID(p.TestID, "col-hdr-"+col.Key),
 				Style:  cellStyle,
 				OnLayout: func(r term.Rect) {
 					headerRectsRef.Current[colCopy.Key] = r
@@ -2348,7 +2426,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 				}
 				return matrix.Box(
 					matrix.HostProps{
-						TestID: fmt.Sprintf("cell-edit-%d-%s", rowIdx, col.Key),
+						TestID: subTestID(p.TestID, fmt.Sprintf("cell-edit-%d-%s", rowIdx, col.Key)),
 						Style:  cs,
 						Cursor: matrix.CursorRequest{
 							Active: true,
@@ -2483,7 +2561,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 			Visible:  scrollVisible,
 			Total:    scrollTotal,
 			Focused:  focus.Focused,
-			TestID:   "table-scrollbar",
+			TestID:   subTestID(p.TestID, "table-scrollbar"),
 			OnScroll: setScrollPos,
 		})
 	}
@@ -2510,7 +2588,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 				buf.SetCell(r.X+x, r.Y, term.Cell{Rune: ch, Width: 1, FG: fg})
 			}
 		}, matrix.HostProps{
-			TestID: "table-hscrollbar",
+			TestID: subTestID(p.TestID, "table-hscrollbar"),
 			Style:  style.Style{Height: style.Cells(1), NoShrink: true},
 			Handlers: matrix.EventHandlers{
 				OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
@@ -2526,21 +2604,39 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 	}
 
 	handleTableKey := func(ev *matrix.SyntheticKeyEvent) {
-		if editSt.active {
-			segs := segmentClusters(editSt.value)
-			cur := segs.boundaryAtOrAfter(editSt.cursor)
-			// edit replaces clusters [from, to) with ins and puts the caret after ins.
-			edit := func(from, to int, ins string) {
-				e := editSt
-				a, b := segs.off[from], segs.off[to]
-				e.value = editSt.value[:a] + ins + editSt.value[b:]
-				e.cursor = a + len(ins)
-				setEditSt(e)
+		if liveEdit.Current.active {
+			// Every key is a function of the edit as the key before it left it (see applyEdit):
+			// the caret position and the clusters around it are worked out from that edit, not
+			// from the one this render was made of.
+			change := func(fn func(e cellEditState, segs lineClusters, cur int) cellEditState) {
+				applyEdit(func(e cellEditState) cellEditState {
+					if !e.active {
+						return e
+					}
+					segs := segmentClusters(e.value)
+					return fn(e, segs, segs.boundaryAtOrAfter(e.cursor))
+				})
 			}
-			moveTo := func(i int) {
-				e := editSt
-				e.cursor = segs.off[i]
-				setEditSt(e)
+			// replace puts ins in place of the clusters [cur+from, cur+to) and the caret after it.
+			replace := func(from, to int, ins string) {
+				change(func(e cellEditState, segs lineClusters, cur int) cellEditState {
+					lo, hi := cur+from, cur+to
+					if lo < 0 || hi > segs.count() {
+						return e
+					}
+					a, b := segs.off[lo], segs.off[hi]
+					e.value = e.value[:a] + ins + e.value[b:]
+					e.cursor = a + len(ins)
+					return e
+				})
+			}
+			move := func(delta int) {
+				change(func(e cellEditState, segs lineClusters, cur int) cellEditState {
+					if to := cur + delta; to >= 0 && to <= segs.count() {
+						e.cursor = segs.off[to]
+					}
+					return e
+				})
 			}
 			switch {
 			case ev.Key == term.KeyEscape:
@@ -2551,39 +2647,31 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 				commitEdit()
 			case ev.Key == term.KeyLeft:
 				ev.StopPropagation()
-				if cur > 0 {
-					moveTo(cur - 1)
-				}
+				move(-1)
 			case ev.Key == term.KeyRight:
 				ev.StopPropagation()
-				if cur < segs.count() {
-					moveTo(cur + 1)
-				}
+				move(1)
 			case ev.Key == term.KeyBackspace:
 				ev.StopPropagation()
-				if cur > 0 {
-					edit(cur-1, cur, "")
-				}
+				replace(-1, 0, "")
 			case ev.Key == term.KeyDelete:
 				ev.StopPropagation()
-				if cur < segs.count() {
-					edit(cur, cur+1, "")
-				}
+				replace(0, 1, "")
 			case ev.Key == term.KeySpace && ev.Mod == term.ModNone:
 				ev.StopPropagation()
-				edit(cur, cur, " ")
+				replace(0, 0, " ")
 			case ev.Key == term.KeyRune && !ev.Mod.Has(term.ModCtrl) && !ev.Mod.Has(term.ModAlt):
 				ev.StopPropagation()
-				edit(cur, cur, sanitizeSingleLine(string(ev.Rune)))
+				replace(0, 0, sanitizeSingleLine(string(ev.Rune)))
 			}
 			return
 		}
 
 		switch {
-		case ev.Key == term.KeyUp || (ev.Key == term.KeyRune && ev.Rune == 'k'):
+		case ev.Key == term.KeyUp || letterKey(ev, 'k'):
 			ev.StopPropagation()
 			moveSel(p.Selected - 1)
-		case ev.Key == term.KeyDown || (ev.Key == term.KeyRune && ev.Rune == 'j'):
+		case ev.Key == term.KeyDown || letterKey(ev, 'j'):
 			ev.StopPropagation()
 			moveSel(p.Selected + 1)
 		case ev.Key == term.KeyLeft:
@@ -2607,7 +2695,7 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 		case ev.Key == term.KeyHome:
 			ev.StopPropagation()
 			moveSel(0)
-		case ev.Key == term.KeyEnd || (ev.Key == term.KeyRune && ev.Rune == 'G'):
+		case ev.Key == term.KeyEnd || letterKey(ev, 'G'):
 			ev.StopPropagation()
 			moveSel(p.RowCount - 1)
 		case ev.Key == term.KeyF2:
@@ -2647,16 +2735,20 @@ func virtualTableComponent(c *matrix.Ctx, p VirtualTableProps) matrix.Node {
 			Handlers: matrix.EventHandlers{
 				OnKeyDown: handleTableKey,
 				OnPaste: func(ev term.PasteEvent) {
-					if !editSt.active {
+					if !liveEdit.Current.active {
 						return
 					}
-					e := editSt
-					segs := segmentClusters(e.value)
-					at := segs.off[segs.boundaryAtOrAfter(e.cursor)]
 					ins := sanitizeSingleLine(ev.Text)
-					e.value = e.value[:at] + ins + e.value[at:]
-					e.cursor = at + len(ins)
-					setEditSt(e)
+					applyEdit(func(e cellEditState) cellEditState {
+						if !e.active {
+							return e
+						}
+						segs := segmentClusters(e.value)
+						at := segs.off[segs.boundaryAtOrAfter(e.cursor)]
+						e.value = e.value[:at] + ins + e.value[at:]
+						e.cursor = at + len(ins)
+						return e
+					})
 				},
 				OnWheel: func(ev *matrix.SyntheticMouseEvent) {
 					ev.StopPropagation()
@@ -2703,6 +2795,7 @@ type ScrollbarProps struct {
 	Focused  bool
 	Step     int // Lines stepped per ▲/▼ arrow click (default 1)
 	TestID   string
+	Style    style.Style // laid over the scrollbar's own style; it stays one column wide
 	OnScroll func(nextOffset int)
 }
 
@@ -2862,7 +2955,7 @@ func scrollbarComponent(c *matrix.Ctx, p ScrollbarProps) matrix.Node {
 	}, matrix.HostProps{
 		TestID:   p.TestID,
 		OnLayout: onMeasure,
-		Style:    style.Style{Width: style.Cells(1), NoShrink: true},
+		Style:    style.Style{NoShrink: true}.Merge(p.Style).Merge(style.Style{Width: style.Cells(1)}),
 		Handlers: matrix.EventHandlers{
 			OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
 				if ev.Button != term.MouseLeft {

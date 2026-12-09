@@ -206,7 +206,7 @@ var Nord = Theme{
 var MatrixNeon = Theme{
 	Name:            "Matrix Neon",
 	IsDark:          true,
-	BorderPreset:    BorderSharpOrRounded(),
+	BorderPreset:    BorderRounded,
 	Canvas:          Hex("#070b0a"),
 	Surface:         Hex("#0c1311"),
 	SurfaceElevated: Hex("#121e1b"),
@@ -240,7 +240,9 @@ var MatrixNeon = Theme{
 	GradientEnd:     Hex("#00d9f5"),
 }
 
-// BorderSharpOrRounded returns BorderRounded for crisp MatrixNeon visuals.
+// BorderSharpOrRounded returns BorderRounded.
+//
+// Deprecated: it never chose between anything; use BorderRounded.
 func BorderSharpOrRounded() BorderKind { return BorderRounded }
 
 // GitHubLight is a clean, high-contrast light theme for bright terminals.

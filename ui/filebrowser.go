@@ -226,9 +226,21 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 				ev.StopPropagation()
 				f := false
 				toggleDir(cur.entry.Path, &f)
-			} else if parent := filepath.Dir(cur.entry.Path); parent != cur.entry.Path && strings.HasPrefix(parent, curRoot) && parent != curRoot {
-				ev.StopPropagation()
-				setLocalSel(parent)
+			} else if parent := filepath.Dir(cur.entry.Path); parent != cur.entry.Path && parent != curRoot {
+				// Up to the directory the entry is in: its row is above, one level out. The
+				// move is a selection like any other - reported through OnSelect, which is
+				// the only thing that moves a controlled SelectedPath. (No such row - the
+				// filter hides the directory - and there is nowhere to move to.)
+				for i := selectedIdx - 1; i >= 0; i-- {
+					if r := rows[i]; !r.loading && r.entry.Path == parent {
+						ev.StopPropagation()
+						setLocalSel(parent)
+						if p.OnSelect != nil {
+							p.OnSelect(r.entry)
+						}
+						break
+					}
+				}
 			}
 		}
 	})
@@ -241,7 +253,7 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 		if canGoUp {
 			upBtn = matrix.Box(
 				matrix.HostProps{
-					TestID: p.TestID + "-up",
+					TestID: subTestID(p.TestID, "up"),
 					Style:  style.Style{Padding: style.PadXY(1, 0), BG: th.SurfaceHover, NoShrink: true},
 					Handlers: matrix.EventHandlers{
 						OnClick: func(ev *matrix.SyntheticMouseEvent) {
@@ -298,7 +310,7 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 				Placeholder: "Filter files...",
 				Prefix:      "/",
 				FocusID:     filterFocusID,
-				TestID:      p.TestID + "-filter",
+				TestID:      subTestID(p.TestID, "filter"),
 				OnChange:    setFilterQuery,
 				OnSubmit:    func(string) { focusList() },
 				Style:       style.Style{Height: style.Cells(3)},

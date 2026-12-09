@@ -70,7 +70,7 @@ type dragOrbit struct {
 	lastY  int
 }
 
-// Renders a real-time 3D software engine into a 2x4 sub-cell Braille Canvas
+// App renders a real-time 3D software engine into a 2x4 sub-cell Braille Canvas.
 func App(c *matrix.Ctx) matrix.Node {
 	th := matrix.UseTheme(c)
 	app := matrix.UseApp(c)

@@ -15,7 +15,10 @@ type LoadingMatrixProps struct {
 	Color    ColorRole
 	Label    string
 	TestID   string
-	Style    style.Style
+	// Style applies to the loader's outer column (size, margin, position, alignment within
+	// its parent, ...). The column always centres the grid over the label and does not
+	// shrink; a zero Gap is the default gap of one row, and an unset AlignSelf is start.
+	Style style.Style
 }
 
 // LoadingMatrix renders Neo's signature 3×3 block wave loader (derived from
@@ -59,16 +62,22 @@ func loadingMatrixComponent(c *matrix.Ctx, p LoadingMatrixProps) matrix.Node {
 	if p.Label != "" {
 		labelNode = matrix.Text(p.Label, style.Style{FG: pal.FGSecondary.ToStyleColor(), TextWrap: style.WrapNone, NoShrink: true})
 	}
+	// The caller's style is the base of the outer column, as a group bar's is: the column's
+	// own layout (grid centred over the label, no shrinking) wins, its defaults fill the rest.
+	st := p.Style
+	if st.Gap == 0 {
+		st.Gap = 1
+	}
+	st.AlignItems = style.AlignCenter
+	if !st.HasAlignSelf {
+		st.AlignSelf = style.AlignStart
+		st.HasAlignSelf = true
+	}
+	st.NoShrink = true
 	return matrix.Col(
 		matrix.HostProps{
 			TestID: p.TestID,
-			Style: style.Style{
-				Gap:          1,
-				AlignItems:   style.AlignCenter,
-				AlignSelf:    style.AlignStart,
-				HasAlignSelf: true,
-				NoShrink:     true,
-			},
+			Style:  st,
 		},
 		gridCanvas,
 		labelNode,

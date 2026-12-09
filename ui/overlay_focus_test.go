@@ -222,11 +222,11 @@ func TestEscapeClosesInnermostOverlayFirst(t *testing.T) {
 	if !h.ClickTestID("sel") {
 		t.Fatal("select not found")
 	}
-	if h.FindByTestID("select-popup") == nil {
+	if h.FindByTestID("sel-select-popup") == nil {
 		t.Fatalf("select popup did not open:\n%s", h.ScreenText())
 	}
 	h.Press(term.KeyEscape)
-	if h.FindByTestID("select-popup") != nil {
+	if h.FindByTestID("sel-select-popup") != nil {
 		t.Fatalf("select popup still open after Escape")
 	}
 	if closed != 0 || !h.Contains("Settings") {

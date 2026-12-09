@@ -54,6 +54,10 @@ type SyntaxNode interface {
 }
 
 // SyntaxTree represents a parsed concrete syntax tree supporting incremental edits.
+//
+// A tree may also have a Copy() SyntaxTree method returning an independent copy, as
+// Tree-sitter's ts_tree_copy does; [TreeSitterHighlighter] uses it to keep reparsing
+// incrementally after [TreeSitterHighlighter.Tree] has handed the tree out.
 type SyntaxTree interface {
 	RootNode() SyntaxNode
 	Edit(edit InputEdit)
@@ -92,9 +96,12 @@ type TreeSitterHighlighter struct {
 	cachedVersion uint64
 	cachedSrc     []byte
 	cachedTree    SyntaxTree
-	cachedLines   []cachedLine
-	lineStarts    []int
-	chunkDone     []bool
+	// treeShared records that Tree has handed cachedTree to a caller, after which
+	// PrepareDocument must not edit it in place.
+	treeShared  bool
+	cachedLines []cachedLine
+	lineStarts  []int
+	chunkDone   []bool
 }
 
 // NewTreeSitterHighlighter constructs a [TreeSitterHighlighter] for lang.
@@ -152,13 +159,27 @@ func (h *TreeSitterHighlighter) Query() *Query {
 	return h.query
 }
 
-// Tree returns the most recently parsed [SyntaxTree] cached by [TreeSitterHighlighter.PrepareDocument].
+// Tree returns the most recently parsed [SyntaxTree] cached by [TreeSitterHighlighter.PrepareDocument],
+// waiting for a parse in progress to finish first.
+//
+// The returned tree is shared with the highlighter, which keeps reading it to highlight
+// lines, so callers must treat it as read-only. In return the highlighter never edits it
+// again: the next incremental reparse edits a copy when the tree has a Copy() SyntaxTree
+// method (as Tree-sitter's ts_tree_copy provides) and otherwise parses from scratch, so the
+// tree stays valid for the source it was parsed from and may be read on any goroutine.
 func (h *TreeSitterHighlighter) Tree() SyntaxTree {
 	if h == nil {
 		return nil
 	}
+	// PrepareDocument edits the cached tree in place under parseMu alone before replacing it;
+	// without parseMu this could hand out a tree that is being edited at that moment.
+	h.parseMu.Lock()
+	defer h.parseMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.cachedTree != nil {
+		h.treeShared = true
+	}
 	return h.cachedTree
 }
 
@@ -182,6 +203,7 @@ func (h *TreeSitterHighlighter) PrepareDocument(doc *editor.Document) {
 		h.cachedVersion = 0
 		h.cachedSrc = nil
 		h.cachedTree = nil
+		h.treeShared = false
 		h.cachedLines = nil
 		h.lineStarts = nil
 		h.chunkDone = nil
@@ -203,11 +225,26 @@ func (h *TreeSitterHighlighter) PrepareDocument(doc *editor.Document) {
 	invGen := h.invalidateGen
 	var oldTree SyntaxTree
 	var oldSrc []byte
+	shared := false
 	if _, scratch := h.parser.(scratchParser); !scratch && h.cachedValid && h.cachedDoc == doc && h.cachedTree != nil {
 		oldTree = h.cachedTree
 		oldSrc = h.cachedSrc
+		shared = h.treeShared
 	}
 	h.mu.Unlock()
+
+	if shared {
+		// Tree has handed this tree to a caller who may still be reading it, possibly on
+		// another goroutine: editing it in place would race with those reads and move its
+		// nodes away from the source they were parsed from. Reuse a copy if the tree can
+		// make one; otherwise give up incremental reuse for this parse. Holding parseMu
+		// means nothing else edits the tree while it is copied.
+		if c, ok := oldTree.(treeCopier); ok {
+			oldTree = c.Copy()
+		} else {
+			oldTree = nil
+		}
+	}
 
 	text := doc.Text()
 	for {
@@ -247,6 +284,7 @@ func (h *TreeSitterHighlighter) PrepareDocument(doc *editor.Document) {
 		h.cachedVersion = ver
 		h.cachedSrc = src
 		h.cachedTree = tree
+		h.treeShared = false
 		h.cachedLines = lines
 		h.lineStarts = starts
 		h.chunkDone = chunks
@@ -258,6 +296,12 @@ func (h *TreeSitterHighlighter) PrepareDocument(doc *editor.Document) {
 // parsers) that always parse from scratch, so diffing the source and editing
 // the previous tree before each parse would be wasted work.
 type scratchParser interface{ ignoresOldTree() }
+
+// treeCopier is implemented by trees that can make an independent copy of
+// themselves (Tree-sitter's ts_tree_copy is cheap: it shares the immutable
+// subtrees), letting PrepareDocument keep reparsing incrementally after
+// [TreeSitterHighlighter.Tree] has handed the cached tree out.
+type treeCopier interface{ Copy() SyntaxTree }
 
 // tsChunkLines is the number of lines highlighted together on demand.
 const tsChunkLines = 64
@@ -319,12 +363,17 @@ func (h *TreeSitterHighlighter) HighlightLine(lineIdx int, lineText string) []ed
 		h.mu.Unlock()
 	}
 
-	p := h.lang.NewParser()
-	if p == nil {
+	// Reuse the highlighter's parser rather than asking the Language for a new
+	// one per line: for a Tree-sitter binding that is a parser allocation and
+	// language setup for every uncached line rendered. A parser instance must
+	// not run two parses at once (Tree-sitter's must not), so the parse holds
+	// parseMu like every other use of h.parser. The resulting tree is this
+	// call's own, so the query runs after the lock is released.
+	if h.parser == nil {
 		return nil
 	}
 	src := []byte(lineText)
-	tree, err := p.Parse(src, nil)
+	tree, err := h.parseStandalone(src)
 	if err != nil || tree == nil {
 		return nil
 	}
@@ -333,6 +382,15 @@ func (h *TreeSitterHighlighter) HighlightLine(lineIdx int, lineText string) []ed
 		return nil
 	}
 	return lines[0].spans
+}
+
+// parseStandalone parses src from scratch with h.parser under parseMu. The
+// unlock is deferred so a parser that panics cannot leave parseMu held for
+// every later call should the panic be recovered further up.
+func (h *TreeSitterHighlighter) parseStandalone(src []byte) (SyntaxTree, error) {
+	h.parseMu.Lock()
+	defer h.parseMu.Unlock()
+	return h.parser.Parse(src, nil)
 }
 
 // fillChunk computes and caches the spans of every line in chunk c. Callers

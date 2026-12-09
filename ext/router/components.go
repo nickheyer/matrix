@@ -99,8 +99,12 @@ func linkComponent(c *matrix.Ctx, p LinkProps) matrix.Node {
 	}
 	boxStyle.NoShrink = true
 
-	textFG := fg
-	textAttrs := attrs
+	// The label is drawn in the color and with the attributes the caller's Style asks for,
+	// like the box around it: a Style.FG replaces the color the link's state would give it,
+	// and Style.Attrs are added to what the state says (bold while active, underlined while
+	// focused, dim while disabled). ActiveStyle, for the active link, has the last word.
+	textFG := boxStyle.FG
+	textAttrs := attrs | p.Style.Attrs
 	if active && p.ActiveStyle != nil {
 		if p.ActiveStyle.BG != style.NoColor {
 			boxStyle.BG = p.ActiveStyle.BG
@@ -446,9 +450,14 @@ func tabRouterComponent(c *matrix.Ctx, p TabRouterProps) matrix.Node {
 		base = loc.Path
 	}
 
+	// The active tab is the most specific of the tabs that match the location: an exact path
+	// before a prefix, a longer path before a shorter one, and - between tabs for the same
+	// path - the one that names more of the location's query parameters ("/list?filter=open"
+	// before "/list" when the filter is on).
 	activeID := ""
 	bestLen := -1
 	bestExact := false
+	bestQuery := -1
 
 	uiItems := make([]ui.TabItem, len(p.Tabs))
 	for i, tab := range p.Tabs {
@@ -463,10 +472,14 @@ func tabRouterComponent(c *matrix.Ctx, p TabRouterProps) matrix.Node {
 		}
 		exact := normalizePath(loc.Path) == normalizePath(target.Path)
 		tLen := len(normalizePath(target.Path))
-		if bestLen < 0 || (exact && !bestExact) || (exact == bestExact && tLen > bestLen) {
+		tQuery := target.Query.Len()
+		if bestLen < 0 || (exact && !bestExact) ||
+			(exact == bestExact && tLen > bestLen) ||
+			(exact == bestExact && tLen == bestLen && tQuery > bestQuery) {
 			activeID = tab.To
 			bestLen = tLen
 			bestExact = exact
+			bestQuery = tQuery
 		}
 	}
 

@@ -125,6 +125,13 @@ type stateUpdate struct {
 	action func(prev any) any
 	// seq is the update's dispatch number (Reconciler.updateSeq).
 	seq uint64
+	// eager is the result dispatch already computed for this update (hasEager), valid while
+	// the update is applied to the state it was computed against: it was queued first, onto
+	// the committed state, and stays first until a commit removes it. eagerReducer is the
+	// identity of the queue's reducer at that time; the result of another reducer is not reused.
+	eager        any
+	hasEager     bool
+	eagerReducer unsafe.Pointer
 }
 
 // appliesTo reports whether a render applies u: its lane is being rendered, it is a replay
@@ -145,8 +152,11 @@ type updateQueue struct {
 	// lastRenderedState is the state the most recent render arrived at. While pending is empty
 	// it is the committed state, which is what makes the dispatch-time no-op check sound.
 	lastRenderedState any
-	fiber             *Fiber
-	reconciler        *Reconciler
+	// gen changes whenever pending or lastRenderedState does, so dispatch can tell that
+	// nothing happened to the queue while it had the lock released.
+	gen        uint64
+	fiber      *Fiber
+	reconciler *Reconciler
 	// dead is set once the owning component unmounted: later dispatches are inert.
 	dead bool
 
@@ -167,28 +177,44 @@ type updateQueue struct {
 // dispatch queues an update and schedules the owning fiber. When nothing else is queued and the
 // update provably leaves the state identical, nothing is scheduled at all: no render, no commit,
 // no frame.
+//
+// The updater is evaluated for that check with the queue unlocked (it is user code and may
+// dispatch itself), so the check is only trusted if the queue is found exactly as it was left:
+// an update another goroutine queued meanwhile, or a render that moved the state on, means the
+// updater would be applied to something else than it was evaluated against. An evaluation that
+// does hold is kept with the update, and the render that applies it does not run the updater
+// (or reducer) a second time.
 func (q *updateQueue) dispatch(action func(prev any) any) {
 	q.mu.Lock()
 	if q.dead {
 		q.mu.Unlock()
 		return
 	}
+	u := stateUpdate{action: action}
 	if len(q.pending) == 0 {
-		base := q.lastRenderedState
+		base, gen, reducer := q.lastRenderedState, q.gen, funcIdentity(q.reducer)
 		q.mu.Unlock()
-		if next, ok := tryUpdate(action, base); ok && identicalState(base, next) {
-			return
-		}
+		next, ok := tryUpdate(action, base)
 		q.mu.Lock()
 		if q.dead {
 			q.mu.Unlock()
 			return
 		}
+		if ok && q.gen == gen && len(q.pending) == 0 {
+			if identicalState(base, next) {
+				q.mu.Unlock()
+				return
+			}
+			u.eager, u.hasEager, u.eagerReducer = next, true, reducer
+		}
 	}
 	rec := q.reconciler
-	lane := rec.RequestUpdateLane()
-	q.pending = append(q.pending, stateUpdate{lane: lane, action: action, seq: rec.updateSeq.Add(1)})
+	u.lane = rec.RequestUpdateLane()
+	u.seq = rec.updateSeq.Add(1)
+	q.pending = append(q.pending, u)
+	q.gen++
 	f := q.fiber
+	lane := u.lane
 	q.mu.Unlock()
 
 	if f != nil {
@@ -230,6 +256,7 @@ func (q *updateQueue) commitProcessed() {
 	out = append(out, q.pending[n:]...)
 	clear(q.pending[len(out):])
 	q.pending = out
+	q.gen++
 	q.processedN = 0
 	q.mu.Unlock()
 }
@@ -241,6 +268,7 @@ func (q *updateQueue) kill() {
 	q.fiber = nil
 	clear(q.pending)
 	q.pending = nil
+	q.gen++
 	q.mu.Unlock()
 }
 
@@ -257,6 +285,7 @@ func (c *Ctx) processQueue(hk *hook) {
 		return
 	}
 	rec.updateScratch = append(rec.updateScratch[:0], q.pending...)
+	reducer := funcIdentity(q.reducer)
 	q.mu.Unlock()
 
 	// Inside hidden content being caught up the subtree is visited with AllLanes, but only the
@@ -279,7 +308,13 @@ func (c *Ctx) processQueue(hk *hook) {
 			skippedLanes = MergeLanes(skippedLanes, u.lane)
 			continue
 		}
-		state = u.action(state)
+		if i == 0 && u.hasEager && u.eagerReducer == reducer {
+			// Queued first onto the committed state, which is this hook's base state until a
+			// commit removes the update: dispatch already computed exactly this step.
+			state = u.eager
+		} else {
+			state = u.action(state)
+		}
 	}
 	clear(rec.updateScratch)
 	if !skippedAny {
@@ -294,6 +329,7 @@ func (c *Ctx) processQueue(hk *hook) {
 
 	q.mu.Lock()
 	q.lastRenderedState = state
+	q.gen++
 	q.mu.Unlock()
 	q.processedN = n
 	q.processedLanes = lanes
@@ -379,7 +415,7 @@ func (c *Ctx) nextHook() (*hook, bool) {
 	if c.isMount {
 		hk := &hook{}
 		if c.workInProgressHk == nil {
-			c.workInProgress.MemoizedState = hk
+			c.workInProgress.memoizedState = hk
 		} else {
 			c.workInProgressHk.next = hk
 		}
@@ -390,7 +426,7 @@ func (c *Ctx) nextHook() (*hook, bool) {
 	var cur *hook
 	if c.currentHook == nil {
 		if c.current != nil {
-			cur = c.current.MemoizedState
+			cur = c.current.memoizedState
 		}
 	} else {
 		cur = c.currentHook.next
@@ -412,7 +448,7 @@ func (c *Ctx) nextHook() (*hook, bool) {
 		clone.queue.mu.Unlock()
 	}
 	if c.workInProgressHk == nil {
-		c.workInProgress.MemoizedState = clone
+		c.workInProgress.memoizedState = clone
 	} else {
 		c.workInProgressHk.next = clone
 	}
@@ -603,7 +639,7 @@ func pushEffect(c *Ctx, kind effectKind, create func() Cleanup, deps []any) {
 	hk.memoizedState = eff
 
 	if changed {
-		c.workInProgress.Effects = append(c.workInProgress.Effects, eff)
+		c.workInProgress.effects = append(c.workInProgress.effects, eff)
 		if kind == effectPassive {
 			c.workInProgress.Flags |= Passive
 		} else {
@@ -647,17 +683,22 @@ func UseTheme(c *Ctx) *style.Theme {
 
 // UseTransition returns (isPending, startTransition). Updates triggered inside startTransition
 // run on an interruptible TransitionLane so urgent user input always preempts them!
+// startTransition keeps the same identity for the lifetime of the component.
 func UseTransition(c *Ctx) (bool, func(func())) {
 	isPending, setPending := UseState(c, false)
-	rec := c.reconciler
-	startTransition := func(fn func()) {
-		setPending(true)
-		rec.StartTransition(func() {
-			fn()
-			setPending(false)
-		})
+	startRef := UseRef(c, (func(func()))(nil))
+	if startRef.Current == nil {
+		// Built once: everything it closes over (the state setter, the reconciler) is stable.
+		rec := c.reconciler
+		startRef.Current = func(fn func()) {
+			setPending(true)
+			rec.StartTransition(func() {
+				fn()
+				setPending(false)
+			})
+		}
 	}
-	return isPending, startTransition
+	return isPending, startRef.Current
 }
 
 // UseDeferredValue defers updating a value to a TransitionLane so urgent typing/scrolling stays 60fps.
@@ -688,11 +729,17 @@ func UseId(c *Ctx) string {
 	return hk.memoizedState.(string)
 }
 
+// syncStoreState is what a store subscription compares a change against: the snapshot that is
+// on screen. It is written by commits only, never by a render - a render may be preempted and
+// thrown away, and a snapshot it read was never shown to anyone.
 type syncStoreState[T any] struct {
 	mu          sync.Mutex
 	value       T
 	getSnapshot func() T
 	equal       func(a, b T) bool
+	// check re-reads the store and re-renders the component if the snapshot on screen is
+	// stale. Stable for the lifetime of the component; safe to call from any goroutine.
+	check func()
 }
 
 // UseSyncExternalStore subscribes a component to an external mutable store with
@@ -725,25 +772,8 @@ func UseSyncExternalStoreWithEqual[T any](
 	_, forceUpdate := UseStateFunc(c, uint64(0))
 	stRef := UseRef(c, (*syncStoreState[T])(nil))
 	if stRef.Current == nil {
-		stRef.Current = &syncStoreState[T]{}
-	}
-	st := stRef.Current
-	st.mu.Lock()
-	st.value = value
-	st.getSnapshot = getSnapshot
-	st.equal = equal
-	st.mu.Unlock()
-
-	effDeps := deps
-	if len(effDeps) == 0 {
-		effDeps = []any{OnMount}
-	}
-
-	UseLayoutEffect(c, func() Cleanup {
-		if subscribe == nil {
-			return nil
-		}
-		check := func() {
+		st := &syncStoreState[T]{}
+		st.check = func() {
 			st.mu.Lock()
 			snapFn := st.getSnapshot
 			eqFn := st.equal
@@ -761,16 +791,40 @@ func UseSyncExternalStoreWithEqual[T any](
 				same = valuesEqual(prev, next)
 			}
 			if !same {
-				forceUpdate(func(n uint64) uint64 { return n + 1 })
+				forceUpdate(incrementCounter)
 			}
 		}
+		stRef.Current = st
+	}
+	st := stRef.Current
 
-		unsub := subscribe(check)
-		// Catch any mutation that occurred between render and subscribe. A component that
-		// rendered a snapshot the store has already moved past is out of step with every
-		// component that rendered after the change, so the correction is urgent: it is
-		// rendered before this commit is painted, and the torn state never reaches the screen.
-		rec.RunWithUrgentLane(check)
+	// Every commit of this component records the snapshot it put on screen, then checks that
+	// the store has not moved past it since the render read it. A component that rendered a
+	// snapshot the store has already left is out of step with every component that rendered
+	// after the change, so the correction is urgent: it is rendered before this commit is
+	// painted, and the torn state never reaches the screen.
+	UseLayoutEffect(c, func() Cleanup {
+		st.mu.Lock()
+		st.value = value
+		st.getSnapshot = getSnapshot
+		st.equal = equal
+		st.mu.Unlock()
+		rec.RunWithUrgentLane(st.check)
+		return nil
+	})
+
+	effDeps := deps
+	if len(effDeps) == 0 {
+		effDeps = []any{OnMount}
+	}
+
+	UseLayoutEffect(c, func() Cleanup {
+		if subscribe == nil {
+			return nil
+		}
+		unsub := subscribe(st.check)
+		// Catch any mutation that occurred between the commit-time check above and subscribing.
+		rec.RunWithUrgentLane(st.check)
 		return unsub
 	}, effDeps...)
 
@@ -862,6 +916,10 @@ func runAsyncTask[T any](ctx context.Context, task func(context.Context) (T, err
 	return task(ctx)
 }
 
+// streamDrainCap bounds how many buffered items UseStream coalesces before it publishes the
+// latest one: a producer that never lets the channel run dry still reaches the screen.
+const streamDrainCap = 1024
+
 // UseStream subscribes to a Go channel off the UI thread with automatic frame coalescing,
 // so even 100,000 messages/sec never overwhelm the reconciler.
 func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
@@ -869,7 +927,7 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 		val T
 		ok  bool
 	}
-	state, setState := UseState(c, box{})
+	state, setState := UseStateFunc(c, box{})
 	services := c.Services()
 
 	allDeps := make([]any, 0, len(deps)+1)
@@ -881,6 +939,18 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 			return nil
 		}
 		ctx, cancel := context.WithCancel(context.Background())
+		// superseded is checked when a value is applied, not when it is sent: a value the
+		// worker had already taken off the channel when its run was replaced (unmount, channel
+		// swap) can never overwrite what the newer run shows.
+		var superseded atomic.Bool
+		publish := func(v T) {
+			setState(func(prev box) box {
+				if superseded.Load() {
+					return prev
+				}
+				return box{val: v, ok: true}
+			})
+		}
 		run := func(runCtx context.Context) {
 			for {
 				select {
@@ -890,14 +960,18 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 					if !ok {
 						return
 					}
-					// Drain any immediately buffered items to coalesce bursts!
+					// Drain any immediately buffered items to coalesce bursts - but only so
+					// many, and never past cancellation: a channel that is always ready would
+					// otherwise keep this loop from ever publishing or ending.
 					latest := v
 				drain:
-					for {
+					for n := 0; n < streamDrainCap; n++ {
 						select {
+						case <-runCtx.Done():
+							return
 						case next, ok2 := <-ch:
 							if !ok2 {
-								setState(box{val: latest, ok: true})
+								publish(latest)
 								return
 							}
 							latest = next
@@ -905,7 +979,10 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 							break drain
 						}
 					}
-					setState(box{val: latest, ok: true})
+					if runCtx.Err() != nil {
+						return
+					}
+					publish(latest)
 				}
 			}
 		}
@@ -914,7 +991,10 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 		} else {
 			go run(ctx)
 		}
-		return func() { cancel() }
+		return func() {
+			superseded.Store(true)
+			cancel()
+		}
 	}, allDeps...)
 
 	return state.val, state.ok
@@ -923,21 +1003,44 @@ func UseStream[T any](c *Ctx, ch <-chan T, deps ...any) (T, bool) {
 // UseInterval runs fn periodically via the runtime Clock (real OS ticker in production,
 // deterministic FakeClock in tests) with automatic cleanup on unmount or interval change.
 func UseInterval(c *Ctx, d time.Duration, fn func()) {
-	fnSlot := UseRef(c, &atomic.Pointer[func()]{})
-	fnCopy := fn
-	fnSlot.Current.Store(&fnCopy)
+	// The slot holding the latest fn is allocated once, on mount (the initial value of a ref
+	// is evaluated by every render), and written in place: a re-render allocates nothing here.
+	slot := UseRef(c, (*intervalFn)(nil))
+	if slot.Current == nil {
+		slot.Current = &intervalFn{}
+	}
+	latest := slot.Current
+	latest.set(fn)
 	clk := c.clock()
 
 	UseEffect(c, func() Cleanup {
 		if d <= 0 {
 			return nil
 		}
-		return clk.Every(d, func() {
-			if fp := fnSlot.Current.Load(); fp != nil && *fp != nil {
-				(*fp)()
-			}
-		})
+		return clk.Every(d, latest.call)
 	}, d, clk)
+}
+
+// intervalFn is the callback of the latest render of a UseInterval, read by the clock's
+// goroutine.
+type intervalFn struct {
+	mu sync.Mutex
+	fn func()
+}
+
+func (s *intervalFn) set(fn func()) {
+	s.mu.Lock()
+	s.fn = fn
+	s.mu.Unlock()
+}
+
+func (s *intervalFn) call() {
+	s.mu.Lock()
+	fn := s.fn
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // UseDebounce returns a debounced copy of value that only updates after delay
@@ -1197,29 +1300,70 @@ func UseMediaQuery(c *Ctx, query MediaQuery) bool {
 		curSize = services.WindowSize()
 	}
 	liveMatch := eval(curSize)
-	_, setMatched := UseState(c, liveMatch)
-	lastRef := UseRef(c, liveMatch)
-	lastRef.Current = liveMatch
+	report := useLiveBool(c, liveMatch, func() bool {
+		if services == nil {
+			return liveMatch
+		}
+		return eval(services.WindowSize())
+	})
 
 	UseLayoutEffect(c, func() Cleanup {
 		if services == nil {
 			return nil
 		}
-		if cur := eval(services.WindowSize()); cur != lastRef.Current {
-			lastRef.Current = cur
-			setMatched(cur)
-		}
-		return services.SubscribeWindowSize(func(r term.Rect) {
-			next := eval(r)
-			if next != lastRef.Current {
-				lastRef.Current = next
-				setMatched(next)
-			}
+		unsub := services.SubscribeWindowSize(func(r term.Rect) {
+			report(eval(r))
 		})
+		// The size may have changed between the commit-time check and the subscription.
+		report(eval(services.WindowSize()))
+		return unsub
 	}, query)
 
 	return liveMatch
 }
+
+// useLiveBool backs a hook that hands out a boolean it reads live on every render (a media
+// query match, focused-ness). rendered is that value for the render in progress and read
+// fetches it afresh. The returned report is called with the value as it is observed to be
+// later, from any goroutine, and re-renders the component whenever that differs from what is
+// on screen.
+//
+// The trigger is a counter, never the boolean itself: stored as state, the boolean drifts away
+// from what was rendered as soon as a render picks up a change by another route (new props, a
+// parent re-render), and a later change back to the stored value would be dropped as a no-op.
+//
+// What report compares against is the value of the last render that was committed, recorded
+// in the commit itself - a render that is interrupted and thrown away leaves no trace - and
+// the same commit reads the value once more, so a change that slipped in between the render
+// and its commit is not lost either (the check useSyncExternalStore makes).
+// report keeps the same identity for the lifetime of the component.
+func useLiveBool(c *Ctx, rendered bool, read func() bool) (report func(now bool)) {
+	_, bump := UseStateFunc(c, uint64(0))
+	ref := UseRef(c, (*liveBool)(nil))
+	lb := ref.Current
+	if lb == nil {
+		lb = &liveBool{}
+		lb.report = func(now bool) {
+			if lb.shown.Swap(now) != now {
+				bump(incrementCounter)
+			}
+		}
+		ref.Current = lb
+	}
+	UseLayoutEffect(c, func() Cleanup {
+		lb.shown.Store(rendered)
+		lb.report(read())
+		return nil
+	})
+	return lb.report
+}
+
+type liveBool struct {
+	shown  atomic.Bool
+	report func(bool)
+}
+
+func incrementCounter(n uint64) uint64 { return n + 1 }
 
 // FocusOpts configures a component's participation in the Tab / spatial focus ring.
 type FocusOpts struct {
@@ -1260,9 +1404,11 @@ func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 		focusFn = func() { services.SetFocus(id) }
 		moveFn = services.MoveFocus
 	}
-	// The state only exists to re-render this component when its focused-ness flips; the value
-	// handed out is always the live one read above.
-	_, setFocused := UseState(c, focused)
+	// The value handed out is always the live one read above; report re-renders this component
+	// when its focused-ness no longer is what it rendered.
+	report := useLiveBool(c, focused, func() bool {
+		return services != nil && services.ActiveFocusID() == id
+	})
 	UseLayoutEffect(c, func() Cleanup {
 		if services == nil {
 			return nil
@@ -1271,12 +1417,12 @@ func UseFocus(c *Ctx, opts FocusOpts) FocusHandle {
 		var unsub Cleanup
 		if fs, ok := services.(FocusSubscriber); ok {
 			unsub = fs.SubscribeFocus(func(activeID string) {
-				setFocused(activeID == id)
+				report(activeID == id)
 			})
 		}
 		// Registering can itself move focus here (AutoFocus, first focusable), and focus may
 		// have moved between the render and this commit.
-		setFocused(services.ActiveFocusID() == id)
+		report(services.ActiveFocusID() == id)
 		return func() {
 			if unsub != nil {
 				unsub()
@@ -1308,6 +1454,40 @@ func UseScopedKey(c *Ctx, scopeID string, global bool, fn func(*layout.Synthetic
 			}
 		})
 	}, scopeID, global)
+}
+
+// KeyCapturer is an optional [RuntimeServices] extension that lets a subscriber see key events
+// before the focused element does. [UseKeyCapture] needs a runtime that implements it.
+type KeyCapturer interface {
+	// SubscribeKeyCapture registers fn to be called with every key event ahead of the focused
+	// element and the SubscribeKey subscribers, and returns an unsubscribe Cleanup.
+	SubscribeKeyCapture(fn func(*layout.SyntheticKeyEvent)) Cleanup
+}
+
+// UseKeyCapture subscribes to keyboard events ahead of everyone else: before the focused
+// element's OnKeyDown and the [UseKey] and [UseScopedKey] subscribers, the newest subscriber
+// first. A handler that calls StopPropagation keeps the event from all of them and from the
+// built-in Tab and Ctrl+C handling.
+//
+// It is for a key whose meaning is settled before it is anybody's input: a keymap in the
+// middle of a chord takes the key that continues the chord, whatever has focus. Ordinary
+// shortcuts belong in UseKey, where the focused element has had its say first. On a runtime
+// that does not implement [KeyCapturer] the handler is never called.
+func UseKeyCapture(c *Ctx, fn func(*layout.SyntheticKeyEvent)) {
+	fnRef := UseRef(c, fn)
+	fnRef.Current = fn
+	services := c.Services()
+	UseLayoutEffect(c, func() Cleanup {
+		kc, ok := services.(KeyCapturer)
+		if !ok {
+			return nil
+		}
+		return kc.SubscribeKeyCapture(func(ev *layout.SyntheticKeyEvent) {
+			if f := fnRef.Current; f != nil {
+				f(ev)
+			}
+		})
+	}, OnMount)
 }
 
 // UseMeasure returns an OnLayout callback to attach to HostProps.OnLayout and the last measured Rect.
@@ -1452,9 +1632,12 @@ func depsEqual(a, b []any) bool {
 }
 
 // valuesEqual is the equality used for Hook dependencies, Memo props and context values.
-// Scalars compare by value, pointers, channels and maps by identity, functions by closure
-// identity (so a UseCallback result or a state setter is equal to itself across renders),
-// and structs, arrays, slices and interfaces element by element. It never panics.
+// Scalars compare by value (floats bit for bit, except that any NaN equals any NaN), pointers
+// and channels by identity, functions by closure identity (so a UseCallback result or a state
+// setter is equal to itself across renders), and structs, arrays, slices, maps and interfaces
+// element by element - two distinct slices or maps with equal contents are equal, a nil one
+// differs from an empty one. Values of different types are never equal, and nesting deeper
+// than maxEqualDepth compares unequal. It never panics.
 func valuesEqual(a, b any) bool {
 	switch av := a.(type) {
 	case nil:

@@ -150,13 +150,13 @@ func TestKanbanContextMenuVirtualTableProAndActivityPreservation(t *testing.T) {
 	}
 
 	// Resize the Title column wider via mouse drag on its grip.
-	grip := h.FindByTestID("col-resize-title")
+	grip := h.FindByTestID("kanban-table-col-resize-title")
 	if grip == nil {
-		t.Fatal("expected col-resize-title grip in Kanban DataGrid Pro")
+		t.Fatal("expected kanban-table-col-resize-title grip in Kanban DataGrid Pro")
 	}
 	origX := grip.Rect.X
 	h.Drag(origX, grip.Rect.Y, origX+6, grip.Rect.Y)
-	gripAfter := h.FindByTestID("col-resize-title")
+	gripAfter := h.FindByTestID("kanban-table-col-resize-title")
 	if gripAfter == nil || gripAfter.Rect.X != origX+6 {
 		t.Fatalf("expected title column resized +6 cells from %d, got %+v", origX, gripAfter)
 	}
@@ -177,7 +177,7 @@ func TestKanbanContextMenuVirtualTableProAndActivityPreservation(t *testing.T) {
 
 	// Switch back to Table ('v') -> matrix.Activity must have preserved the +6 resized Title column width!
 	h.Type("v")
-	gripPreserved := h.FindByTestID("col-resize-title")
+	gripPreserved := h.FindByTestID("kanban-table-col-resize-title")
 	if gripPreserved == nil || gripPreserved.Rect.X != origX+6 {
 		t.Fatalf("expected Activity to preserve resized column width (%d), got %+v", origX+6, gripPreserved)
 	}
