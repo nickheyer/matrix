@@ -7,7 +7,7 @@ require (
 	github.com/nickheyer/matrix/ssh v1.0.0
 	github.com/nickheyer/matrix/syntax v1.0.0
 	github.com/nickheyer/matrix/web v1.0.0
-	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
