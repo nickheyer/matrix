@@ -11,6 +11,7 @@ vet:
 
 lint:
 	golangci-lint run ./...
+	golangci-lint run --build-tags=devtools ./...
 
 check: vet lint test
 
