@@ -3,7 +3,7 @@ module github.com/nickheyer/matrix/web
 go 1.26.0
 
 require (
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/nickheyer/matrix v1.0.0
 )
 
