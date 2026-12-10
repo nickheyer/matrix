@@ -26,7 +26,7 @@ func FuzzInputParserFeed(f *testing.F) {
 		[]byte("\x1bP>|kitty(0.35.2)\x1b\\\x1b_Gi=31;OK\x1b\\"),
 		[]byte("\x1b[?62;1;4;22c"),
 		[]byte("e\u0301 世界 🚀"),
-		[]byte{0x00, 0x01, 0x08, 0x09, 0x0d, 0x7f, 0xff, 0x1b, 'x'},
+		{0x00, 0x01, 0x08, 0x09, 0x0d, 0x7f, 0xff, 0x1b, 'x'},
 	}
 	for _, s := range seeds {
 		f.Add(s, uint8(0))

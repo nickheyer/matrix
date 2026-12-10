@@ -127,14 +127,14 @@ func (p *InputParser) Feed(data []byte, flushEsc bool) []Event {
 			}
 			if consumed > 0 {
 				p.buf = p.buf[consumed:]
-				switch ev.(type) {
+				switch ev := ev.(type) {
 				case nil:
 				case pasteStart:
 					p.inPaste = true
 					p.pasteSplit = false
 					p.pasteBuf.Reset()
 				case stringOverflow:
-					p.discard = ev.(stringOverflow).kind
+					p.discard = ev.kind
 				default:
 					events = append(events, ev)
 				}

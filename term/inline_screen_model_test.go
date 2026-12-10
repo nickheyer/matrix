@@ -393,7 +393,11 @@ func inlineCheck(t *testing.T, vt *inlineVT, d *DiffRenderer, b *inlineBlock, st
 			if y == vt.y {
 				mark = "> "
 			}
-			sb.WriteString(mark + strconv.Itoa(y) + " |" + vt.row(y) + "|\n")
+			sb.WriteString(mark)
+			sb.WriteString(strconv.Itoa(y))
+			sb.WriteString(" |")
+			sb.WriteString(vt.row(y))
+			sb.WriteString("|\n")
 		}
 		return sb.String()
 	}
