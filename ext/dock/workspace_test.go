@@ -12,7 +12,7 @@ import (
 	"github.com/nickheyer/matrix/ext/dock"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestWorkspaceSplitterDrag(t *testing.T) {
@@ -42,9 +42,9 @@ func TestWorkspaceSplitterDrag(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 
@@ -109,9 +109,9 @@ func TestWorkspaceActivityPreservesTabStateAndIsolatesFocus(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 12)
+	h, err := matrixtest.New(app, 60, 12)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 
@@ -183,9 +183,9 @@ func TestWorkspaceFloatingLifecycleDragResizeZIndexMinTray(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 
@@ -300,9 +300,9 @@ func TestWorkspaceDropZonePreviewAndDocking(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 
@@ -491,9 +491,9 @@ func TestWorkspaceMaximizeRestoreAndKeymap(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 20)
+	h, err := matrixtest.New(app, 80, 20)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 
@@ -589,9 +589,9 @@ func TestWorkspaceNilRenderPaneFallback(t *testing.T) {
 			Layout: initial,
 		})
 	}
-	h, err := testutil.New(app, 40, 8)
+	h, err := matrixtest.New(app, 40, 8)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 	if !h.Contains("FallbackPane") {
@@ -639,9 +639,9 @@ func TestWorkspaceMaximizePreservesStateAndMidDragCleanup(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 22)
+	h, err := matrixtest.New(app, 80, 22)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	defer h.Close()
 
@@ -761,7 +761,7 @@ func TestWorkspaceMaximizePreservesStateAndMidDragCleanup(t *testing.T) {
 // paneSlotRect returns where the Workspace must show paneID's body on screen in layout l: the
 // body of its tab group below the tab bar, the inside of its floating window's frame between
 // title bar and resize footer, or the workspace below the banner while maximized.
-func paneSlotRect(t *testing.T, h *testutil.Harness, l dock.Layout, paneID string) term.Rect {
+func paneSlotRect(t *testing.T, h *matrixtest.Harness, l dock.Layout, paneID string) term.Rect {
 	t.Helper()
 	var r term.Rect
 	switch {

@@ -175,6 +175,20 @@ type FloatingWindow struct {
 	MinH      int       `json:"min_h,omitempty"`
 	ZIndex    int       `json:"z_index"`
 	Minimized bool      `json:"minimized,omitempty"`
+	// Home is where the pane was tiled before [Layout.UndockToFloat] floated it, which is
+	// where [Layout.RedockFloating] puts it back. Zero for a window that never was tiled.
+	Home FloatHome `json:"home,omitzero"`
+}
+
+// FloatHome records the place in the tiled tree that a floated pane came from: the tab group
+// it was one tab of, or, when it was the only tab and its group went with it, the node that
+// group stood beside and how the two were split.
+type FloatHome struct {
+	GroupID   string   `json:"group_id,omitempty"`
+	SiblingID string   `json:"sibling_id,omitempty"`
+	Direction SplitDir `json:"direction,omitempty"`
+	Before    bool     `json:"before,omitempty"` // The pane's group was the split's first child
+	Ratio     float64  `json:"ratio,omitempty"`
 }
 
 // Layout holds the complete state of a tiled and floating window workspace.

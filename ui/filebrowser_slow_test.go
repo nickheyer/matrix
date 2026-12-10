@@ -11,7 +11,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -148,9 +148,9 @@ func TestFileBrowserSlowDirectoryDoesNotBlockTheUI(t *testing.T) {
 		)
 	}
 
-	mounted := make(chan *testutil.Harness, 1)
+	mounted := make(chan *matrixtest.Harness, 1)
 	go func() {
-		h, err := testutil.New(app, 60, 16)
+		h, err := matrixtest.New(app, 60, 16)
 		if err != nil {
 			t.Error(err)
 			mounted <- nil
@@ -159,7 +159,7 @@ func TestFileBrowserSlowDirectoryDoesNotBlockTheUI(t *testing.T) {
 		h.Flush()
 		mounted <- h
 	}()
-	var h *testutil.Harness
+	var h *matrixtest.Harness
 	select {
 	case h = <-mounted:
 	case <-time.After(10 * time.Second): // only reached when the mount waits for the held read
@@ -274,7 +274,7 @@ func TestFileBrowserReadLandingWhileHiddenShowsOnReveal(t *testing.T) {
 			),
 		)
 	}
-	h, err := testutil.New(app, 60, 12)
+	h, err := matrixtest.New(app, 60, 12)
 	if err != nil {
 		t.Fatal(err)
 	}

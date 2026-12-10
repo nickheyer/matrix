@@ -8,10 +8,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/runtime"
 	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/ui/editor"
-	"github.com/nickheyer/matrix/vdom"
 )
 
 // isSubsequence reports whether the characters (code points, compared as encoded) of needle
@@ -62,7 +60,7 @@ func FuzzMarkdownAndFuzzyScore(f *testing.F) {
 
 		// 2. Markdown & MarkdownWith never panic across arbitrary UTF-8 & terminal sizes.
 		mem := term.NewMemoryTerminal(w, h)
-		opts := runtime.DefaultOptions()
+		opts := matrix.DefaultOptions()
 		opts.Terminal = mem
 		opts.Headless = true
 		opts.DisableProbe = true
@@ -72,7 +70,7 @@ func FuzzMarkdownAndFuzzyScore(f *testing.F) {
 			fenced = "```" + lang + "\n" + source + "\n```\n"
 		}
 
-		eng, err := runtime.NewEngine(func(c *matrix.Ctx) vdom.Node {
+		eng, err := matrix.NewEngine(func(c *matrix.Ctx) matrix.Node {
 			return matrix.Col(
 				matrix.HostProps{},
 				Markdown(source),

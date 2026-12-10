@@ -23,14 +23,7 @@ jobs:
 
       - name: Vet
         shell: bash
-        run: |
-          go vet ./...
-          (cd ext/dock && go vet ./...)
-          (cd ext/neo && go vet ./...)
-          (cd ext/router && go vet ./...)
-          (cd ext/ssh && go vet ./...)
-          (cd ext/syntax && go vet ./...)
-          (cd ext/web && go vet ./...)
+        run: make vet
 
       - name: Test
         shell: bash

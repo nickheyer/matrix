@@ -8,17 +8,17 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
-func mountSelectForm(t *testing.T, w, hgt, nOpts int, chosen *string) *testutil.Harness {
+func mountSelectForm(t *testing.T, w, hgt, nOpts int, chosen *string) *matrixtest.Harness {
 	t.Helper()
 	opts := make([]ui.SelectOption, nOpts)
 	for i := range opts {
 		opts[i] = ui.SelectOption{Value: fmt.Sprintf("v%02d", i), Label: fmt.Sprintf("Option %02d", i)}
 	}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		val, setVal := matrix.UseState(c, "v00")
 		return matrix.Col(matrix.HostProps{},
 			ui.TextInput(ui.TextInputProps{FocusID: "before", AutoFocus: true}),
@@ -155,7 +155,7 @@ func TestSelectPopupFitsASmallTerminal(t *testing.T) {
 
 // Inside a Modal, Tab from the open popup moves on within the dialog.
 func TestSelectPopupTabStaysInsideEnclosingModal(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{},
 			ui.TextInput(ui.TextInputProps{FocusID: "page"}),
 			ui.Modal(ui.ModalProps{Open: true, Title: "Settings"},
@@ -189,7 +189,7 @@ func TestSelectPopupTabStaysInsideEnclosingModal(t *testing.T) {
 func TestTreeViewIsASingleFocusStop(t *testing.T) {
 	for _, id := range []string{"tree", ""} {
 		var selected []string
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			sel, setSel := matrix.UseState(c, "a")
 			return matrix.Col(matrix.HostProps{},
 				ui.TextInput(ui.TextInputProps{FocusID: "first", AutoFocus: true}),
@@ -229,7 +229,7 @@ func TestTreeViewIsASingleFocusStop(t *testing.T) {
 
 // Only the left button drags a SplitPane's divider.
 func TestSplitPaneDividerIgnoresNonLeftButtons(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.SplitPane(ui.SplitPaneProps{
 			Direction: style.Row,
 			Style:     style.Style{Width: style.Cells(80), Height: style.Cells(20)},

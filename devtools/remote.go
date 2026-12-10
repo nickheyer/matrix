@@ -18,35 +18,42 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/fiber"
-	"github.com/nickheyer/matrix/runtime"
+	"github.com/nickheyer/matrix/internal/bridge"
+	ifiber "github.com/nickheyer/matrix/internal/fiber"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 )
 
+// HookSnapshot captures a read-only representation of a single Hook slot for DevTools inspection.
+type HookSnapshot struct {
+	Index int
+	Kind  string
+	Value string
+}
+
 // RemoteFiberNode is the JSON-serializable representation of a mounted Fiber node.
 type RemoteFiberNode struct {
-	ID               uint64               `json:"id"`
-	Name             string               `json:"name"`
-	Key              string               `json:"key,omitempty"`
-	Hidden           bool                 `json:"hidden,omitempty"`
-	Strict           bool                 `json:"strict,omitempty"`
-	DevTools         bool                 `json:"devtools,omitempty"`
-	HookCount        int                  `json:"hook_count"`
-	Hooks            []fiber.HookSnapshot `json:"hooks,omitempty"`
-	RenderCount      uint64               `json:"renders"`
-	ActualDuration   int64                `json:"actual_ns"`
-	TreeBaseDuration int64                `json:"tree_ns"`
-	Rect             *term.Rect           `json:"rect,omitempty"`
-	Children         []*RemoteFiberNode   `json:"children,omitempty"`
+	ID               uint64             `json:"id"`
+	Name             string             `json:"name"`
+	Key              string             `json:"key,omitempty"`
+	Hidden           bool               `json:"hidden,omitempty"`
+	Strict           bool               `json:"strict,omitempty"`
+	DevTools         bool               `json:"devtools,omitempty"`
+	HookCount        int                `json:"hook_count"`
+	Hooks            []HookSnapshot     `json:"hooks,omitempty"`
+	RenderCount      uint64             `json:"renders"`
+	ActualDuration   int64              `json:"actual_ns"`
+	TreeBaseDuration int64              `json:"tree_ns"`
+	Rect             *term.Rect         `json:"rect,omitempty"`
+	Children         []*RemoteFiberNode `json:"children,omitempty"`
 }
 
 // RemoteSnapshot is the telemetry payload returned by the Unix-socket DevTools server.
 type RemoteSnapshot struct {
-	Metrics       runtime.MetricsSnapshot `json:"metrics"`
-	Tree          *RemoteFiberNode        `json:"tree,omitempty"`
-	PaintFlashing bool                    `json:"paint_flashing"`
-	WindowSize    term.Rect               `json:"window_size"`
+	Metrics       matrix.MetricsSnapshot `json:"metrics"`
+	Tree          *RemoteFiberNode       `json:"tree,omitempty"`
+	PaintFlashing bool                   `json:"paint_flashing"`
+	WindowSize    term.Rect              `json:"window_size"`
 }
 
 type rpcRequest struct {
@@ -61,10 +68,10 @@ type rpcResponse struct {
 	Snapshot *RemoteSnapshot `json:"snapshot,omitempty"`
 }
 
-// RemoteServer exposes a live runtime.Engine over a Unix domain socket so an external terminal
+// RemoteServer exposes a live [matrix.Engine] over a Unix domain socket so an external terminal
 // can attach with `matrix-devtools attach` without covering a single cell of the app.
 type RemoteServer struct {
-	eng      *runtime.Engine
+	eng      *matrix.Engine
 	sockPath string
 	sockInfo os.FileInfo // the socket file this server bound, to tell it from a successor's
 	ln       net.Listener
@@ -108,11 +115,11 @@ func (l remoteLimits) withDefaults() remoteLimits {
 }
 
 // ServeUnix starts a Unix-domain-socket DevTools Pro server attached to eng.
-func ServeUnix(eng *runtime.Engine, sockPath string) (*RemoteServer, error) {
+func ServeUnix(eng *matrix.Engine, sockPath string) (*RemoteServer, error) {
 	return serveUnix(eng, sockPath, remoteLimits{})
 }
 
-func serveUnix(eng *runtime.Engine, sockPath string, limits remoteLimits) (*RemoteServer, error) {
+func serveUnix(eng *matrix.Engine, sockPath string, limits remoteLimits) (*RemoteServer, error) {
 	if eng == nil {
 		return nil, errors.New("devtools: nil engine")
 	}
@@ -408,20 +415,20 @@ func (s *RemoteServer) handleConn(conn net.Conn) {
 // treeSnapshot returns the application's Fiber tree as its render goroutine last captured it.
 // Right after attaching there may be no capture yet (the engine takes one with its next
 // frame), so the first request waits a moment for it instead of answering without a tree.
-func (s *RemoteServer) treeSnapshot() *fiber.FiberSnapshot {
-	tree := s.eng.FiberTreeSnapshot()
+func (s *RemoteServer) treeSnapshot() *ifiber.FiberSnapshot {
+	tree := bridge.FiberTreeSnapshot(s.eng)
 	for i := 0; tree == nil && i < 50; i++ {
 		select {
 		case <-s.closeCh:
 			return nil
 		case <-time.After(5 * time.Millisecond):
 		}
-		tree = s.eng.FiberTreeSnapshot()
+		tree = bridge.FiberTreeSnapshot(s.eng)
 	}
 	return tree
 }
 
-func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
+func remoteFiberFromSnapshot(s *ifiber.FiberSnapshot) *RemoteFiberNode {
 	if s == nil {
 		return nil
 	}
@@ -429,6 +436,13 @@ func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
 	if s.HasBounds {
 		r := s.Bounds
 		rect = &r
+	}
+	var hooks []HookSnapshot
+	if len(s.Hooks) > 0 {
+		hooks = make([]HookSnapshot, len(s.Hooks))
+		for i, h := range s.Hooks {
+			hooks[i] = HookSnapshot{Index: h.Index, Kind: h.Kind, Value: h.Value}
+		}
 	}
 	n := &RemoteFiberNode{
 		ID:               s.ID,
@@ -438,7 +452,7 @@ func remoteFiberFromSnapshot(s *fiber.FiberSnapshot) *RemoteFiberNode {
 		Strict:           s.Strict,
 		DevTools:         s.DevTools,
 		HookCount:        s.HookCount,
-		Hooks:            s.Hooks,
+		Hooks:            hooks,
 		RenderCount:      s.RenderCount,
 		ActualDuration:   int64(s.ActualDuration),
 		TreeBaseDuration: int64(s.TreeBaseDuration),

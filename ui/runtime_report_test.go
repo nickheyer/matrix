@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -34,7 +34,7 @@ func TestRuntimeKeyBurstLosesControlledInput(t *testing.T) {
 // Same root cause, list navigation: two Down presses in one burst move the selection once.
 func TestRuntimeKeyBurstLosesListNavigation(t *testing.T) {
 	pr := &listProbe{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node { return probeList(pr, "list", true) }, 40, 10)
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node { return probeList(pr, "list", true) }, 40, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestRuntimeKeyBurstLosesListNavigation(t *testing.T) {
 // left it. Bubbling them through every ancestor made a Tooltip whose trigger has padding hide
 // and restart its delay when the pointer moved from the trigger's text onto its padding.
 func TestRuntimeMouseLeaveBubblesThroughCommonAncestors(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Box(matrix.HostProps{Style: style.Style{Padding: style.Pad(6)}},
 			ui.Tooltip(ui.TooltipProps{Text: "Helpful tip", TestID: "tip", Delay: 100 * time.Millisecond},
 				matrix.Box(matrix.HostProps{Style: style.Style{Padding: style.PadXY(3, 1)}}, matrix.Text("TRIGGER"))))

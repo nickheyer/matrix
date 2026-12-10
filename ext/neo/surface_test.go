@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestElevationAndEnumHelpers(t *testing.T) {
@@ -204,7 +204,7 @@ func TestSurfaceShadowHaloNotClippedByCanvas(t *testing.T) {
 				),
 			)
 		}
-		h, err := testutil.New(app, 24, 10)
+		h, err := matrixtest.New(app, 24, 10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,7 +319,7 @@ func TestSurfaceGlassShadowAlphaAndHaloSizeAgreement(t *testing.T) {
 			),
 		)
 	}
-	h, err := testutil.New(app, 10, 6)
+	h, err := matrixtest.New(app, 10, 6)
 	if err != nil {
 		t.Fatal(err)
 	}

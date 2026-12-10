@@ -8,7 +8,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
@@ -265,7 +265,7 @@ func TestCodeEditorControlledModeFindReplaceKeyboardAndMouse(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 10)
+	h, err := matrixtest.New(app, 60, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

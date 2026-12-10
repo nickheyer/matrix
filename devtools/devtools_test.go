@@ -13,12 +13,12 @@ import (
 	"github.com/nickheyer/matrix/devtools"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestDevToolsProPaintFlashingTintsChangedCellsOnly(t *testing.T) {
 	var setCount func(int)
-	h, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		count, sc := matrix.UseState(c, 0)
 		setCount = sc
 		return matrix.Col(
@@ -54,7 +54,7 @@ func TestDevToolsProPaintFlashingTintsChangedCellsOnly(t *testing.T) {
 
 func TestDevToolsProLiveHookViewerAndCommitFlamegraph(t *testing.T) {
 	var setLabel func(string)
-	h, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		label, sl := matrix.UseState(c, "hello-hooks")
 		setLabel = sl
 		_ = matrix.UseRef(c, 123)
@@ -129,7 +129,7 @@ func shortTempSock(t *testing.T, name string) string {
 
 func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
 	var setCount func(int)
-	appH, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	appH, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		count, sc := matrix.UseState(c, 7)
 		setCount = sc
 		return matrix.Box(
@@ -180,7 +180,7 @@ func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
 	}
 
 	// Verify RemoteApp TUI renders the remote metrics & tabs cleanly in a second terminal!
-	remoteH, err := testutil.New(devtools.RemoteApp(client, sockPath), 100, 22)
+	remoteH, err := matrixtest.New(devtools.RemoteApp(client, sockPath), 100, 22)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
 
 	// Verify auto-connect & auto-reconnect when RemoteApp starts with nil client (make dev flow).
 	autoSock := shortTempSock(t, "b.sock")
-	autoH, err := testutil.New(devtools.RemoteApp(nil, autoSock), 100, 22)
+	autoH, err := matrixtest.New(devtools.RemoteApp(nil, autoSock), 100, 22)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
 // The effect that owns the remote session is re-run under StrictMode (mount, cleanup, mount):
 // the session its cleanup closed must be usable again, or the app would wait forever.
 func TestRemoteAppConnectsUnderStrictMode(t *testing.T) {
-	appH, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	appH, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Text("TARGET", style.Style{})
 	}, 40, 6)
 	if err != nil {
@@ -236,7 +236,7 @@ func TestRemoteAppConnectsUnderStrictMode(t *testing.T) {
 	}
 	defer func() { _ = srv.Close() }()
 
-	remoteH, err := testutil.NewWithOptions(devtools.RemoteApp(nil, sockPath), 100, 22, matrix.WithStrictMode())
+	remoteH, err := matrixtest.NewWithOptions(devtools.RemoteApp(nil, sockPath), 100, 22, matrix.WithStrictMode())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,7 +76,7 @@ func kittyCompress(raw []byte) (*pooledZlibEncoder, []byte, bool) {
 }
 
 func kittyReleaseZlib(zenc *pooledZlibEncoder) {
-	if zenc != nil && zenc.buf.Cap() <= 1<<20 {
+	if zenc != nil && zenc.buf.Cap() <= 2<<20 {
 		kittyZlibPool.Put(zenc)
 	}
 }

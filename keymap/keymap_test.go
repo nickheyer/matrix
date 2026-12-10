@@ -10,7 +10,7 @@ import (
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -304,7 +304,7 @@ func TestUseKeymapAutoWiresStatusBarCommandPaletteHelpAndInputFocus(t *testing.T
 		)
 	}
 
-	h, err := testutil.New(app, 110, 26)
+	h, err := matrixtest.New(app, 110, 26)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +431,7 @@ func TestHostEnvPromotesSafeFallbackAndSupportsUserOverrides(t *testing.T) {
 			ui.StatusBar(ui.StatusBarProps{Hints: km.Hints(4)}),
 		)
 	}
-	h, err := testutil.New(app, 80, 10)
+	h, err := matrixtest.New(app, 80, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

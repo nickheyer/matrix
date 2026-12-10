@@ -11,7 +11,7 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestButtonsAndCardsAndBadges(t *testing.T) {
@@ -116,7 +116,7 @@ func TestButtonsAndCardsAndBadges(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 100, 30)
+	h, err := matrixtest.New(app, 100, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestProgressLoadingMatrixSkeletonAndText(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 90, 26)
+	h, err := matrixtest.New(app, 90, 26)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func TestMarkUTF8TypewriterPauseAndUncontrolledButtons(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 18)
+	h, err := matrixtest.New(app, 80, 18)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func TestProgressNaNValueSettles(t *testing.T) {
 			),
 		)
 	}
-	h, err := testutil.New(app, 30, 3)
+	h, err := matrixtest.New(app, 30, 3)
 	if err != nil {
 		t.Fatal(err)
 	}

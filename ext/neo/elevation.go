@@ -148,8 +148,9 @@ type RenderMode uint8
 
 // RenderMode constants enumerate the supported morphonic rendering backends.
 const (
-	// RenderAuto uses native pixel-shader frames when Kitty Graphics is supported
-	// by the terminal, falling back seamlessly to the unified curved Text renderer.
+	// RenderAuto uses native pixel-shader frames when the terminal has Kitty Graphics, or
+	// DEC Sixel with a cell height that is a multiple of six, and the curved Text
+	// renderer otherwise.
 	RenderAuto RenderMode = iota
 	// RenderPixels explicitly requests native pixel-shader frames (Kitty Graphics,
 	// or DEC Sixel on Sixel-only terminals), falling back to RenderText if neither

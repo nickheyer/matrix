@@ -4,15 +4,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
 )
 
 // The showcase page end to end: theme controls, notifications, dialog and drawer, the tabs,
 // the form with its buttons, and the stepper.
 func TestShowcaseWalkthrough(t *testing.T) {
-	h, err := testutil.New(showcaseRoot, 110, 42)
+	h, err := matrixtest.New(showcaseRoot, 110, 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +120,7 @@ func TestShowcaseWalkthrough(t *testing.T) {
 // window, where it drops its outer padding to keep the first tab on screen, and exercises the
 // actions the main walkthrough leaves out.
 func TestShowcaseCompactWindowAndRemainingActions(t *testing.T) {
-	h, err := testutil.New(showcaseRoot, 120, 35)
+	h, err := matrixtest.New(showcaseRoot, 120, 35)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +138,7 @@ func TestShowcaseCompactWindowAndRemainingActions(t *testing.T) {
 	// The card titles "Raised +3" / "Glass +2" also contain these words: click the exact labels.
 	clickExact := func(label string) {
 		t.Helper()
-		var nodes []*layout.Node
+		var nodes []*matrixtest.Node
 		for _, n := range h.FindAllByText(label) {
 			if n.Text == label {
 				nodes = append(nodes, n)

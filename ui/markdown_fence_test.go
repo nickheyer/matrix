@@ -6,16 +6,16 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
-func renderMarkdown(t *testing.T, src string) (*testutil.Harness, []string) {
+func renderMarkdown(t *testing.T, src string) (*matrixtest.Harness, []string) {
 	t.Helper()
 	app := func(c *matrix.Ctx) matrix.Node {
 		return matrix.Box(matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)}}, ui.Markdown(src))
 	}
-	h, err := testutil.New(app, 60, 24)
+	h, err := matrixtest.New(app, 60, 24)
 	if err != nil {
 		t.Fatal(err)
 	}

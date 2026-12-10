@@ -8,7 +8,7 @@ import (
 	"github.com/nickheyer/matrix/ext/router"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestCoverageMatcherAndHistoryEdgeCases(t *testing.T) {
@@ -222,7 +222,7 @@ func TestCoverageDefaultNotFoundComponentsAndNestedKeepAlive(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 70, 12)
+	h, err := matrixtest.New(app, 70, 12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestCoverageBreadcrumbKeyboardAndDefaultLinkLabel(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 8)
+	h, err := matrixtest.New(app, 60, 8)
 	if err != nil {
 		t.Fatal(err)
 	}

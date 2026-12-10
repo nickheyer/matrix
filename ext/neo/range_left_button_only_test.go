@@ -7,14 +7,14 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // Only the left mouse button sets a Range: a right or middle press on the track neither
 // moves the value nor starts a drag that a following pointer move would continue.
 func TestRangeIgnoresNonLeftMouseButtons(t *testing.T) {
 	var changes []float64
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, 50.0)
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.Range(neo.RangeProps{Value: v, Width: style.Cells(21), TestID: "rng",

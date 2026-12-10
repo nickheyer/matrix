@@ -1,18 +1,14 @@
-// Package matrix provides a React Fiber-inspired, concurrent Virtual DOM TUI
-// framework for building responsive, high-throughput terminal applications in Go.
+// Package matrix is a React Fiber-inspired Virtual DOM TUI framework for Go.
 //
-// Most applications only need to import github.com/nickheyer/matrix alongside
-// [github.com/nickheyer/matrix/style] and [github.com/nickheyer/matrix/ui].
+// Most applications only need to import this root package along with [style],
+// [term], [ui], and [keymap]:
 //
-// Key capabilities re-exported at the root package include:
-//   - Declarative VDOM elements ([Box], [Row], [Col], [Grid], [Text], [Canvas],
-//     [PixelCanvas], [Spacer], [Fragment], [FC], [FC0], [Memo]) and control
-//     boundaries ([Portal], [ErrorBoundary], [Suspense], [Activity], [StrictMode]).
-//   - Typed React and TUI hooks ([UseState], [UseReducer], [UseRef], [UseMemo],
-//     [UseCallback], [UseEffect], [UseLayoutEffect], [UseContext], [UseTransition],
-//     [UseDeferredValue], [UseAsync], [UseResource], [UseStream], [UseInterval],
-//     [UseSpring], [UseFocus], [UseKey], [UseWindowSize], [UseMediaQuery],
-//     [UseDebounce], [UseThrottle], [UseClipboard], [UseSyncExternalStore], [UseApp]).
-//   - Application lifecycle entrypoints ([Run], [RunWith], [RunContext],
-//     [RunWithContext], [NewEngine], [NewEngineWith]) configured via [Option] helpers.
+//   - matrix: component model, hooks, VDOM element constructors, springs, options, and runtime engine
+//   - style: Flexbox/CSS Grid styles, colors, borders, and built-in color themes
+//   - term: terminal backends, cell buffers, Kitty/Sixel/subcell pixel buffers, and input events
+//   - ui: themed widgets (Panel, Button, TextInput, VirtualList, VirtualTable, Modal, FileBrowser)
+//   - ui/editor: piece-table CodeEditor with soft wrapping, search, and pluggable highlighting
+//   - keymap: declarative key bindings, chords, sequences, and help modal
+//   - devtools: live F12 / remote Unix-socket Fiber & performance inspector
+//   - matrixtest: deterministic in-memory test harness, Kitty/Sixel simulator, and golden snapshots
 package matrix

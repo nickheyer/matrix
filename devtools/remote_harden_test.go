@@ -14,16 +14,15 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/runtime"
 	"github.com/nickheyer/matrix/term"
 )
 
-func headlessTarget(t *testing.T) *runtime.Engine {
+func headlessTarget(t *testing.T) *matrix.Engine {
 	t.Helper()
-	opts := runtime.DefaultOptions()
+	opts := matrix.DefaultOptions()
 	opts.Terminal = term.NewMemoryTerminal(40, 10)
 	opts.Headless = true
-	eng, err := runtime.NewEngine(func(c *matrix.Ctx) matrix.Node { return matrix.Text("target") }, opts)
+	eng, err := matrix.NewEngine(func(c *matrix.Ctx) matrix.Node { return matrix.Text("target") }, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,13 +473,13 @@ func TestRemoteAppFirstPollDoesNotBlockTheUI(t *testing.T) {
 	}()
 
 	mem := term.NewMemoryTerminal(100, 30)
-	opts := runtime.DefaultOptions()
+	opts := matrix.DefaultOptions()
 	opts.Terminal = mem
 	opts.Headless = true
 	opts.DisableProbe = true
 	opts.EnableDevTools = false
 	start := time.Now()
-	viewer, err := runtime.NewEngine(RemoteApp(nil, sock), opts)
+	viewer, err := matrix.NewEngine(RemoteApp(nil, sock), opts)
 	if err != nil {
 		t.Fatal(err)
 	}

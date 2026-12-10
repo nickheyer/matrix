@@ -5,7 +5,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // SyncRuntimeTheme can be switched on and off on a mounted ThemeProvider: the provider runs
@@ -13,7 +13,7 @@ import (
 func TestThemeProviderSyncRuntimeThemeToggles(t *testing.T) {
 	var setSync func(bool)
 	var renderErr error
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		sync, set := matrix.UseState(c, false)
 		setSync = set
 		return matrix.ErrorBoundary(matrix.ErrorBoundaryProps{
@@ -57,7 +57,7 @@ func TestThemeProviderSyncRuntimeThemeFollowsSeedColors(t *testing.T) {
 	t.Cleanup(func() { neo.Blue = saved })
 
 	var bump func(func(int) int)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, set := matrix.UseStateFunc(c, 0)
 		bump = set
 		_ = n

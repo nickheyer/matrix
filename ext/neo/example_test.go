@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func ExampleDefaultLightPalette() {
@@ -28,7 +28,7 @@ func ExampleThemeProvider() {
 		)
 	}
 
-	h, err := testutil.New(app, 30, 8)
+	h, err := matrixtest.New(app, 30, 8)
 	if err != nil {
 		panic(err)
 	}

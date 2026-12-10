@@ -8,7 +8,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -16,8 +16,8 @@ import (
 // scrollbar has to appear then - it was only decided before the horizontal one was.
 func TestVirtualTableVerticalScrollbarAppearsWhenHorizontalBarTakesARow(t *testing.T) {
 	const rows = 6
-	mount := func(colW int) *testutil.Harness {
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	mount := func(colW int) *matrixtest.Harness {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return ui.VirtualTable(ui.VirtualTableProps{
 				Columns: []ui.Column{
 					{Key: "a", Title: "A", Width: style.Cells(colW)},
@@ -61,7 +61,7 @@ func TestVirtualTableVerticalScrollbarAppearsWhenHorizontalBarTakesARow(t *testi
 // width all the same.
 func TestVirtualTableFlexColumnsFillWidthWhateverTheWeightsSumTo(t *testing.T) {
 	widthOf := func(grow float64) (int, string) {
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return ui.VirtualTable(ui.VirtualTableProps{
 				Columns: []ui.Column{
 					{Key: "a", Title: "A", FlexGrow: grow},
@@ -98,7 +98,7 @@ func TestVirtualTableFlexColumnsFillWidthWhateverTheWeightsSumTo(t *testing.T) {
 // commits what they made of it - also when no render came between them.
 func TestVirtualTableInlineEditComposesKeysWithinOneBatch(t *testing.T) {
 	var edited []string
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.VirtualTable(ui.VirtualTableProps{
 			Columns:   []ui.Column{{Key: "name", Title: "Name", Width: style.Cells(30), Editable: true}},
 			RowCount:  2,
@@ -168,7 +168,7 @@ func TestWidgetPartTestIDsAreScopedByTheWidgetsTestID(t *testing.T) {
 			},
 		})
 	}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{},
 			matrix.Row(matrix.HostProps{}, table("left"), table("right"), table("")),
 			ui.SplitPane(ui.SplitPaneProps{

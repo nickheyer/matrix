@@ -8,10 +8,10 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/dock"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
-func press(h *testutil.Harness, testID string, btn term.MouseButton) bool {
+func press(h *matrixtest.Harness, testID string, btn term.MouseButton) bool {
 	n := h.FindByTestID(testID)
 	if n == nil {
 		return false
@@ -184,7 +184,7 @@ func TestKeyboardFloatedWindowsCascade(t *testing.T) {
 	)
 	var current dock.Layout
 	var set func(dock.Layout)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		l, setL := matrix.UseState(c, initial)
 		current = l
 		set = func(next dock.Layout) { current = next; setL(next) }

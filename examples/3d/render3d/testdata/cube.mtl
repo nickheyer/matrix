@@ -1,0 +1,7 @@
+# Materials for cube.obj
+newmtl red
+Ka 0 0 0
+Kd 1 0 0
+newmtl blue
+Kd 0 0 1
+map_Kd missing.png

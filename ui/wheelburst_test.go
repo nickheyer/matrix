@@ -8,17 +8,17 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 // assertWheelBurstEquivalent mounts the same UI twice and checks that n wheel notches delivered
 // in ONE input burst (several events handled before the next render, as the runtime does for a
 // fast scroll / touchpad) leave the screen exactly as n separately rendered notches do.
-func assertWheelBurstEquivalent(t *testing.T, w, hgt int, root func(c *matrix.Ctx) matrix.Node, prep func(h *testutil.Harness), x, y int, action term.MouseAction, n int) {
+func assertWheelBurstEquivalent(t *testing.T, w, hgt int, root func(c *matrix.Ctx) matrix.Node, prep func(h *matrixtest.Harness), x, y int, action term.MouseAction, n int) {
 	t.Helper()
-	mount := func() *testutil.Harness {
-		h, err := testutil.New(root, w, hgt)
+	mount := func() *matrixtest.Harness {
+		h, err := matrixtest.New(root, w, hgt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -27,7 +27,7 @@ func assertWheelBurstEquivalent(t *testing.T, w, hgt int, root func(c *matrix.Ct
 		}
 		return h
 	}
-	sig := func(h *testutil.Harness) string { return screenSignature(h, w, hgt) }
+	sig := func(h *matrixtest.Harness) string { return screenSignature(h, w, hgt) }
 	sep := mount()
 	defer sep.Close()
 	for i := 0; i < n; i++ {
@@ -51,7 +51,7 @@ func assertWheelBurstEquivalent(t *testing.T, w, hgt int, root func(c *matrix.Ct
 }
 
 // screenSignature captures glyphs and background colours (highlight moves change only BG).
-func screenSignature(h *testutil.Harness, w, hgt int) string {
+func screenSignature(h *matrixtest.Harness, w, hgt int) string {
 	var sb strings.Builder
 	for y := 0; y < hgt; y++ {
 		for x := 0; x < w; x++ {
@@ -129,7 +129,7 @@ func TestWheelBurstSelectPopup(t *testing.T) {
 	}
 	assertWheelBurstEquivalent(t, 60, 24, func(c *matrix.Ctx) matrix.Node {
 		return ui.Select(ui.SelectProps{Options: opts, Value: "0", TestID: "sel"})
-	}, func(h *testutil.Harness) { h.ClickTestID("sel") }, 30, 12, term.MouseWheelDown, 2)
+	}, func(h *matrixtest.Harness) { h.ClickTestID("sel") }, 30, 12, term.MouseWheelDown, 2)
 }
 
 func TestWheelBurstComboboxDropdown(t *testing.T) {
@@ -139,7 +139,7 @@ func TestWheelBurstComboboxDropdown(t *testing.T) {
 	}
 	assertWheelBurstEquivalent(t, 60, 24, func(c *matrix.Ctx) matrix.Node {
 		return ui.Combobox(ui.ComboboxProps{Options: opts, AutoFocus: true, Style: style.Style{Width: style.Cells(30)}})
-	}, func(h *testutil.Harness) { h.Press(term.KeyDown) }, 5, 6, term.MouseWheelDown, 2)
+	}, func(h *matrixtest.Harness) { h.Press(term.KeyDown) }, 5, 6, term.MouseWheelDown, 2)
 }
 
 func TestWheelBurstScrollbar(t *testing.T) {

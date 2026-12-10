@@ -10,7 +10,7 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestTabsCollapseAndStepper(t *testing.T) {
@@ -67,7 +67,7 @@ func TestTabsCollapseAndStepper(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 44)
+	h, err := matrixtest.New(app, 80, 44)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestFloatingDialogDrawerNotificationsTooltipAndMenu(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestNotificationsFocusAndDynamicTooltip(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 120, 26)
+	h, err := matrixtest.New(app, 120, 26)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +498,7 @@ func TestNotificationsFocusAndDynamicTooltip(t *testing.T) {
 			),
 		)
 	}
-	hc, err := testutil.New(concApp, 50, 10)
+	hc, err := matrixtest.New(concApp, 50, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +563,7 @@ func TestOverlayBorderBGAndDarkModeLegibility(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 100, 30)
+	h, err := matrixtest.New(app, 100, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +616,7 @@ func TestDialogAndDrawerReturnFocusOnClose(t *testing.T) {
 	for _, kind := range []string{"dialog", "drawer"} {
 		var closeTo string // focus ID the OnClose handler moves focus to, if any
 		var svc matrix.RuntimeServices
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			open, setOpen := matrix.UseState(c, false)
 			svc = c.Services()
 			onClose := func() {
@@ -672,7 +672,7 @@ func TestMenuLongListScrollsToHighlight(t *testing.T) {
 	}
 	var got string
 	open := true
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.Menu(neo.MenuProps{Items: items, Open: &open, TestID: "m", Trigger: matrix.Text("Menu"),
 				OnSelect: func(it neo.MenuItem) { got = it.ID }}))
@@ -703,7 +703,7 @@ func TestTypewriterSurvivesShorterLines(t *testing.T) {
 	for _, mode := range []neo.TypewriterMode{neo.TypewriterWrite, neo.TypewriterDelete} {
 		var setLines func([]string)
 		shrunk, typed := false, ""
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			lines, sl := matrix.UseState(c, []string{"one", "two", "a longer third line"})
 			setLines = sl
 			return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},

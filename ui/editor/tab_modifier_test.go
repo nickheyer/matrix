@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
@@ -16,7 +16,7 @@ import (
 func TestTabIndentsLeavesModifiedTabToTheApplication(t *testing.T) {
 	doc := editor.NewDocument("one\ntwo")
 	var passed []term.KeyEvent // Tab keys that reached a global subscriber
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
 			if ev.Key == term.KeyTab || ev.Key == term.KeyBackTab {
 				passed = append(passed, ev.KeyEvent)

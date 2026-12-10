@@ -8,13 +8,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
-func mountCombobox(t *testing.T, w, h int, opts []ui.ComboboxOption, chosen *string, edit func(*ui.ComboboxProps)) *testutil.Harness {
+func mountCombobox(t *testing.T, w, h int, opts []ui.ComboboxOption, chosen *string, edit func(*ui.ComboboxProps)) *matrixtest.Harness {
 	t.Helper()
-	hr, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	hr, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		p := ui.ComboboxProps{
 			Options:   opts,
 			FocusID:   "cb",

@@ -4,7 +4,7 @@ IDE-style tiling and floating window manager for [Matrix](../../README.md) termi
 
 ## Features
 
-- **Immutable-friendly layout tree (`model.go`, `ops.go`):** Recursive binary `KindSplit` (`SplitHorizontal` / `SplitVertical`) and tabbed `KindTabs` nodes paired with z-ordered `FloatingWindow` overlays, canonical `Normalize()`, strict `Validate()`, and deep `Clone()`.
+- **Immutable-friendly layout tree (`model.go`, `ops.go`):** Recursive binary `KindSplit` (`SplitHorizontal` / `SplitVertical`) and tabbed `KindTabs` nodes paired with z-ordered `FloatingWindow` overlays, canonical `Normalize()`, strict `Validate()`, and deep `Clone()`. A floated pane remembers where it was tiled (`FloatingWindow.Home`), and `RedockFloating` puts it back there: into its tab group, or beside the node its own group was split against.
 - **JSON persistence (`serialize.go`):** Canonical `EncodeLayout` / `DecodeLayout` plus `MarshalJSON` / `UnmarshalJSON` for saving and restoring full workspace topologies.
 - **Pointer-captured drop-zone registry (`dropzone.go`):** `DropRegistry` tracks measured `KindTabs` bounds via `OnLayout` and resolves outer-25% edge zones (`ZoneLeft`, `ZoneRight`, `ZoneTop`, `ZoneBottom`), inner-50% merge (`ZoneCenter`), snap-to-edge docking, and drag-to-tear-off without relying on hit-test bubbling during active Matrix pointer capture.
 - **Workspace & floating windows (`workspace.go`, `floating.go`):** Interactive draggable splitters (`│` / `─`), pane component state and scroll offsets preserved across tab switches, splits, moves, float/dock and maximize/restore (pane bodies live in one keyed layer positioned over measured slots, each in a `matrix.Activity`), full-screen maximize/restore, z-ordered floating windows (stacked by `ZIndex` inside the workspace, below application portals, kept within the viewport when the terminal shrinks) with `Layer: true` damage-rect blitting, drag-move, bottom-right resize handle (`◢`), minimize-to-tray (`_`) & 1-click restore, dock-back (`⊞`), close (`×`), and standard `KeymapBindings`.
@@ -48,13 +48,12 @@ func main() {
 }
 ```
 
-## Demo
+## Example
 
-`cmd/dock-demo` is a small IDE workbench on `Workspace`: nested splits, tab groups, floating and minimized windows, drop zones, JSON save/load of the layout (`ctrl+s` / `ctrl+r` / `ctrl+o`), and the window keymap, which works from every pane, editors included (`ctrl+w m`/`f`/`w`/`c`, `ctrl+tab`, `alt+]`/`alt+[`). `ctrl+k` opens a palette of every action; F1 lists every shortcut.
+See [examples/workbench](../../examples/workbench) for a full IDE workbench combining `ext/dock` splits, tabs, and floating windows with `ui/editor` and `ext/syntax`:
 
 ```bash
-cd ext/dock
-go run ./cmd/dock-demo
+cd examples && go run ./workbench ../..
 ```
 
 ## Verification

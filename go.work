@@ -8,8 +8,17 @@ use (
 	./ext/ssh
 	./ext/syntax
 	./ext/web
+	./examples
 )
 
-// The extension modules require the core at a released version. Inside this repository that
-// version is this checkout, also before it has been tagged.
-replace github.com/nickheyer/matrix v1.0.0 => ./
+// The extension and example modules require the core and sibling extension modules at v1.0.0.
+// Inside this repository those versions resolve to this checkout.
+replace (
+	github.com/nickheyer/matrix v1.0.0 => ./
+	github.com/nickheyer/matrix/ext/dock v1.0.0 => ./ext/dock
+	github.com/nickheyer/matrix/ext/neo v1.0.0 => ./ext/neo
+	github.com/nickheyer/matrix/ext/router v1.0.0 => ./ext/router
+	github.com/nickheyer/matrix/ext/ssh v1.0.0 => ./ext/ssh
+	github.com/nickheyer/matrix/ext/syntax v1.0.0 => ./ext/syntax
+	github.com/nickheyer/matrix/ext/web v1.0.0 => ./ext/web
+)

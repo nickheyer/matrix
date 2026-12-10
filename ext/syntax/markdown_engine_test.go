@@ -6,7 +6,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 	"github.com/nickheyer/matrix/ui/editor"
 )
@@ -69,7 +69,7 @@ func TestMarkdownTreeSitterEngineDoesNotFallBackToChroma(t *testing.T) {
 
 	// ui.MarkdownWith renders a fence the factory declines as plain code.
 	src := strings.Join([]string{"```python", "def f(): return 1", "```", "", "```go", "package main", "```"}, "\n")
-	h, err := testutil.New(func(_ *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(_ *matrix.Ctx) matrix.Node {
 		return ui.MarkdownWith(ui.MarkdownProps{Source: src, Highlight: ts})
 	}, 60, 14)
 	if err != nil {

@@ -8,11 +8,11 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // pinCells is what the PinInput cells pin-cell-0..n-1 show, one rune per cell ('_' for empty).
-func pinCells(t *testing.T, h *testutil.Harness, n int) string {
+func pinCells(t *testing.T, h *matrixtest.Harness, n int) string {
 	t.Helper()
 	var sb strings.Builder
 	for i := range n {
@@ -37,7 +37,7 @@ func pinCells(t *testing.T, h *testutil.Harness, n int) string {
 // was typed, or holds the code at "", gets empty cells - not the rejected characters.
 func TestPinInputControlledEmptyValueIsShown(t *testing.T) {
 	var reported []string
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		pin, setPin := matrix.UseState(c, "")
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.PinInput(neo.PinInputProps{
@@ -69,7 +69,7 @@ func TestPinInputControlledEmptyValueIsShown(t *testing.T) {
 	}
 
 	// Controlled with no OnChange at all: the cells always show Value.
-	h2, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h2, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.PinInput(neo.PinInputProps{Controlled: true, Count: 4, FocusID: "pin", AutoFocus: true, TestID: "pin"}))
 	}, 60, 8)
@@ -85,7 +85,7 @@ func TestPinInputControlledEmptyValueIsShown(t *testing.T) {
 
 	// Uncontrolled: DefaultValue seeds the code and typing edits it.
 	var completed string
-	h3, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h3, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.PinInput(neo.PinInputProps{DefaultValue: "12", Count: 4, FocusID: "pin", AutoFocus: true, TestID: "pin",
 				OnChange: func(string) {}, OnComplete: func(s string) { completed = s }}))
@@ -109,7 +109,7 @@ func TestPinInputControlledEmptyValueIsShown(t *testing.T) {
 func TestPinInputIgnoresControlAndSpaceRunes(t *testing.T) {
 	var last string
 	changes := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		pin, setPin := matrix.UseState(c, "")
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.PinInput(neo.PinInputProps{

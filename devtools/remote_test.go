@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/runtime"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 )
@@ -94,11 +93,11 @@ func TestRemoteClientCallTimesOutOnSilentServer(t *testing.T) {
 // synchronized across all of them.
 func TestRemoteAppReconnectAndTeardownAreRaceFree(t *testing.T) {
 	target := func(c *matrix.Ctx) matrix.Node { return matrix.Text("target") }
-	startTarget := func(sock string) (*runtime.Engine, *RemoteServer) {
-		opts := runtime.DefaultOptions()
+	startTarget := func(sock string) (*matrix.Engine, *RemoteServer) {
+		opts := matrix.DefaultOptions()
 		opts.Terminal = term.NewMemoryTerminal(40, 10)
 		opts.Headless = true
-		eng, err := runtime.NewEngine(target, opts)
+		eng, err := matrix.NewEngine(target, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,11 +112,11 @@ func TestRemoteAppReconnectAndTeardownAreRaceFree(t *testing.T) {
 	_, srv1 := startTarget(sock)
 
 	mem := term.NewMemoryTerminal(100, 30)
-	opts := runtime.DefaultOptions()
+	opts := matrix.DefaultOptions()
 	opts.Terminal = mem
 	opts.DisableProbe = true
 	opts.EnableDevTools = false
-	viewer, err := runtime.NewEngine(RemoteApp(nil, sock), opts)
+	viewer, err := matrix.NewEngine(RemoteApp(nil, sock), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,13 +212,13 @@ func TestRemoteSnapshotDuringStartupIsRaceFree(t *testing.T) {
 		}
 	}()
 
-	opts := runtime.DefaultOptions()
+	opts := matrix.DefaultOptions()
 	opts.Terminal = term.NewMemoryTerminal(80, 24)
 	opts.DisableProbe = true
 	opts.EnableDevTools = true
 	opts.DevToolsSock = sock
 	opts.DevToolsServerFactory = serveUnixCloser
-	eng, err := runtime.NewEngine(app, opts)
+	eng, err := matrix.NewEngine(app, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

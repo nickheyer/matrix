@@ -9,7 +9,7 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // widgetRenderModes are the two ways a widget is drawn: text cells, and pixel strips on a
@@ -29,7 +29,7 @@ func widgetLook(t *testing.T, rm neo.RenderMode, mode neo.Mode, node matrix.Node
 		caps.CellHeightPx = 20
 		mem.SetCapabilities(caps)
 	}
-	hr, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	hr, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: mode, InitialRenderMode: rm},
 			matrix.Box(matrix.HostProps{Style: style.Style{Padding: style.Pad(1)}}, node))
 	}, w, h, matrix.WithTerminal(mem))

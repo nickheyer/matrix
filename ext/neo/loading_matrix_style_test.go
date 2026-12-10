@@ -6,14 +6,14 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // A LoadingMatrix's Style applies to its outer column - size, margin, alignment and the
 // like - and the column still centres the grid over the label.
 func TestLoadingMatrixStyleIsApplied(t *testing.T) {
-	mount := func(st style.Style) *testutil.Harness {
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	mount := func(st style.Style) *matrixtest.Harness {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 				matrix.Col(matrix.HostProps{TestID: "box", Style: style.Style{Width: style.Cells(40)}},
 					neo.LoadingMatrix(neo.LoadingMatrixProps{Label: "Wait", TestID: "lm", Style: st})))

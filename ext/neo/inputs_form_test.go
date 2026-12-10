@@ -6,10 +6,9 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
-	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
 )
 
 func TestInputPasswordPinAndForm(t *testing.T) {
@@ -103,7 +102,7 @@ func TestInputPasswordPinAndForm(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 70, 34)
+	h, err := matrixtest.New(app, 70, 34)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +250,7 @@ func TestNumberStepSwitchRadioRangeAndSelect(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 70, 24)
+	h, err := matrixtest.New(app, 70, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +371,7 @@ func TestRangeFocusInputUndoControlledFormRadioSelectClear(t *testing.T) {
 			)
 		}
 
-		h, err := testutil.New(app, 60, 20)
+		h, err := matrixtest.New(app, 60, 20)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -526,7 +525,7 @@ func TestRangeFocusInputUndoControlledFormRadioSelectClear(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(formApp, 70, 26)
+	h, err := matrixtest.New(formApp, 70, 26)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,7 +609,7 @@ func TestRangeFocusInputUndoControlledFormRadioSelectClear(t *testing.T) {
 			}),
 		)
 	}
-	hi, err := testutil.New(implicitApp, 40, 8)
+	hi, err := matrixtest.New(implicitApp, 40, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,10 +622,10 @@ func TestRangeFocusInputUndoControlledFormRadioSelectClear(t *testing.T) {
 
 // mountTestInput mounts a controlled, auto-focused Input inside a box width cells wide and
 // returns the harness plus a pointer to the live value.
-func mountTestInput(t *testing.T, initial string, width int, password bool) (*testutil.Harness, *string) {
+func mountTestInput(t *testing.T, initial string, width int, password bool) (*matrixtest.Harness, *string) {
 	t.Helper()
 	val := initial
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, initial)
 		val = v
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
@@ -641,10 +640,10 @@ func mountTestInput(t *testing.T, initial string, width int, password bool) (*te
 }
 
 // inputCaret returns the node carrying the Input's hardware cursor request.
-func inputCaret(t *testing.T, h *testutil.Harness) *layout.Node {
+func inputCaret(t *testing.T, h *matrixtest.Harness) *matrixtest.Node {
 	t.Helper()
-	var find func(n *layout.Node) *layout.Node
-	find = func(n *layout.Node) *layout.Node {
+	var find func(n *matrixtest.Node) *matrixtest.Node
+	find = func(n *matrixtest.Node) *matrixtest.Node {
 		if n == nil || n.Cursor.Active {
 			return n
 		}
@@ -739,7 +738,7 @@ func TestInputPasteDropsControlCharacters(t *testing.T) {
 func TestNumberStepDecimalStepsLandOnDecimals(t *testing.T) {
 	var got []float64
 	limit := 1.0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, 0.0)
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.NumberStep(neo.NumberStepProps{Value: v, Step: 0.1, Max: &limit, Precision: 1, FocusID: "ns",
@@ -769,7 +768,7 @@ func TestSelectLongListScrollsToHighlight(t *testing.T) {
 		opts = append(opts, neo.SelectOption{Value: fmt.Sprintf("v%02d", i), Label: fmt.Sprintf("Option %02d", i)})
 	}
 	var got string
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 			neo.Select(neo.SelectProps{Options: opts, FocusID: "sel", TestID: "sel", OnChange: func(s string) { got = s }}))
 	}, 60, 20)
@@ -802,7 +801,7 @@ func TestSelectLongListScrollsToHighlight(t *testing.T) {
 func TestPinInputPasteSkipsSpacesAndSeparators(t *testing.T) {
 	for _, code := range []string{"123 456", "123-456", " 12 34 56\n"} {
 		var completed string
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight},
 				neo.PinInput(neo.PinInputProps{Count: 3, Groups: 2, FocusID: "pin", AutoFocus: true,
 					OnComplete: func(s string) { completed = s }}))

@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // Tests for behaviour that spans the foundation, component and overlay slices.
@@ -76,7 +76,7 @@ func TestFidelityNonSkeletonSurfacesDoNotTick(t *testing.T) {
 			)
 		}))
 	}
-	h, err := testutil.NewWithOptions(app, 60, 8, matrix.WithTerminal(mem))
+	h, err := matrixtest.NewWithOptions(app, 60, 8, matrix.WithTerminal(mem))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestFidelityNonSkeletonSurfacesDoNotTick(t *testing.T) {
 // inverted NeoPill fill: the label keeps its role colour on the page background.
 func TestFidelityFilledButtonAndDialogUseOpaquePanel(t *testing.T) {
 	pal := DefaultLightPalette()
-	label := func(h *testutil.Harness, text string) term.Cell {
+	label := func(h *matrixtest.Harness, text string) term.Cell {
 		t.Helper()
 		n := h.FindByText(text)
 		if n == nil || n.Rect.Empty() {
@@ -209,7 +209,7 @@ func TestKittyOverlayShadowKeepsPageContentBeneath(t *testing.T) {
 			)
 		}))
 	}
-	h, err := testutil.NewWithOptions(app, 80, 24, matrix.WithTerminal(mem))
+	h, err := matrixtest.NewWithOptions(app, 80, 24, matrix.WithTerminal(mem))
 	if err != nil {
 		t.Fatal(err)
 	}

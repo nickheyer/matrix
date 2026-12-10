@@ -5,7 +5,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -14,7 +14,7 @@ import (
 func TestModalActionFocusIsNotOverridden(t *testing.T) {
 	pr := &listProbe{}
 	var setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		setOpen = so
 		svc := c.Services()
@@ -66,7 +66,7 @@ func TestModalActionFocusIsNotOverridden(t *testing.T) {
 func TestModalMouseCloseRestoresFocus(t *testing.T) {
 	pr := &listProbe{}
 	var setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		setOpen = so
 		return matrix.Col(matrix.HostProps{},
@@ -97,7 +97,7 @@ func TestModalMouseCloseRestoresFocus(t *testing.T) {
 func TestCommandPaletteCommandFocusIsKept(t *testing.T) {
 	pr := &listProbe{}
 	var setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		setOpen = so
 		svc := c.Services()
@@ -127,7 +127,7 @@ func TestCommandPaletteCommandFocusIsKept(t *testing.T) {
 // inline editor such as "Rename") must keep that focus once the menu closes.
 func TestContextMenuItemFocusIsKept(t *testing.T) {
 	pr := &listProbe{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		renaming, setRenaming := matrix.UseState(c, false)
 		svc := c.Services()
 		var rename matrix.Node
@@ -177,7 +177,7 @@ func TestContextMenuItemFocusIsKept(t *testing.T) {
 // The Modal's own container must not become an extra, invisible Tab stop between the dialog's
 // controls, and clicking non-interactive dialog content must not blur the focused control.
 func TestModalContainerIsNotAnExtraTabStop(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.Modal(ui.ModalProps{Open: true, Title: "Rename"},
 			matrix.Text("Choose a new name for the file"),
 			ui.TextInput(ui.TextInputProps{FocusID: "name", AutoFocus: true}),
@@ -213,7 +213,7 @@ func TestModalContainerIsNotAnExtraTabStop(t *testing.T) {
 // widget behind its backdrop, exactly like one opened later.
 func TestModalOpenAtMountTrapsKeys(t *testing.T) {
 	pr := &listProbe{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, true)
 		return matrix.Col(matrix.HostProps{},
 			probeList(pr, "list", true),

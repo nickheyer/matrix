@@ -13,9 +13,11 @@ import (
 
 // ModalProps configures an overlay dialog rendered via Portal with translucent backdrop & focus trap.
 type ModalProps struct {
-	Open    bool
-	Title   string
-	Width   style.Dimension
+	Open  bool
+	Title string
+	Width style.Dimension
+	// Height fixes the card's height; its body then is that tall too, and a child with
+	// FlexGrow fills it. Left auto, the card is as tall as its content.
 	Height  style.Dimension
 	OnClose func()
 	Footer  matrix.Node
@@ -73,6 +75,13 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 	bodyPad := style.PadXY(0, 1)
 	// The scrollable viewport is the body's inner height (its rect minus vertical padding).
 	maxScroll := max(0, contentRect.H-max(1, bodyRect.H-bodyPad.Vertical()))
+	// A card with a height of its own gives its body one too: the content is at least that
+	// tall, so a growing child fills it. (Not for a card sized by its content, which would
+	// then never shrink again.)
+	contentMin := 0
+	if !cardStyle.Height.IsAuto() {
+		contentMin = max(0, bodyRect.H-bodyPad.Vertical())
+	}
 	if scrollY > maxScroll {
 		scrollY = maxScroll
 	}
@@ -117,7 +126,7 @@ func modalComponent(c *matrix.Ctx, mp modalComponentProps) matrix.Node {
 		matrix.Col(
 			matrix.HostProps{
 				OnLayout: onContentMeasure,
-				Style:    style.Style{NoShrink: true, Gap: 0},
+				Style:    style.Style{NoShrink: true, Gap: 0, MinHeight: contentMin},
 			},
 			mp.children...,
 		),
@@ -189,11 +198,13 @@ type Command struct {
 
 // CommandPaletteProps configures a Raycast/VSCode-style Ctrl+K fuzzy command launcher.
 type CommandPaletteProps struct {
-	Open     bool
-	Commands []Command
-	OnClose  func()
-	TestID   string      // names the palette card
-	Style    style.Style // laid over the palette card's own style
+	Open        bool
+	Commands    []Command
+	OnClose     func()
+	Placeholder string      // Hint in the empty query input; "" means "Type a command..."
+	Empty       string      // Shown when no command matches; "" means "No matching commands"
+	TestID      string      // names the palette card
+	Style       style.Style // laid over the palette card's own style
 }
 
 // CommandPalette renders a fuzzy-searchable command overlay via Portal.
@@ -399,7 +410,11 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 		).WithKey("cmd-"+cmd.ID))
 	}
 	if len(rows) == 0 {
-		rows = append(rows, matrix.Text("  No matching commands", style.Style{FG: th.TextMuted}))
+		empty := p.Empty
+		if empty == "" {
+			empty = "No matching commands"
+		}
+		rows = append(rows, matrix.Text("  "+empty, style.Style{FG: th.TextMuted, TextWrap: style.WrapTruncate}))
 	}
 
 	var scrollbar matrix.Node
@@ -417,6 +432,10 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 
 	if cardStyle.BorderTitle == "" {
 		cardStyle.BorderTitle = fmt.Sprintf("Command Palette (%d/%d)", min(len(filtered), sel+1), len(filtered))
+	}
+	placeholder := p.Placeholder
+	if placeholder == "" {
+		placeholder = "Type a command..."
 	}
 
 	return matrix.Portal(
@@ -461,7 +480,7 @@ func commandPaletteComponent(c *matrix.Ctx, p CommandPaletteProps) matrix.Node {
 				},
 				TextInput(TextInputProps{
 					Value:       query,
-					Placeholder: "Type a command...",
+					Placeholder: placeholder,
 					Prefix:      "⌘",
 					FocusID:     "command-palette-input",
 					AutoFocus:   true,

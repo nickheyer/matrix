@@ -5,18 +5,17 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
-	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
 )
 
 // openMenuHarness mounts an open Menu (TestID "m") of items and records the item Enter or a
 // click picks into *picked.
-func openMenuHarness(t *testing.T, items []neo.MenuItem, picked *string) *testutil.Harness {
+func openMenuHarness(t *testing.T, items []neo.MenuItem, picked *string) *matrixtest.Harness {
 	t.Helper()
 	open := true
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight, InitialRenderMode: neo.RenderText},
 			neo.Menu(neo.MenuProps{Open: &open, TestID: "m", Trigger: matrix.Text("Menu"), Items: items,
 				OnSelect: func(it neo.MenuItem) { *picked = it.ID }}))
@@ -28,7 +27,7 @@ func openMenuHarness(t *testing.T, items []neo.MenuItem, picked *string) *testut
 	return h
 }
 
-func menuRow(t *testing.T, h *testutil.Harness, id string) *layout.Node {
+func menuRow(t *testing.T, h *matrixtest.Harness, id string) *matrixtest.Node {
 	t.Helper()
 	n := h.FindByTestID("m-item-" + id)
 	if n == nil {
@@ -37,7 +36,7 @@ func menuRow(t *testing.T, h *testutil.Harness, id string) *layout.Node {
 	return n
 }
 
-func menuRowBG(t *testing.T, h *testutil.Harness, id string) style.Color {
+func menuRowBG(t *testing.T, h *matrixtest.Harness, id string) style.Color {
 	t.Helper()
 	n := menuRow(t, h, id)
 	return h.CellAt(n.Rect.X, n.Rect.Y).BG

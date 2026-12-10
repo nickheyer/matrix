@@ -77,13 +77,12 @@ func main() {
 }
 ```
 
-## Demo
+## Example
 
-[`cmd/ssh-demo`](cmd/ssh-demo) is a multi-user server: each session shows its own metadata, everyone online, and a shared activity feed with chat. With no flags it listens on `127.0.0.1:2222` with a new host key and prints the `ssh` command to connect. Flags: `-addr`, `-hostkey FILE` (persisted host key), `-auth none|password|keys`, `-password`, `-keys FILE`.
+See [examples/ssh](../../examples/ssh) for a multi-user SSH lobby server with per-session metadata and shared live activity:
 
 ```bash
-cd ext/ssh
-go run ./cmd/ssh-demo
+cd examples && go run ./ssh
 ```
 
 ## Verification

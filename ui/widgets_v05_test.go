@@ -10,13 +10,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 func TestPopoverAnchoredAndDismissesOnEscapeOrOutsideClick(t *testing.T) {
 	closedCount := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, setOpen := matrix.UseState(c, false)
 		return matrix.Box(
 			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(2)}},
@@ -74,7 +74,7 @@ func TestPopoverAnchoredAndDismissesOnEscapeOrOutsideClick(t *testing.T) {
 }
 
 func TestTooltipShowsAfterHoverDelayAndHidesOnLeave(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Box(
 			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(4)}},
 			ui.Tooltip(ui.TooltipProps{
@@ -119,7 +119,7 @@ func TestTooltipShowsAfterHoverDelayAndHidesOnLeave(t *testing.T) {
 
 func TestContextMenuOpensOnRightClickAndInvokesAction(t *testing.T) {
 	chosen := ""
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.ContextMenu(ui.ContextMenuProps{
 			TestID: "ctx-menu",
 			Style:  style.Style{Width: style.Pct(100), Height: style.Pct(100)},
@@ -168,7 +168,7 @@ func TestComboboxSingleAndMultiSelectFuzzyFiltering(t *testing.T) {
 		{Value: "py", Label: "Python", Description: "scripting"},
 	}
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, "")
 		mv, setMV := matrix.UseState(c, []string{})
 		return matrix.Col(
@@ -246,7 +246,7 @@ func TestFileBrowserListsExpandsFiltersAndOpensFiles(t *testing.T) {
 	}
 
 	var opened ui.FileEntry
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.FileBrowser(ui.FileBrowserProps{
 			RootDir:   tmp,
 			AutoFocus: true,

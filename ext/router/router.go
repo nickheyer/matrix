@@ -30,12 +30,15 @@ type RouterProps struct {
 	// again (a package variable, a memoized value) costs nothing, and a table built anew by
 	// every render is compiled again only when its paths differ. A slice that is passed
 	// again must not have been modified in place.
-	Routes            []Route
-	InitialPath       string
-	InitialHistory    *Snapshot
-	History           *History
-	NotFound          func(c *matrix.Ctx) matrix.Node
-	FallbackTitle     string
+	Routes         []Route
+	InitialPath    string
+	InitialHistory *Snapshot
+	History        *History
+	NotFound       func(c *matrix.Ctx) matrix.Node
+	FallbackTitle  string
+	// EnableHistoryKeys binds Alt+Left and Alt+Right to Back and Forward. The focused element
+	// sees keys first: a text input that moves by words on Alt+arrows keeps them while it has
+	// the focus. Capture the keys with matrix.UseKeyCapture where history should win.
 	EnableHistoryKeys bool
 	OnNavigate        func(from, to Location)
 	OnBlocked         func(reason string, to Location)

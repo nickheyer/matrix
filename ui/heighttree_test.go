@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/fiber"
-	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/internal/fiber"
+	"github.com/nickheyer/matrix/internal/layout"
 	"github.com/nickheyer/matrix/style"
 )
 

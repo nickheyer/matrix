@@ -6,7 +6,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // A Typewriter whose Lines go from some to none and back keeps rendering (it runs the same
@@ -15,7 +15,7 @@ func TestTypewriterLinesEmptiedAndRefilled(t *testing.T) {
 	for _, mode := range []neo.TypewriterMode{neo.TypewriterWrite, neo.TypewriterDelete} {
 		var setLines func([]string)
 		var renderErr error
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			lines, set := matrix.UseState(c, []string(nil))
 			setLines = set
 			return matrix.ErrorBoundary(matrix.ErrorBoundaryProps{

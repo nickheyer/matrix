@@ -14,7 +14,7 @@ import (
 	"github.com/nickheyer/matrix/devtools"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func dtMemoLeaf(c *matrix.Ctx, n int) matrix.Node {
@@ -56,7 +56,7 @@ func TestDevToolsAllTabsInteractionsAndSlowRenders(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.NewWithOptions(app, 100, 26, devtools.Option())
+	h, err := matrixtest.NewWithOptions(app, 100, 26, devtools.Option())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +236,7 @@ func TestDevToolsWithUnixSocketRPCAndRemoteLifecycle(t *testing.T) {
 	_ = rawConn.Close()
 
 	// Launch RemoteApp TUI connected to live socket, toggle flash ('f') and switch to Tree ('2') for remote highlight!
-	remoteH, err := testutil.New(devtools.RemoteApp(cl, sockPath), 100, 22)
+	remoteH, err := matrixtest.New(devtools.RemoteApp(cl, sockPath), 100, 22)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestDevToolsWithUnixSocketRPCAndRemoteLifecycle(t *testing.T) {
 	_ = cl.Close()
 
 	// Also test unconnected RemoteApp showing empty Flamegraph message on tab '3'.
-	unconnH, err := testutil.New(devtools.RemoteApp(nil, shortTempSock(t, "missing.sock")), 90, 20)
+	unconnH, err := matrixtest.New(devtools.RemoteApp(nil, shortTempSock(t, "missing.sock")), 90, 20)
 	if err != nil {
 		t.Fatal(err)
 	}

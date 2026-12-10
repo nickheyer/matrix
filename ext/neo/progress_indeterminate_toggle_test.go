@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // A mounted Progress can switch between indeterminate and determinate: it runs the same hooks
@@ -16,7 +16,7 @@ func TestProgressTogglesIndeterminateOnTheSameInstance(t *testing.T) {
 	for _, startIndet := range []bool{false, true} {
 		var setIndet func(bool)
 		var renderErr error
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			indet, set := matrix.UseState(c, startIndet)
 			setIndet = set
 			return matrix.ErrorBoundary(matrix.ErrorBoundaryProps{

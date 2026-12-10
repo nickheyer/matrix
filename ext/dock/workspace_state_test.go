@@ -10,12 +10,12 @@ import (
 	"github.com/nickheyer/matrix/ext/dock"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // testWorkspace mounts a controlled Workspace whose panes are click counters ("<id>=<n>").
 type testWorkspace struct {
-	h       *testutil.Harness
+	h       *matrixtest.Harness
 	current dock.Layout
 	set     func(dock.Layout)
 	renders map[string]*atomic.Int64
@@ -65,7 +65,7 @@ func newTestWorkspace(t *testing.T, initial dock.Layout, w, hgt int) *testWorksp
 			extra,
 		)
 	}
-	h, err := testutil.New(app, w, hgt)
+	h, err := matrixtest.New(app, w, hgt)
 	if err != nil {
 		t.Fatal(err)
 	}

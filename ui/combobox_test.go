@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -16,7 +16,7 @@ import (
 func TestComboboxOptionsReplacedWithSameLength(t *testing.T) {
 	var setOpts func([]ui.ComboboxOption)
 	var selected string
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		opts, so := matrix.UseState(c, []ui.ComboboxOption{
 			{Value: "a", Label: "Apple"}, {Value: "b", Label: "Banana"},
 		})
@@ -52,7 +52,7 @@ func TestComboboxOptionsReplacedWithSameLength(t *testing.T) {
 // Same for a filtered (non-empty query) list.
 func TestComboboxFilteredOptionsReplacedWithSameLength(t *testing.T) {
 	var setOpts func([]ui.ComboboxOption)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		opts, so := matrix.UseState(c, []ui.ComboboxOption{
 			{Value: "x1", Label: "xray one"}, {Value: "y", Label: "yak"},
 		})
@@ -79,7 +79,7 @@ func TestComboboxFilteredOptionsReplacedWithSameLength(t *testing.T) {
 func TestCommandPaletteRunsCurrentCommandClosure(t *testing.T) {
 	var setN func(int)
 	result := -1
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, sn := matrix.UseState(c, 0)
 		setN = sn
 		return ui.CommandPalette(ui.CommandPaletteProps{
@@ -109,7 +109,7 @@ func TestCommandPaletteRunsCurrentCommandClosure(t *testing.T) {
 // Tabbing away from an open Combobox collapses its dropdown (WAI-ARIA combobox), with its
 // full-screen click catcher, instead of leaving it over the field the user moved to.
 func TestComboboxClosesWhenFocusLeaves(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, "")
 		return matrix.Col(matrix.HostProps{},
 			ui.Combobox(ui.ComboboxProps{
@@ -142,7 +142,7 @@ func TestComboboxClosesWhenFocusLeaves(t *testing.T) {
 // A query longer than the trigger keeps the caret inside the box, right after the last typed
 // character (the field scrolls like a text input instead of truncating with "…").
 func TestComboboxLongQueryKeepsCaretInside(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.Combobox(ui.ComboboxProps{
 			Options:     []ui.ComboboxOption{{Value: "a", Label: "Apple"}},
 			AllowCustom: true,
@@ -172,7 +172,7 @@ func TestComboboxLongQueryKeepsCaretInside(t *testing.T) {
 // Backspace in the query removes one user-perceived character, never part of an emoji
 // sequence or a letter's combining accent.
 func TestComboboxBackspaceRemovesWholeGraphemeCluster(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.Combobox(ui.ComboboxProps{
 			Options:     []ui.ComboboxOption{{Value: "a", Label: "Apple"}},
 			AllowCustom: true,

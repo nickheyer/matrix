@@ -8,13 +8,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 func TestVariableHeightVirtualListScrollsAndSelectsAccurately(t *testing.T) {
 	selected := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		sel, setSel := matrix.UseState(c, 0)
 		return ui.VirtualList(ui.VirtualListProps{
 			ItemCount: 50,
@@ -90,7 +90,7 @@ func TestVirtualTableProResizeReorderPinningAndInlineEdit(t *testing.T) {
 		{Key: "status", Title: "Status", Width: style.Cells(8), Pin: ui.PinRight},
 	}
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		sel, setSel := matrix.UseState(c, 0)
 		_, setVer := matrix.UseStateFunc(c, 0)
 		return ui.VirtualTable(ui.VirtualTableProps{
@@ -218,7 +218,7 @@ func TestVirtualTableProResizeReorderPinningAndInlineEdit(t *testing.T) {
 // selection; counting the (shorter) rows below it instead skips whole pages of tall rows.
 func TestVariableHeightVirtualListPageUpMovesOnePage(t *testing.T) {
 	sel := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		s, setSel := matrix.UseState(c, 12)
 		sel = s
 		return ui.VirtualList(ui.VirtualListProps{

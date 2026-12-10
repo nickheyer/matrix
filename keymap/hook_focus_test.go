@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -48,7 +48,7 @@ func TestKeymapHandleFollowsFocusForScopedBindings(t *testing.T) {
 		keymap.Binding{ID: "edit-when", Title: "WhenEditor", Keys: []string{"ctrl+w"},
 			When: func(ctx keymap.EvalContext) bool { return ctx.FocusID == "editor" }},
 	)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{},
 			ui.TextInput(ui.TextInputProps{FocusID: "list", AutoFocus: true}),
 			ui.TextInput(ui.TextInputProps{FocusID: "editor"}),
@@ -103,7 +103,7 @@ func TestKeymapWithoutScopedBindingsIgnoresFocusMoves(t *testing.T) {
 		km := keymap.UseKeymap(c, reg)
 		return matrix.Text(km.Mode)
 	}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{},
 			ui.TextInput(ui.TextInputProps{FocusID: "a", AutoFocus: true}),
 			ui.TextInput(ui.TextInputProps{FocusID: "b"}),
@@ -137,7 +137,7 @@ func TestKeymapUnmountMidChordIsQuiet(t *testing.T) {
 	}
 	var setShow func(bool)
 	rootRenders := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rootRenders++
 		show, set := matrix.UseState(c, true)
 		setShow = set

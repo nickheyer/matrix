@@ -9,7 +9,7 @@ import (
 
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // kittyRig drives a DiffRenderer and mirrors every emitted byte into one simulator per terminal
@@ -17,7 +17,7 @@ import (
 type kittyRig struct {
 	t     *testing.T
 	dr    *term.DiffRenderer
-	sims  []*testutil.KittySim
+	sims  []*matrixtest.KittySim
 	out   bytes.Buffer
 	clock time.Time
 	caps  term.Capabilities
@@ -30,9 +30,9 @@ func newKittyRig(t *testing.T, w, h int) *kittyRig {
 		dr:    term.NewDiffRenderer(w, h, style.ProfileTrueColor),
 		clock: time.Unix(1_700_000_000, 0),
 		caps:  term.Capabilities{ColorProfile: style.ProfileTrueColor, KittyGraphics: true, CellWidthPx: 4, CellHeightPx: 8},
-		sims: []*testutil.KittySim{
-			testutil.NewKittySim(testutil.KittyDialectKitty),
-			testutil.NewKittySim(testutil.KittyDialectKonsole),
+		sims: []*matrixtest.KittySim{
+			matrixtest.NewKittySim(matrixtest.KittyDialectKitty),
+			matrixtest.NewKittySim(matrixtest.KittyDialectKonsole),
 		},
 	}
 	r.dr.Back.Caps = r.caps
@@ -51,10 +51,10 @@ func (r *kittyRig) feed(raw string) {
 }
 
 // only restricts the rig to one terminal dialect.
-func (r *kittyRig) only(d testutil.KittyDialect) *testutil.KittySim {
+func (r *kittyRig) only(d matrixtest.KittyDialect) *matrixtest.KittySim {
 	for _, sim := range r.sims {
 		if sim.Dialect == d {
-			r.sims = []*testutil.KittySim{sim}
+			r.sims = []*matrixtest.KittySim{sim}
 			return sim
 		}
 	}
@@ -252,7 +252,7 @@ func TestKittyStoreUploadsOnceAndReplacesAtomically(t *testing.T) {
 		if sim.PlacementCount() != 0 {
 			t.Fatalf("[%s] %d placements survived ClearGraphics", sim.Dialect, sim.PlacementCount())
 		}
-		if sim.Dialect == testutil.KittyDialectKitty && sim.StoredImages() != 0 {
+		if sim.Dialect == matrixtest.KittyDialectKitty && sim.StoredImages() != 0 {
 			t.Fatalf("[kitty] %d images still stored after ClearGraphics", sim.StoredImages())
 		}
 		if sim.Stats.DeleteAlls != 0 {
@@ -589,7 +589,7 @@ func TestKittyStoreRandomizedFramesKeepBothTerminalsConsistent(t *testing.T) {
 			}
 			for _, sim := range r.sims {
 				sim.Consume(t, "clear", cg.String())
-				if sim.PlacementCount() != 0 || (sim.Dialect == testutil.KittyDialectKitty && sim.StoredImages() != 0) {
+				if sim.PlacementCount() != 0 || (sim.Dialect == matrixtest.KittyDialectKitty && sim.StoredImages() != 0) {
 					t.Fatalf("[%s] ClearGraphics left placements=%d images=%d", sim.Dialect, sim.PlacementCount(), sim.StoredImages())
 				}
 			}
@@ -644,7 +644,7 @@ func TestKittyStoreRecoversAfterSuspendResume(t *testing.T) {
 // error reply must heal the store: everything is uploaded again and the surface comes back.
 func TestKittyStoreHealsFromErrorRepliesAfterKonsoleClearHistory(t *testing.T) {
 	r := newKittyRig(t, 40, 12)
-	sim := r.only(testutil.KittyDialectKonsole)
+	sim := r.only(matrixtest.KittyDialectKonsole)
 	a := gradient(24, 16, 10)
 	b := gradient(24, 16, 90)
 	steady := gradient(24, 16, 170)
@@ -882,7 +882,7 @@ func TestInvalidateGraphicsReemitsSixelAndClearFreesForgottenImages(t *testing.T
 		t.Fatalf("the forgotten image must be freed even when the next frame places nothing: %q", raw)
 	}
 	for _, sim := range r2.sims {
-		if sim.Dialect == testutil.KittyDialectKitty && sim.StoredImages() != 0 {
+		if sim.Dialect == matrixtest.KittyDialectKitty && sim.StoredImages() != 0 {
 			t.Fatalf("[kitty] %d images still stored", sim.StoredImages())
 		}
 	}

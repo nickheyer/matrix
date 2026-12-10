@@ -6,7 +6,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // An Accordion follows its OpenID when the parent changes it after mount (to another item
@@ -16,7 +16,7 @@ func TestAccordionFollowsOpenIDAfterMount(t *testing.T) {
 	var setOpenID func(string)
 	var bump func(func(int) int)
 	track := true
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		id, set := matrix.UseState(c, "a1")
 		openID, setOpenID = id, set
 		n, b := matrix.UseStateFunc(c, 0)

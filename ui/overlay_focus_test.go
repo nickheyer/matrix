@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -55,7 +55,7 @@ func probeList(pr *listProbe, id string, autoFocus bool) matrix.Node {
 func TestContextMenuRestoresFocusOnClose(t *testing.T) {
 	pr := &listProbe{}
 	invoked := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.ContextMenu(ui.ContextMenuProps{
 			Items: []ui.MenuItem{{ID: "a", Label: "Alpha", OnSelect: func() { invoked++ }}},
 		}, probeList(pr, "list", true))
@@ -102,7 +102,7 @@ func TestContextMenuRestoresFocusOnClose(t *testing.T) {
 func TestModalTrapsAndRestoresFocus(t *testing.T) {
 	pr := &listProbe{}
 	var setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		setOpen = so
 		return matrix.Col(matrix.HostProps{},
@@ -144,7 +144,7 @@ func TestModalTrapsAndRestoresFocus(t *testing.T) {
 func TestModalWithAutoFocusInputRestoresFocus(t *testing.T) {
 	first, second := &listProbe{}, &listProbe{}
 	var setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		setOpen = so
 		return matrix.Col(matrix.HostProps{},
@@ -175,7 +175,7 @@ func TestModalWithAutoFocusInputRestoresFocus(t *testing.T) {
 func TestCommandPaletteRestoresFocus(t *testing.T) {
 	first, second := &listProbe{}, &listProbe{}
 	var setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		setOpen = so
 		return matrix.Col(matrix.HostProps{},
@@ -202,7 +202,7 @@ func TestCommandPaletteRestoresFocus(t *testing.T) {
 // Escape inside a Select's open dropdown that lives in a Modal closes only the dropdown.
 func TestEscapeClosesInnermostOverlayFirst(t *testing.T) {
 	closed := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, true)
 		val, setVal := matrix.UseState(c, "a")
 		return ui.Modal(ui.ModalProps{Open: open, Title: "Settings", OnClose: func() { closed++; so(false) }},
@@ -238,7 +238,7 @@ func TestEscapeClosesInnermostOverlayFirst(t *testing.T) {
 // keep focus on the Modal's auto-focused control instead of re-grabbing it for the dialog.
 func TestModalFocusUnderStrictMode(t *testing.T) {
 	pr := &listProbe{}
-	h, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, false)
 		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
 			if ev.Matches("ctrl+p") {
@@ -276,7 +276,7 @@ func TestModalFocusUnderStrictMode(t *testing.T) {
 // A Tooltip with rich Content taller than the hard-coded 4-row guess must still be placed above
 // its anchor (PlacementTopCenter default) without covering it.
 func TestTooltipRichContentDoesNotCoverAnchor(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Box(matrix.HostProps{Style: style.Style{Padding: style.PadTRBL(14, 0, 0, 20)}},
 			ui.Tooltip(ui.TooltipProps{
 				Delay:  -1,
@@ -309,7 +309,7 @@ func TestTooltipRichContentDoesNotCoverAnchor(t *testing.T) {
 // Scrolling a Modal body to the end reveals its last line (the scroll range ignored the body's
 // vertical padding, leaving the final lines unreachable).
 func TestModalBodyScrollsToLastLine(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		body := make([]matrix.Node, 40)
 		for i := range body {
 			body[i] = matrix.Text(fmt.Sprintf("line-%02d", i)).WithKey(fmt.Sprint(i))
@@ -332,7 +332,7 @@ func TestModalBodyScrollsToLastLine(t *testing.T) {
 // already open) still close innermost-first on Escape.
 func TestEscapeClosesInnermostOfOverlaysOpenedTogether(t *testing.T) {
 	var outerClosed, innerClosed int
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		outer, so := matrix.UseState(c, true)
 		inner, si := matrix.UseState(c, true)
 		pop, sp := matrix.UseState(c, true)

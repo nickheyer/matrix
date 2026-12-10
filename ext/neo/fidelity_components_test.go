@@ -8,18 +8,18 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // Fidelity tests for the component slice (buttons, cards, badge, pill, divider, tabs,
 // collapse/accordion, stepper, provider) against the reference neo library.
 
-func newFidelityHarness(t *testing.T, w, h int, body func(c *matrix.Ctx) matrix.Node) *testutil.Harness {
+func newFidelityHarness(t *testing.T, w, h int, body func(c *matrix.Ctx) matrix.Node) *matrixtest.Harness {
 	t.Helper()
 	app := func(c *matrix.Ctx) matrix.Node {
 		return ThemeProvider(ThemeProviderProps{InitialMode: ModeLight}, matrix.FC0(body))
 	}
-	hn, err := testutil.New(app, w, h)
+	hn, err := matrixtest.New(app, w, h)
 	if err != nil {
 		t.Fatal(err)
 	}

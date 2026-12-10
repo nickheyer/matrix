@@ -8,7 +8,7 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestCoverageIconsPressedSourcesAndDivider(t *testing.T) {
@@ -72,7 +72,7 @@ func TestCoverageIconsPressedSourcesAndDivider(t *testing.T) {
 			),
 		)
 	}
-	h, err := testutil.New(app, 80, 10)
+	h, err := matrixtest.New(app, 80, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestCoverageInputEditingAndFormMethods(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 26)
+	h, err := matrixtest.New(app, 80, 26)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestCoverageTabsLineTypewriterDeleteDrawersAndNotifications(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 90, 42)
+	h, err := matrixtest.New(app, 90, 42)
 	if err != nil {
 		t.Fatal(err)
 	}

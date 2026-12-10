@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // The -, + and = keys of a NumberStep are those keys on their own. With Ctrl, Alt or Super
@@ -15,7 +15,7 @@ import (
 func TestNumberStepLeavesModifiedSignKeysAlone(t *testing.T) {
 	value := 5.0
 	passed := 0 // keys that reached a global subscriber
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, 5.0)
 		value = v
 		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {

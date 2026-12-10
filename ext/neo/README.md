@@ -28,11 +28,16 @@
   - **Navigation & Workflows (`nav.go`, `collapse.go`, `stepper.go`):** `Tabs` / `TabPanel`, `Collapse` / `CollapseGroup` / `Accordion`, `Stepper`.
   - **Feedback, Text & Overlays (`progress.go`, `loading.go`, `text.go`, `floating.go`, `icons.go`):** `Progress` / `ProgressBar` (carved or raised `Elevation`; `Track: false` for the bars alone), `LoadingMatrix` (3x3 wave loader), `SkeletonText` / `SkeletonContainer`, `Typewriter`, `Mark`, `Ellipsis`, `Dialog` / `DialogConfirm`, `Drawer`, `NotificationProvider` / `UseNotifications` / `NotificationStack`, `Tooltip`, and `Menu`.
 
-## Running Tests & Demo
+## Examples
+
+- [examples/neo](../../examples/neo) — Morphonic UI showcase: light/dark OKLCH themes, 4-corner directional lighting, raised/inset/convex/glass surfaces, forms, stepper, dialogs, and notifications (`cd examples && go run ./neo`).
+- [examples/neodos](../../examples/neodos) — NEO-DOS digital rain with a glass operator deck (`cd examples && go run ./neodos`).
+
+## Verification
 
 ```bash
 cd ext/neo
 go vet ./...
+go build ./...
 go test -race -count=1 -cover ./...
-go run ./cmd/neo-demo
 ```

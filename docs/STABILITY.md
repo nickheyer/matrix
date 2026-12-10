@@ -22,33 +22,20 @@ These packages form the primary surface for TUI application development and are 
 
 | Package | Scope |
 |---|---|
-| `github.com/nickheyer/matrix` | Top-level VDOM constructors, typed hooks, type aliases, options, and `Run*` / `NewEngine*` entrypoints |
-| `github.com/nickheyer/matrix/anim` | Damped spring physics (`Spring`, `SpringConfig`) and normalized easing functions |
+| `github.com/nickheyer/matrix` | Top-level VDOM constructors, typed hooks, springs, options, metrics, and `Run*` / `NewEngine*` entrypoints |
 | `github.com/nickheyer/matrix/devtools` | Live DevTools Pro overlay (`Option`, `Attach`, `Overlay`, `WithUnixSocket`) and remote Unix-socket attach |
 | `github.com/nickheyer/matrix/keymap` | Declarative keybinding `Registry`, modal `Matcher`, host interception checks, `UseKeymap`, and `HelpModal` |
+| `github.com/nickheyer/matrix/matrixtest` | Headless deterministic `Harness`, synthetic input/clock drivers, semantic queries, `KittySim`, and golden snapshot assertions |
 | `github.com/nickheyer/matrix/style` | `Style`, `Color`, `Edges`, `Dimension`, `GridTrack`, `Theme`, and built-in theme tokens |
 | `github.com/nickheyer/matrix/term` | `Terminal` interfaces, `Buffer`, `Cell`, `Rect`, `DiffRenderer`, `InputParser`, capability detection, and `PixelBuffer` graphics |
-| `github.com/nickheyer/matrix/testutil` | Headless deterministic `Harness`, synthetic input/clock drivers, semantic queries, and golden snapshot assertions |
 | `github.com/nickheyer/matrix/ui` | Built-in widget suite (`Button`, `Panel`, `TextInput`, `TextArea`, `VirtualList`, `VirtualTable`, `Modal`, `CommandPalette`, overlays, charts, etc.) |
 | `github.com/nickheyer/matrix/ui/editor` | `PieceTable`, `Document`, `CodeEditor`, soft-wrapping, regex/literal search, diagnostics, and `Highlighter` APIs |
 
-### Extension-Author Packages
-
-Extension authors building custom transports, routers, syntax highlighters, layout managers, or custom reconciler tooling may import the lower-level core packages under the same `v1.x` SemVer guarantee:
-
-| Package | Scope |
-|---|---|
-| `github.com/nickheyer/matrix/vdom` | `Node`, `Element`, `ElementKind`, `HostProps`, boundary props, and `ContextKey` |
-| `github.com/nickheyer/matrix/fiber` | `Reconciler`, `Fiber`, `Lanes`, `Flags`, `RuntimeServices`, `Clock`, `FakeClock`, `FiberSnapshot`, and hook implementations |
-| `github.com/nickheyer/matrix/layout` | Host `Node`, `ComputeLayout`, `ComputePortalLayout`, `Paint`, `HitTest`, and synthetic event dispatch |
-| `github.com/nickheyer/matrix/runtime` | `Engine`, `Options`, `FocusManager`, `Metrics`, and `MetricsSnapshot` |
-
-Internal Fiber mutation state (`hook`, `effect`, `updateQueue`, `fiberRoot`, and internal Fiber constructors) remains unexported to preserve the single-writer Fiber and layout tree invariants at compile time (see [ARCHITECTURE.md](ARCHITECTURE.md)).
-
 ### Internal & Non-Contract Surfaces
 
-- Packages or subtrees under `internal/` (if introduced), `cmd/matrix-devtools` CLI flags/UI layout, and `examples/` are not covered as stable Go library APIs.
-- Golden snapshot output formatting (`testutil.AssertSnapshot`) is kept deterministic within minor versions; visual theme adjustments or widget polish in minor versions may intentionally alter rendered frames when documented in release notes.
+- Packages under `internal/` (`internal/anim`, `internal/bridge`, `internal/fiber`, `internal/layout`, `internal/runtime`, `internal/vdom`) are private engine implementation details and are not importable externally.
+- The `cmd/matrix-devtools` CLI flags/UI layout and the standalone applications under `examples/` are not covered as stable Go library APIs.
+- Golden snapshot output formatting (`matrixtest.AssertSnapshot`) is kept deterministic within minor versions; visual theme adjustments or widget polish in minor versions may intentionally alter rendered frames when documented in release notes.
 
 ---
 
@@ -58,7 +45,7 @@ Internal Fiber mutation state (`hook`, `effect`, `updateQueue`, `fiberRoot`, and
 
 **Unkeyed struct literals are explicitly excluded from backwards-compatibility guarantees.**
 
-Adding new exported fields to props, options, style, or event structs (such as `style.Style`, `vdom.HostProps`, `runtime.Options`, `term.Capabilities`, `ui.VirtualTableProps`, `ui/editor.Props`, or `keymap.Binding`) is a routine, backwards-compatible minor-version change (`v1.x.0`). Always initialize structs using named fields:
+Adding new exported fields to props, options, style, or event structs (such as `style.Style`, `matrix.HostProps`, `matrix.Options`, `term.Capabilities`, `ui.VirtualTableProps`, `ui/editor.Props`, or `keymap.Binding`) is a routine, backwards-compatible minor-version change (`v1.x.0`). Always initialize structs using named fields:
 
 ```go
 // Supported across v1.x:
@@ -70,9 +57,9 @@ _ = term.Rect{0, 0, 80, 24}
 
 ### Interface Evolution
 
-- **Sealed interfaces** (`vdom.Node`, `term.Event`) carry unexported marker methods and are not intended for external implementation; new concrete implementations may be added in minor releases.
-- **Open extension interfaces** (`term.Terminal`, `editor.Highlighter`, `fiber.Clock`) will not gain required methods in `v1.x` minor releases. New optional backend capabilities are introduced via separate opt-in interfaces discovered through type assertions—matching the pattern used by `term.CapabilityProvider`, `term.CapabilityApplier`, `term.AltScreenController`, and `term.ClipboardReader`.
-- **`fiber.RuntimeServices`** is provided by `runtime.Engine` and test doubles; external consumers should prefer embedding or wrapping an existing `RuntimeServices` or using `testutil.New` / `runtime.NewEngine` rather than implementing the full interface directly if future minor releases extend runtime hooks.
+- **Sealed interfaces** (`matrix.Node`, `term.Event`) carry unexported marker methods and are not intended for external implementation; new concrete implementations may be added in minor releases.
+- **Open extension interfaces** (`term.Terminal`, `editor.Highlighter`, `matrix.Clock`) will not gain required methods in `v1.x` minor releases. New optional backend capabilities are introduced via separate opt-in interfaces discovered through type assertions—matching the pattern used by `term.CapabilityProvider`, `term.CapabilityApplier`, `term.AltScreenController`, and `term.ClipboardReader`.
+- **`matrix.RuntimeServices`** is provided by `matrix.Engine` and test doubles; external consumers should prefer embedding or wrapping an existing `RuntimeServices` or using `matrixtest.New` / `matrix.NewEngine` rather than implementing the full interface directly if future minor releases extend runtime hooks.
 
 ---
 
@@ -111,4 +98,4 @@ Heavy or domain-specific ecosystem integrations (such as Tree-sitter/Chroma synt
 
 - Each `ext/<name>` package is its own standalone Go module (`ext/<name>/go.mod`) so core users never inherit transitive dependencies they do not use.
 - Each `ext/*` module carries its own independent SemVer tag stream (`ext/<name>/vX.Y.Z`) and may mature on its own `v0.x` -> `v1.0.0` cadence independently of core `v1.0.0`.
-- `ext/*` modules depend strictly on public `v1.x` core packages (`matrix`, `style`, `term`, `ui`, `ui/editor`, `vdom`, `fiber`, `layout`, `runtime`) and follow each module's own documented stability status.
+- `ext/*` modules depend strictly on public `v1.x` core packages (`matrix`, `style`, `term`, `ui`, `ui/editor`, `keymap`) and follow each module's own documented stability status.

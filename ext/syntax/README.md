@@ -18,12 +18,12 @@ Syntax highlighting adapters for Matrix's [`ui/editor`](../../ui/editor) (`edito
 - **Unified Registry & Markdown (`registry.go`, `markdown.go`):**
   - `NewHighlighter`, `ForFile`, `ForLanguage`, `DetectLanguage`, `Languages`, and `MarkdownHighlighter`.
 
-## Demo
+## Example
 
-[`cmd/syntax-demo`](cmd/syntax-demo): edit the Go, JSON, TOML, Python and Markdown samples, switch engines and colors, and inspect `Tree()` and `Query.Captures` live.
+See [examples/workbench](../../examples/workbench) for `CodeEditor` tabs with live `ext/syntax` highlighting across Go, JSON, TOML, Python, and Markdown:
 
 ```sh
-cd ext/syntax && go run ./cmd/syntax-demo
+cd examples && go run ./workbench ..
 ```
 
 ## Usage

@@ -7,16 +7,16 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // mountClosableOverlay mounts kind ("dialog", "dialog-no-backdrop" or "confirm") closed in a
 // light ThemeProvider and returns the harness with the overlay's open setter.
-func mountClosableOverlay(t *testing.T, kind string) (*testutil.Harness, func(bool)) {
+func mountClosableOverlay(t *testing.T, kind string) (*matrixtest.Harness, func(bool)) {
 	t.Helper()
 	var setOpen func(bool)
 	no := false
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, set := matrix.UseState(c, false)
 		setOpen = set
 		var overlay matrix.Node

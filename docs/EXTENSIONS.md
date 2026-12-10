@@ -11,7 +11,7 @@ Core `github.com/nickheyer/matrix` keeps a minimal dependency footprint (`stdlib
 | **matrix-router** | `github.com/nickheyer/matrix/ext/router` | Declarative multi-screen & nested routing | `matrix` + stdlib |
 | **matrix-dock** | `github.com/nickheyer/matrix/ext/dock` | IDE-style tiling splits, tabs & floating windows | `matrix` + stdlib |
 
-All six extension modules target `go 1.26.0`, include `doc.go`, full `pkg.go.dev` symbol documentation, runnable `Example*` tests, >= 85% statement coverage under `-race`, and a runnable demo under `cmd/<name>-demo` that the examples gallery (`make dev`) lists. Inside this repository the modules are wired to the core checkout by the root `go.work`.
+All six extension modules target `go 1.26.0`, include `doc.go`, full `pkg.go.dev` symbol documentation, runnable `Example*` tests, and >= 85% statement coverage under `-race`. Runnable example applications combining the core and extensions live in the separate [examples](../examples) module (`examples/go.mod`), wired together during development by the root `go.work`.
 
 ---
 
@@ -39,7 +39,7 @@ func App(c *matrix.Ctx) matrix.Node {
 }
 ```
 
-See [ext/neo/README.md](../ext/neo/README.md) and the runnable demo in [ext/neo/cmd/neo-demo](../ext/neo/cmd/neo-demo/main.go) (`cd ext/neo && go run ./cmd/neo-demo`).
+See [ext/neo/README.md](../ext/neo/README.md) and the examples in [examples/neo](../examples/neo/main.go) (`cd examples && go run ./neo`) and [examples/neodos](../examples/neodos/main.go) (`cd examples && go run ./neodos`).
 
 ---
 
@@ -58,7 +58,7 @@ md := ui.MarkdownWith(ui.MarkdownProps{
 })
 ```
 
-See [ext/syntax/README.md](../ext/syntax/README.md) and the runnable demo in [ext/syntax/cmd/syntax-demo](../ext/syntax/cmd/syntax-demo/main.go) (`cd ext/syntax && go run ./cmd/syntax-demo`).
+See [ext/syntax/README.md](../ext/syntax/README.md) and [examples/workbench](../examples/workbench/main.go) (`cd examples && go run ./workbench ..`).
 
 ---
 
@@ -79,7 +79,7 @@ srv, err := matrixssh.NewServer(
 )
 ```
 
-See [ext/ssh/README.md](../ext/ssh/README.md) and the runnable demo in [ext/ssh/cmd/ssh-demo](../ext/ssh/cmd/ssh-demo/main.go) (`cd ext/ssh && go run ./cmd/ssh-demo`, then connect with the `ssh` command it prints).
+See [ext/ssh/README.md](../ext/ssh/README.md) and [examples/ssh](../examples/ssh/main.go) (`cd examples && go run ./ssh`, then connect with the `ssh` command it prints).
 
 ---
 
@@ -94,7 +94,7 @@ cfg.PageTitle = "Matrix Web App"
 srv, err := web.NewServer(web.StaticHandler(App), cfg)
 ```
 
-See [ext/web/README.md](../ext/web/README.md) and the runnable demo in [ext/web/cmd/web-demo](../ext/web/cmd/web-demo/main.go) (`cd ext/web && go run ./cmd/web-demo`, then open the URL it prints).
+See [ext/web/README.md](../ext/web/README.md) and [examples/web](../examples/web/main.go) (`cd examples && go run ./web`, then open the URL it prints).
 
 ---
 
@@ -113,7 +113,7 @@ router.Router(router.RouterProps{
 })
 ```
 
-See [ext/router/README.md](../ext/router/README.md) and the runnable demo in [ext/router/cmd/router-demo](../ext/router/cmd/router-demo/main.go) (`cd ext/router && go run ./cmd/router-demo`).
+See [ext/router/README.md](../ext/router/README.md) and [examples/router](../examples/router/main.go) (`cd examples && go run ./router`).
 
 ---
 
@@ -133,4 +133,4 @@ dock.Workspace(dock.WorkspaceProps{
 })
 ```
 
-See [ext/dock/README.md](../ext/dock/README.md) and the runnable demo in [ext/dock/cmd/dock-demo](../ext/dock/cmd/dock-demo/main.go) (`cd ext/dock && go run ./cmd/dock-demo`).
+See [ext/dock/README.md](../ext/dock/README.md) and [examples/workbench](../examples/workbench/main.go) (`cd examples && go run ./workbench ..`).

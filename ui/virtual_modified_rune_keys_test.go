@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -42,7 +42,7 @@ func TestVirtualListAndTableLeaveModifiedLetterKeysAlone(t *testing.T) {
 		t.Run(w.name, func(t *testing.T) {
 			selected := 10
 			var passed []string // keys that reached a global subscriber
-			h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+			h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 				sel, setSel := matrix.UseState(c, 10)
 				selected = sel
 				matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {

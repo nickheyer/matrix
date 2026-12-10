@@ -7,13 +7,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 func tooltipRect(t *testing.T, placement ui.Placement) (tip, target term.Rect) {
 	t.Helper()
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Box(
 			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(8)}},
 			ui.Tooltip(ui.TooltipProps{Text: "hint", TestID: "tip", Placement: placement},
@@ -70,7 +70,7 @@ func TestPopoverPlacementAutoIsBottomStart(t *testing.T) {
 	rects := map[ui.Placement]term.Rect{}
 	var trig term.Rect
 	for _, pl := range []ui.Placement{ui.PlacementAuto, ui.PlacementBottomStart, ui.PlacementRight} {
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return matrix.Box(
 				matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(5)}},
 				ui.Popover(ui.PopoverProps{

@@ -11,12 +11,12 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 type measuredListHandle struct {
-	h        *testutil.Harness
+	h        *matrixtest.Harness
 	selected *int
 	setCount func(int)
 }
@@ -27,7 +27,7 @@ func mountMeasuredList(t *testing.T, count, viewH int) measuredListHandle {
 	t.Helper()
 	selected := 0
 	var setCount func(int)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, sc := matrix.UseState(c, count)
 		setCount = sc
 		sel, setSel := matrix.UseState(c, 0)
@@ -55,7 +55,7 @@ func mountMeasuredList(t *testing.T, count, viewH int) measuredListHandle {
 	return measuredListHandle{h: h, selected: &selected, setCount: setCount}
 }
 
-func screenRowOf(h *testutil.Harness, needle string) int {
+func screenRowOf(h *matrixtest.Harness, needle string) int {
 	for y, ln := range strings.Split(h.ScreenText(), "\n") {
 		if strings.Contains(ln, needle+" ") || strings.HasSuffix(strings.TrimRight(ln, " "), needle) {
 			return y
@@ -65,7 +65,7 @@ func screenRowOf(h *testutil.Harness, needle string) int {
 }
 
 // rowFullyVisible reports whether all three lines of row i are on screen.
-func rowFullyVisible(h *testutil.Harness, i int) bool {
+func rowFullyVisible(h *matrixtest.Harness, i int) bool {
 	return screenRowOf(h, fmt.Sprintf("msg %d", i)) >= 0 &&
 		screenRowOf(h, fmt.Sprintf("body %d", i)) >= 0 &&
 		screenRowOf(h, fmt.Sprintf("end %d", i)) >= 0
@@ -210,14 +210,14 @@ func (o *oneFrame) use(c *matrix.Ctx) {
 	})
 }
 
-func (o *oneFrame) run(h *testutil.Harness, change func()) {
+func (o *oneFrame) run(h *matrixtest.Harness, change func()) {
 	o.apply = change
 	h.Engine().InjectEvent(term.KeyEvent{Key: term.KeyF5})
 	h.Step(0)
 }
 
 type keyedListHandle struct {
-	h       *testutil.Harness
+	h       *matrixtest.Harness
 	setRows func([]keyedRow)
 	frame   *oneFrame
 }
@@ -229,7 +229,7 @@ func mountKeyedList(t *testing.T, rows []keyedRow, viewH int) keyedListHandle {
 	t.Helper()
 	var setRows func([]keyedRow)
 	frame := &oneFrame{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		frame.use(c)
@@ -336,7 +336,7 @@ func mountScrolledKeyedList(t *testing.T) (keyedListHandle, []keyedRow) {
 	return m, rows
 }
 
-func assertKeyedScreen(t *testing.T, what string, h *testutil.Harness, want []string) {
+func assertKeyedScreen(t *testing.T, what string, h *matrixtest.Harness, want []string) {
 	t.Helper()
 	if got := screenLines(h); !slices.Equal(got, want) {
 		t.Fatalf("%s:\n%s\nwant:\n%s", what, strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -410,7 +410,7 @@ func TestVirtualListKeepsViewportAfterForgettingOldHeights(t *testing.T) {
 	}
 	var setRows func([]keyedRow)
 	frame := &oneFrame{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		sel, setSel := matrix.UseState(c, 0)
@@ -464,7 +464,7 @@ func TestVirtualListPendingRevealFollowsItsItem(t *testing.T) {
 	rows := keyedRowsFrom(0, 60)
 	var setRows func([]keyedRow)
 	frame := &oneFrame{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		sel, setSel := matrix.UseState(c, 0)
@@ -549,7 +549,7 @@ func TestVirtualListReorderedRowsKeepTheirMeasuredHeights(t *testing.T) {
 	renders := map[string]int{}
 	var setRows func([]keyedRow)
 	frame := &oneFrame{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		frame.use(c)
@@ -631,7 +631,7 @@ func TestVirtualListRowStateFollowsItsItem(t *testing.T) {
 		return matrix.Text(fmt.Sprintf("%s mount %d", id, mount.Current))
 	}
 	var setRows func([]keyedRow)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		return ui.VirtualList(ui.VirtualListProps{
@@ -662,7 +662,7 @@ func TestVirtualListKeyedWithoutMeasuringKeepsTopRowWhenRowsAreInsertedAbove(t *
 			rows := keyedRowsFrom(0, 80)
 			var setRows func([]keyedRow)
 			frame := &oneFrame{}
-			h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+			h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 				rs, set := matrix.UseState(c, rows)
 				setRows = set
 				frame.use(c)
@@ -709,7 +709,7 @@ func TestVirtualListDuplicateKeysStillRender(t *testing.T) {
 	rows := keyedRowsFrom(0, 40)
 	var setRows func([]keyedRow)
 	frame := &oneFrame{}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		frame.use(c)
@@ -775,7 +775,7 @@ func TestVirtualListWheelDownAfterDeletingFirstRowsAtScrollZero(t *testing.T) {
 			}
 			var setRows func([]keyedRow)
 			frame := &oneFrame{}
-			h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+			h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 				rs, set := matrix.UseState(c, rows)
 				setRows = set
 				frame.use(c)
@@ -830,7 +830,7 @@ func TestVirtualListTransitionPreemptionPreservesHeightsAndAnchor(t *testing.T) 
 	}
 	var setRows func([]keyedRow)
 	var startTrans func(func())
-	h, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		banner, setBanner := matrix.UseState(c, "banner-0")

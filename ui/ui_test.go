@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -34,7 +34,7 @@ func TestControlsTabsCheckboxToggleAndMarkdown(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestTextInputUndoRedoAndClickCursor(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 60, 10)
+	h, err := matrixtest.New(app, 60, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestTextAreaUndoRedoPasteAndDataViz(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestCheckboxAndToggleTightHitTarget(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 64, 12)
+	h, err := matrixtest.New(app, 64, 12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestSelectPreHighlightsCurrentValueAndWheelScrollsSelection(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 70, 20)
+	h, err := matrixtest.New(app, 70, 20)
 	if err != nil {
 		t.Fatal(err)
 	}

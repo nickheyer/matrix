@@ -6,18 +6,17 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
 )
 
 // kittyShowcase drives the showcase page on a simulated Kitty-graphics terminal and mirrors
 // every emitted byte into both terminal models (real kitty and Konsole semantics).
 type kittyShowcase struct {
 	t    *testing.T
-	h    *testutil.Harness
+	h    *matrixtest.Harness
 	mem  *term.MemoryTerminal
-	sims []*testutil.KittySim
+	sims []*matrixtest.KittySim
 	// frame is the engine's frame count at the last drain.
 	frame uint64
 }
@@ -34,7 +33,7 @@ func newKittyShowcase(t *testing.T, w, h int) *kittyShowcase {
 	caps.CellWidthPx = 10
 	caps.CellHeightPx = 20
 	mem.SetCapabilities(caps)
-	hs, err := testutil.NewWithOptions(showcaseRoot, w, h, matrix.WithTerminal(mem))
+	hs, err := matrixtest.NewWithOptions(showcaseRoot, w, h, matrix.WithTerminal(mem))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,9 +42,9 @@ func newKittyShowcase(t *testing.T, w, h int) *kittyShowcase {
 		t:   t,
 		h:   hs,
 		mem: mem,
-		sims: []*testutil.KittySim{
-			testutil.NewKittySim(testutil.KittyDialectKitty),
-			testutil.NewKittySim(testutil.KittyDialectKonsole),
+		sims: []*matrixtest.KittySim{
+			matrixtest.NewKittySim(matrixtest.KittyDialectKitty),
+			matrixtest.NewKittySim(matrixtest.KittyDialectKonsole),
 		},
 	}
 }
@@ -115,7 +114,7 @@ func (d *kittyShowcase) idle(phase string, dur time.Duration) wireStats {
 func (d *kittyShowcase) clickRightmostText(substr string) {
 	d.t.Helper()
 	nodes := d.h.FindAllByText(substr)
-	var best *layout.Node
+	var best *matrixtest.Node
 	for _, n := range nodes {
 		if !n.Rect.Empty() && (best == nil || n.Rect.X > best.Rect.X) {
 			best = n
@@ -228,7 +227,7 @@ func TestShowcaseKittyOverflowTooltipKeepsImages(t *testing.T) {
 	d.drain("mount")
 	d.idle("warmup", 14*time.Second) // past the Coalesce button's two shadow-wave cycles
 
-	var truncated []*layout.Node
+	var truncated []*matrixtest.Node
 	for _, n := range d.h.FindAllByText("") {
 		if n.Truncated && !n.Rect.Empty() {
 			truncated = append(truncated, n)

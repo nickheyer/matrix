@@ -11,10 +11,9 @@ import (
 )
 
 // showcaseRoot is the page the showcase tests drive: every kind of surface, the interactive
-// components, a form, a stepper and the overlays on one screen, as the neo-demo application
-// (cmd/neo-demo) lays them out. It is a fixture of its own - a demo carries no tests - and
-// the wire budgets in showcase_kitty_budget_test.go were measured on this layout: change the
-// two together.
+// components, a form, a stepper and the overlays on one screen. It is a test fixture, not a
+// demo (the module's demo, cmd/neodos, carries no tests), and the wire budgets in
+// showcase_kitty_budget_test.go were measured on this layout: change the two together.
 func showcaseRoot(c *matrix.Ctx) matrix.Node {
 	return neo.ThemeProvider(
 		neo.ThemeProviderProps{

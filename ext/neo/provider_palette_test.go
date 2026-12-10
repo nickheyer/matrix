@@ -11,7 +11,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // paletteProbeProps feeds paletteProbe: the handle it saw and how often it rendered are
@@ -44,7 +44,7 @@ func TestThemeProviderFollowsInputChanges(t *testing.T) {
 		setTick, setProps = st, sp
 		return ThemeProvider(props, matrix.FC(paletteProbe, paletteProbeProps{tick: tick, th: &th, renders: &renders}))
 	}
-	h, err := testutil.New(app, 30, 3)
+	h, err := matrixtest.New(app, 30, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestEditedThemeHandleTakesEffectInTheSameRender(t *testing.T) {
 			Text(TextProps{Content: fmt.Sprintf("plain %d", tick)}),
 		))
 	}
-	h, err := testutil.New(app, 30, 10)
+	h, err := matrixtest.New(app, 30, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

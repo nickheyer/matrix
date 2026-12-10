@@ -6,14 +6,13 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/layout"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
-func mountEditor(t testing.TB, doc *editor.Document, w, h int, edit func(*editor.Props)) *testutil.Harness {
+func mountEditor(t testing.TB, doc *editor.Document, w, h int, edit func(*editor.Props)) *matrixtest.Harness {
 	t.Helper()
 	app := func(c *matrix.Ctx) matrix.Node {
 		p := editor.Props{
@@ -27,14 +26,14 @@ func mountEditor(t testing.TB, doc *editor.Document, w, h int, edit func(*editor
 		}
 		return editor.CodeEditor(p)
 	}
-	hr, err := testutil.New(app, w, h)
+	hr, err := matrixtest.New(app, w, h)
 	if err != nil {
-		t.Fatalf("testutil.New: %v", err)
+		t.Fatalf("matrixtest.New: %v", err)
 	}
 	return hr
 }
 
-func editorCursor(t testing.TB, h *testutil.Harness) layout.CursorRequest {
+func editorCursor(t testing.TB, h *matrixtest.Harness) matrix.CursorRequest {
 	t.Helper()
 	n := h.FindByTestID("ed")
 	if n == nil {
@@ -55,7 +54,7 @@ func numberedLines(n int) string {
 }
 
 // screenRow returns the text-area row y (0-based inside the 1-cell border) as plain text.
-func screenRow(h *testutil.Harness, y int) string {
+func screenRow(h *matrixtest.Harness, y int) string {
 	lines := strings.Split(h.ScreenText(), "\n")
 	if y+1 >= len(lines) {
 		return ""

@@ -5,13 +5,13 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
 // thumbRows returns the text-area rows (0-based) on which the vertical scrollbar's thumb is
 // drawn, and whether a scrollbar track is drawn at all.
-func thumbRows(h *testutil.Harness, w, rows int) (thumb []int, hasBar bool) {
+func thumbRows(h *matrixtest.Harness, w, rows int) (thumb []int, hasBar bool) {
 	x := w - 2 // inside the right border
 	for y := 0; y < rows; y++ {
 		switch h.CellAt(x, y+1).Rune {

@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -26,7 +26,7 @@ func BenchmarkFrameNextToLargeKittyImage(b *testing.B) {
 			ui.Image(ui.ImageProps{Pixels: pb, Mode: term.GraphicsKitty, Fit: ui.FitFill, Style: style.Style{FlexGrow: 1}}),
 		)
 	}
-	h, err := testutil.New(app, 120, 40)
+	h, err := matrixtest.New(app, 120, 40)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestImageHashCacheFollowsPixels(t *testing.T) {
 				ui.Image(ui.ImageProps{Pixels: pb, Mode: mode, Fit: ui.FitFill, Style: style.Style{Width: style.Cells(w), Height: style.Cells(8)}}),
 			)
 		}
-		h, err := testutil.New(app, 60, 20)
+		h, err := matrixtest.New(app, 60, 20)
 		if err != nil {
 			t.Fatal(err)
 		}

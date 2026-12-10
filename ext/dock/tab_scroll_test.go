@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/dock"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // The selected tab of a group too narrow for all its tabs is kept in view in the tab bar,
@@ -28,7 +28,7 @@ func TestSelectedTabStaysInNarrowTabBar(t *testing.T) {
 			EnableKeymap: true,
 		})
 	}
-	h, err := testutil.New(app, 80, 16)
+	h, err := matrixtest.New(app, 80, 16)
 	if err != nil {
 		t.Fatal(err)
 	}

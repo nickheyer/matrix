@@ -9,7 +9,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -33,11 +33,11 @@ type benchSpan struct{ first, count int } // the rows are ids first .. first+cou
 // benchMillionRowList mounts a VariableHeight VirtualList of a million rows, 1 to 4 lines tall
 // (estimated at 1), in a 40-line viewport; with keyed set, ItemKey names each row by its id.
 // change applies a change to the rows in a key event and flushes.
-func benchMillionRowList(b *testing.B, keyed bool) (h *testutil.Harness, change func(func(benchSpan) benchSpan)) {
+func benchMillionRowList(b *testing.B, keyed bool) (h *matrixtest.Harness, change func(func(benchSpan) benchSpan)) {
 	b.Helper()
 	ids := benchIDs()
 	var pending func(benchSpan) benchSpan
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		span, setSpan := matrix.UseStateFunc(c, benchSpan{0, benchRows})
 		sel, setSel := matrix.UseState(c, 0)
 		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
@@ -85,7 +85,7 @@ func benchMillionRowList(b *testing.B, keyed bool) (h *testutil.Harness, change 
 	return h, change
 }
 
-func benchVirtualListFrames(b *testing.B, frame func(h *testutil.Harness, change func(func(benchSpan) benchSpan))) {
+func benchVirtualListFrames(b *testing.B, frame func(h *matrixtest.Harness, change func(func(benchSpan) benchSpan))) {
 	for _, keyed := range []bool{false, true} {
 		b.Run(map[bool]string{false: "index", true: "keyed"}[keyed], func(b *testing.B) {
 			h, change := benchMillionRowList(b, keyed)
@@ -102,21 +102,21 @@ func benchVirtualListFrames(b *testing.B, frame func(h *testutil.Harness, change
 // One wheel notch through measured rows of a million-row list, measuring the rows that scroll
 // into view.
 func BenchmarkVirtualListMillionRowsWheelFrame(b *testing.B) {
-	benchVirtualListFrames(b, func(h *testutil.Harness, _ func(func(benchSpan) benchSpan)) {
+	benchVirtualListFrames(b, func(h *matrixtest.Harness, _ func(func(benchSpan) benchSpan)) {
 		h.WheelDown(5, 5)
 	})
 }
 
 // One row inserted above the viewport of a million-row list.
 func BenchmarkVirtualListMillionRowsInsertAboveFrame(b *testing.B) {
-	benchVirtualListFrames(b, func(_ *testutil.Harness, change func(func(benchSpan) benchSpan)) {
+	benchVirtualListFrames(b, func(_ *matrixtest.Harness, change func(func(benchSpan) benchSpan)) {
 		change(func(s benchSpan) benchSpan { return benchSpan{s.first - 1, s.count + 1} })
 	})
 }
 
 // One row appended to the end of a million-row list (a growing log).
 func BenchmarkVirtualListMillionRowsAppendFrame(b *testing.B) {
-	benchVirtualListFrames(b, func(_ *testutil.Harness, change func(func(benchSpan) benchSpan)) {
+	benchVirtualListFrames(b, func(_ *matrixtest.Harness, change func(func(benchSpan) benchSpan)) {
 		change(func(s benchSpan) benchSpan { return benchSpan{s.first, s.count + 1} })
 	})
 }
@@ -132,11 +132,11 @@ const (
 // benchMillionRowTable mounts a VirtualTable of a million rows in a 40-line viewport, scrolled
 // ten notches down; with keyed set, RowKey names each row by its id. change applies a change
 // to the rows in a key event and flushes.
-func benchMillionRowTable(b *testing.B, mode tableHeightMode, keyed bool) (h *testutil.Harness, change func(func(benchSpan) benchSpan)) {
+func benchMillionRowTable(b *testing.B, mode tableHeightMode, keyed bool) (h *matrixtest.Harness, change func(func(benchSpan) benchSpan)) {
 	b.Helper()
 	ids := benchIDs()
 	var pending func(benchSpan) benchSpan
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		span, setSpan := matrix.UseStateFunc(c, benchSpan{0, benchRows})
 		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
 			if ev.Key == term.KeyF5 && pending != nil {
@@ -193,7 +193,7 @@ func benchMillionRowTable(b *testing.B, mode tableHeightMode, keyed bool) (h *te
 	return h, change
 }
 
-func benchVirtualTableFrames(b *testing.B, frame func(h *testutil.Harness, change func(func(benchSpan) benchSpan))) {
+func benchVirtualTableFrames(b *testing.B, frame func(h *matrixtest.Harness, change func(func(benchSpan) benchSpan))) {
 	for _, tc := range []struct {
 		name string
 		mode tableHeightMode
@@ -219,21 +219,21 @@ func benchVirtualTableFrames(b *testing.B, frame func(h *testutil.Harness, chang
 
 // One wheel notch of a million-row table.
 func BenchmarkVirtualTableMillionRowsWheelFrame(b *testing.B) {
-	benchVirtualTableFrames(b, func(h *testutil.Harness, _ func(func(benchSpan) benchSpan)) {
+	benchVirtualTableFrames(b, func(h *matrixtest.Harness, _ func(func(benchSpan) benchSpan)) {
 		h.WheelDown(5, 5)
 	})
 }
 
 // One row inserted above the viewport of a million-row table.
 func BenchmarkVirtualTableMillionRowsInsertAboveFrame(b *testing.B) {
-	benchVirtualTableFrames(b, func(_ *testutil.Harness, change func(func(benchSpan) benchSpan)) {
+	benchVirtualTableFrames(b, func(_ *matrixtest.Harness, change func(func(benchSpan) benchSpan)) {
 		change(func(s benchSpan) benchSpan { return benchSpan{s.first - 1, s.count + 1} })
 	})
 }
 
 // One row appended to the end of a million-row table.
 func BenchmarkVirtualTableMillionRowsAppendFrame(b *testing.B) {
-	benchVirtualTableFrames(b, func(_ *testutil.Harness, change func(func(benchSpan) benchSpan)) {
+	benchVirtualTableFrames(b, func(_ *matrixtest.Harness, change func(func(benchSpan) benchSpan)) {
 		change(func(s benchSpan) benchSpan { return benchSpan{s.first, s.count + 1} })
 	})
 }
@@ -246,7 +246,7 @@ func BenchmarkVirtualListMillionRowsMount(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+				h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 					p := ui.VirtualListProps{
 						ItemCount: benchRows,
 						ItemKey:   func(idx int) string { return ids[benchPrepends+idx] },
@@ -280,7 +280,7 @@ func BenchmarkVirtualTableMillionRowsMount(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+				h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 					p := ui.VirtualTableProps{
 						Columns:  []ui.Column{{Key: "id", Title: "ID"}, {Key: "v", Title: "Value"}},
 						RowCount: benchRows,

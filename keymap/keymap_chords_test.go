@@ -9,7 +9,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // A global single-key binding fires before a scoped chord that starts with the same key can ever
@@ -70,7 +70,7 @@ func TestUseKeymapModeSwitchAppliesToNextKeyInBatch(t *testing.T) {
 		km = keymap.UseKeymap(c, reg)
 		return matrix.Text("mode=" + km.Mode)
 	}
-	h, err := testutil.New(app, 30, 3)
+	h, err := matrixtest.New(app, 30, 3)
 	if err != nil {
 		t.Fatal(err)
 	}

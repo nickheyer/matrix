@@ -6,7 +6,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // FormHandle.Submit and Reset may run on another goroutine while the Form re-renders with new
@@ -16,7 +16,7 @@ func TestFormHandleCallbacksSwapWhileSubmitting(t *testing.T) {
 	var form *neo.FormHandle
 	var bump func(func(int) int)
 	var submits, resets atomic.Int32
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, b := matrix.UseStateFunc(c, 0)
 		bump = b
 		// New closures with every render, as callbacks written inline are.

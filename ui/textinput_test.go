@@ -7,16 +7,16 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 // mountTextInput mounts a controlled, auto-focused TextInput of the given outer width and
 // returns the harness plus a pointer to the live value.
-func mountTextInput(t *testing.T, initial string, width int, password bool) (*testutil.Harness, *string) {
+func mountTextInput(t *testing.T, initial string, width int, password bool) (*matrixtest.Harness, *string) {
 	t.Helper()
 	val := initial
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, initial)
 		val = v
 		return matrix.Box(matrix.HostProps{Style: style.Style{Width: style.Cells(width)}},
@@ -36,7 +36,7 @@ func mountTextInput(t *testing.T, initial string, width int, password bool) (*te
 }
 
 // cursorScreenX returns the absolute screen column of the TextInput hardware cursor.
-func cursorScreenX(t *testing.T, h *testutil.Harness) (x int, contentW int) {
+func cursorScreenX(t *testing.T, h *matrixtest.Harness) (x int, contentW int) {
 	t.Helper()
 	n := h.FindByTestID("ti")
 	if n == nil || !n.Cursor.Active {
@@ -176,9 +176,9 @@ func TestTextInputPasswordMasksPerCluster(t *testing.T) {
 }
 
 // mountEditableTable mounts a one-column editable VirtualTable whose row 0 holds initial.
-func mountEditableTable(t *testing.T, initial string, edited *string) *testutil.Harness {
+func mountEditableTable(t *testing.T, initial string, edited *string) *matrixtest.Harness {
 	t.Helper()
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.VirtualTable(ui.VirtualTableProps{
 			Columns:   []ui.Column{{Key: "name", Title: "Name", Width: style.Cells(30), Editable: true}},
 			RowCount:  3,

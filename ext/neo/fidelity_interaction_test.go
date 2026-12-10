@@ -8,12 +8,12 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // injectNoFlush delivers events back to back without any intermediate render, the way a
 // terminal read containing several keys (fast typing, key repeat, bursts) reaches the app.
-func injectNoFlush(h *testutil.Harness, evs ...term.Event) {
+func injectNoFlush(h *matrixtest.Harness, evs ...term.Event) {
 	for _, ev := range evs {
 		h.Engine().InjectEvent(ev)
 	}
@@ -51,7 +51,7 @@ func TestInputKeyBurstWithoutFlush(t *testing.T) {
 			}
 			return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight}, neo.Input(props))
 		}
-		h, err := testutil.New(app, 60, 8)
+		h, err := matrixtest.New(app, 60, 8)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +87,7 @@ func TestPinKeyBurstWithoutFlush(t *testing.T) {
 				OnComplete: func(s string) { completed = s },
 			}))
 	}
-	h, err := testutil.New(app, 60, 8)
+	h, err := matrixtest.New(app, 60, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestNotificationPileCollapsesAndExpandsOnHover(t *testing.T) {
 					}})
 				})))
 	}
-	h, err := testutil.New(app, 80, 24)
+	h, err := matrixtest.New(app, 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestNotificationPileCollapsesAndExpandsOnHover(t *testing.T) {
 
 // toastHarness mounts a NotificationProvider at the reference default placement (bottom-end)
 // with a memory terminal whose output can be inspected for idle frames.
-func toastHarness(t *testing.T, dur time.Duration) (*testutil.Harness, *term.MemoryTerminal, *neo.NotificationHandle) {
+func toastHarness(t *testing.T, dur time.Duration) (*matrixtest.Harness, *term.MemoryTerminal, *neo.NotificationHandle) {
 	t.Helper()
 	var handle neo.NotificationHandle
 	app := func(c *matrix.Ctx) matrix.Node {
@@ -156,7 +156,7 @@ func toastHarness(t *testing.T, dur time.Duration) (*testutil.Harness, *term.Mem
 				})))
 	}
 	mem := term.NewMemoryTerminal(80, 24)
-	h, err := testutil.NewWithOptions(app, 80, 24, matrix.WithTerminal(mem))
+	h, err := matrixtest.NewWithOptions(app, 80, 24, matrix.WithTerminal(mem))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func toastHarness(t *testing.T, dur time.Duration) (*testutil.Harness, *term.Mem
 // advance steps the fake clock in frame-sized slices so intervals registered by renders
 // inside the advance keep their cadence (one long AdvanceClock only ticks a freshly mounted
 // interval once).
-func advance(h *testutil.Harness, d time.Duration) {
+func advance(h *matrixtest.Harness, d time.Duration) {
 	for d > 0 {
 		step := min(d, 50*time.Millisecond)
 		h.AdvanceClock(step)

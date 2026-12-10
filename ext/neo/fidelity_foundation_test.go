@@ -14,7 +14,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 // ---------------------------------------------------------------------------------------
@@ -1470,7 +1470,7 @@ func TestFidelityStateTransitionRuns(t *testing.T) {
 		}
 		return s
 	}
-	run := func(kitty bool) (*testutil.Harness, *term.MemoryTerminal, func(bool), *probe) {
+	run := func(kitty bool) (*matrixtest.Harness, *term.MemoryTerminal, func(bool), *probe) {
 		var setHover func(bool)
 		p := &probe{}
 		app := func(c *matrix.Ctx) matrix.Node {
@@ -1501,7 +1501,7 @@ func TestFidelityStateTransitionRuns(t *testing.T) {
 		caps.KittyGraphics = kitty
 		caps.CellWidthPx, caps.CellHeightPx = 8, 15
 		mem.SetCapabilities(caps)
-		h, err := testutil.NewWithOptions(app, 30, 8, matrix.WithTerminal(mem))
+		h, err := matrixtest.NewWithOptions(app, 30, 8, matrix.WithTerminal(mem))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2161,7 +2161,7 @@ func BenchmarkNeoKittyDialogBackdropFrame(b *testing.B) {
 	caps.CellHeightPx = 15
 	mem.SetCapabilities(caps)
 
-	h, err := testutil.NewWithOptions(app, 160, 45, matrix.WithTerminal(mem))
+	h, err := matrixtest.NewWithOptions(app, 160, 45, matrix.WithTerminal(mem))
 	if err != nil {
 		b.Fatal(err)
 	}

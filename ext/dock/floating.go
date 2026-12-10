@@ -174,11 +174,7 @@ func renderFloatingWindow(l Layout, fw FloatingWindow, maximized bool, th *style
 							}
 							return
 						}
-						targetGrp := ""
-						if grp := firstTabGroup(rt.layoutRef.Current.Root); grp != nil {
-							targetGrp = grp.ID
-						}
-						rt.emitLayout(rt.layoutRef.Current.DockFloating(floatID, targetGrp, ZoneCenter))
+						rt.emitLayout(rt.layoutRef.Current.RedockFloating(floatID))
 					},
 					OnClick: func(ev *matrix.SyntheticMouseEvent) {
 						ev.StopPropagation()

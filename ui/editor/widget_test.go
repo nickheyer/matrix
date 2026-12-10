@@ -9,7 +9,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
@@ -35,9 +35,9 @@ func TestCodeEditorWidgetDiagnosticsFindReplaceAndMouse(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 12)
+	h, err := matrixtest.New(app, 60, 12)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -121,9 +121,9 @@ func TestCodeEditorHorizontalScrollbarAndShiftWheel(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 50, 8)
+	h, err := matrixtest.New(app, 50, 8)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -201,9 +201,9 @@ func TestCodeEditorResetsScrollOnDocumentSwap(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 50, 12)
+	h, err := matrixtest.New(app, 50, 12)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 

@@ -11,7 +11,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -23,7 +23,7 @@ type cellEdit struct {
 // editTable is a VirtualTable over a mutable model: cells read from vals (default "<key><row>"),
 // OnCellEdit stores into it and records every call.
 type editTable struct {
-	h     *testutil.Harness
+	h     *matrixtest.Harness
 	vals  map[string]string
 	edits []cellEdit
 	sel   int
@@ -39,7 +39,7 @@ func (et *editTable) cell(r int, k string) string {
 func mountEditTable(t *testing.T, cols []ui.Column, rows int, tableEditable bool) *editTable {
 	t.Helper()
 	et := &editTable{vals: map[string]string{}}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		sel, setSel := matrix.UseState(c, 0)
 		et.sel = sel
 		_, bump := matrix.UseStateFunc(c, 0)
@@ -73,7 +73,7 @@ func mountEditTable(t *testing.T, cols []ui.Column, rows int, tableEditable bool
 func TestVirtualTableEditOfRemovedRowIsDropped(t *testing.T) {
 	var setRows func(int)
 	var edits []cellEdit
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, sn := matrix.UseState(c, 4)
 		setRows = sn
 		return ui.VirtualTable(ui.VirtualTableProps{
@@ -117,7 +117,7 @@ func TestVirtualTableSortCommitsTheEditInProgress(t *testing.T) {
 		t.Run(fmt.Sprintf("reorderable=%v", reorderable), func(t *testing.T) {
 			data := []string{"apple", "banana", "cherry"}
 			var edits []cellEdit
-			h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+			h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 				desc, setDesc := matrix.UseState(c, false)
 				_, bump := matrix.UseStateFunc(c, 0)
 				return ui.VirtualTable(ui.VirtualTableProps{
@@ -223,7 +223,7 @@ func TestVirtualTablePasteGoesIntoTheCellEditor(t *testing.T) {
 // viewport, so no row is skipped; PageUp comes back.
 func TestVirtualTableVariableHeightPageDownMovesOnePage(t *testing.T) {
 	sel := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		s, setSel := matrix.UseState(c, 0)
 		sel = s
 		return ui.VirtualTable(ui.VirtualTableProps{
@@ -260,7 +260,7 @@ func TestVirtualTableVariableHeightPageDownMovesOnePage(t *testing.T) {
 // fits below it: with tall rows above and short rows below, the latter skips whole pages.
 func TestVirtualTableVariableHeightPageUpMovesOnePage(t *testing.T) {
 	sel := 0
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		s, setSel := matrix.UseState(c, 12)
 		sel = s
 		return ui.VirtualTable(ui.VirtualTableProps{
@@ -306,7 +306,7 @@ func TestVirtualTableRowHeightsFollowRowHeightAtWhenRowsAreInsertedAbove(t *test
 	}
 	var setRows func([]row)
 	var apply func()
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		setRows = set
 		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
@@ -365,7 +365,7 @@ func TestVirtualTableRowHeightsFollowRowHeightAtWhenRowsAreInsertedAbove(t *test
 // a line that shows how many rows the current render has. Rows are 1 cell tall, or as many as
 // their lines with variable heights.
 type keyedTable struct {
-	h       *testutil.Harness
+	h       *matrixtest.Harness
 	frame   *oneFrame
 	setRows func([]keyedRow)
 	setSel  func(int)
@@ -407,7 +407,7 @@ func mountKeyedTable(t *testing.T, rows []keyedRow, variable bool, setup func(*u
 	kt := &keyedTable{frame: &oneFrame{}}
 	cur := rows
 	kt.rows = func() []keyedRow { return cur }
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		rs, set := matrix.UseState(c, rows)
 		ver, setVer := matrix.UseState(c, 0)
 		sel, setSel := matrix.UseState(c, -1)
@@ -455,7 +455,7 @@ func (kt *keyedTable) change(t *testing.T, rows []keyedRow) {
 
 // tableRowLines returns the lines of a keyedTable below the count line, the header and its
 // divider, without the scrollbar.
-func tableRowLines(h *testutil.Harness) []string {
+func tableRowLines(h *matrixtest.Harness) []string {
 	var out []string
 	for _, ln := range screenLines(h)[3:] {
 		out = append(out, strings.TrimSpace(strings.TrimRight(ln, " │┃▲▼█")))
@@ -749,7 +749,7 @@ func TestVirtualTableVariableHeightAutoMeasuredAndKeyed(t *testing.T) {
 		var editedRow int
 		var editedVal string
 		sel := 0
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			s, setSel := matrix.UseState(c, 0)
 			sel = s
 			return ui.VirtualTable(ui.VirtualTableProps{
@@ -812,7 +812,7 @@ func TestVirtualTableVariableHeightAutoMeasuredAndKeyed(t *testing.T) {
 		rows := keyedRowsFrom(0, 60)
 		var setRows func([]keyedRow)
 		var currentRows []keyedRow
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			rs, set := matrix.UseState(c, rows)
 			setRows = set
 			currentRows = rs
@@ -871,7 +871,7 @@ func TestVirtualTableMillionRowsRowHeightAtIsLazy(t *testing.T) {
 	var calls int
 	type span struct{ first, count int }
 	var setSpan func(span)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		s, set := matrix.UseState(c, span{0, N})
 		setSpan = set
 		return ui.VirtualTable(ui.VirtualTableProps{

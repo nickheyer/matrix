@@ -5,20 +5,19 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/runtime"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 )
 
-func mountBody(t *testing.T, data func() devToolsData) (*runtime.Engine, *term.MemoryTerminal, func(func())) {
+func mountBody(t *testing.T, data func() devToolsData) (*matrix.Engine, *term.MemoryTerminal, func(func())) {
 	t.Helper()
 	mem := term.NewMemoryTerminal(100, 24)
-	opts := runtime.DefaultOptions()
+	opts := matrix.DefaultOptions()
 	opts.Terminal = mem
 	opts.Headless = true
 	opts.DisableProbe = true
 	var bump func(func(int) int)
-	eng, err := runtime.NewEngine(func(c *matrix.Ctx) matrix.Node {
+	eng, err := matrix.NewEngine(func(c *matrix.Ctx) matrix.Node {
 		_, set := matrix.UseStateFunc(c, 0)
 		bump = set
 		return matrix.Box(matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)}},
@@ -37,7 +36,7 @@ func mountBody(t *testing.T, data func() devToolsData) (*runtime.Engine, *term.M
 	return eng, mem, rerender
 }
 
-func key(eng *runtime.Engine, ev term.KeyEvent) {
+func key(eng *matrix.Engine, ev term.KeyEvent) {
 	eng.InjectEvent(ev)
 	eng.FlushSync()
 }
@@ -95,18 +94,18 @@ func TestDevToolsHighlightFollowsTheSelectedNode(t *testing.T) {
 
 // Down in the flamegraph stops at its deepest row, so Up comes back at once.
 func TestDevToolsFlameScrollStopsAtTheDeepestRow(t *testing.T) {
-	chain := &runtime.FlameNode{ID: 1, Name: "Root", TreeTime: 4000, SelfTime: 1000, DidRender: true}
+	chain := &matrix.FlameNode{ID: 1, Name: "Root", TreeTime: 4000, SelfTime: 1000, DidRender: true}
 	cur := chain
 	for i := 0; i < 3; i++ { // depths 1..3
-		ch := &runtime.FlameNode{ID: uint64(i + 2), Name: "Child", TreeTime: int64(3000 - i*1000), SelfTime: 1000, DidRender: true}
-		cur.Children = []*runtime.FlameNode{ch}
+		ch := &matrix.FlameNode{ID: uint64(i + 2), Name: "Child", TreeTime: int64(3000 - i*1000), SelfTime: 1000, DidRender: true}
+		cur.Children = []*matrix.FlameNode{ch}
 		cur = ch
 	}
 	if flameDepth(chain, 0) != 3 || flameDepth(nil, 0) != 0 {
 		t.Fatalf("flameDepth = %d, want 3", flameDepth(chain, 0))
 	}
 	data := func() devToolsData {
-		return devToolsData{metrics: runtime.MetricsSnapshot{Commits: []runtime.CommitRecord{{Seq: 1, Timestamp: time.Unix(0, 0), Total: 4000, Root: chain}}}}
+		return devToolsData{metrics: matrix.MetricsSnapshot{Commits: []matrix.CommitRecord{{Seq: 1, Timestamp: time.Unix(0, 0), Total: 4000, Root: chain}}}}
 	}
 	eng, _, _ := mountBody(t, data)
 	key(eng, term.KeyEvent{Key: term.KeyRune, Rune: '3'})

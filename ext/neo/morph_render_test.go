@@ -9,7 +9,7 @@ import (
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestRenderModeCycleAndSelector(t *testing.T) {
@@ -46,7 +46,7 @@ func TestRenderModeCycleAndSelector(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 80, 14)
+	h, err := matrixtest.New(app, 80, 14)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestMorphonicMicroWidgetsPixelAndTextModes(t *testing.T) {
 				mem.SetCapabilities(caps)
 			}
 
-			h, err := testutil.NewWithOptions(app, 90, 24, matrix.WithTerminal(mem))
+			h, err := matrixtest.NewWithOptions(app, 90, 24, matrix.WithTerminal(mem))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -361,7 +361,7 @@ func TestMorphonicPillAndCornerBadgePixelAndText(t *testing.T) {
 				mem.SetCapabilities(caps)
 			}
 
-			h, err := testutil.NewWithOptions(app, 80, 10, matrix.WithTerminal(mem))
+			h, err := matrixtest.NewWithOptions(app, 80, 10, matrix.WithTerminal(mem))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -448,7 +448,7 @@ func TestKittyDialogToastAndThemePickerPreserveNativePixelsWithoutHalfBlockColla
 	caps.CellHeightPx = 20
 	mem.SetCapabilities(caps)
 
-	h, err := testutil.NewWithOptions(app, 140, 32, matrix.WithTerminal(mem))
+	h, err := matrixtest.NewWithOptions(app, 140, 32, matrix.WithTerminal(mem))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +500,7 @@ func TestKittyDialogToastAndThemePickerPreserveNativePixelsWithoutHalfBlockColla
 
 // assertButtonHas4Strips verifies a 3-row button capsule has all four perimeter strips live on
 // the simulated terminal (top row, bottom row, left cell, right cell).
-func assertButtonHas4Strips(t *testing.T, sim *testutil.KittySim, phase, btnID string, r term.Rect) {
+func assertButtonHas4Strips(t *testing.T, sim *matrixtest.KittySim, phase, btnID string, r term.Rect) {
 	t.Helper()
 	if r.H != 3 || r.W < 3 {
 		t.Fatalf("[%s] button %s expected 3-row capsule, got rect=%+v", phase, btnID, r)
@@ -633,11 +633,11 @@ func TestKittyShowcaseModalAndRenderModeLifecycleSimulator(t *testing.T) {
 
 			// Mirror every emitted byte into BOTH terminal models (real kitty and Konsole differ in
 			// placement-id defaults, covered-placement removal, and image freeing).
-			sims := []*testutil.KittySim{
-				testutil.NewKittySim(testutil.KittyDialectKitty),
-				testutil.NewKittySim(testutil.KittyDialectKonsole),
+			sims := []*matrixtest.KittySim{
+				matrixtest.NewKittySim(matrixtest.KittyDialectKitty),
+				matrixtest.NewKittySim(matrixtest.KittyDialectKonsole),
 			}
-			h, err := testutil.NewWithOptions(app, vp.w, vp.h, matrix.WithTerminal(mem))
+			h, err := matrixtest.NewWithOptions(app, vp.w, vp.h, matrix.WithTerminal(mem))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -840,7 +840,7 @@ func BenchmarkNeoKittyFullScreenRender(b *testing.B) {
 	caps.CellHeightPx = 24
 	mem.SetCapabilities(caps)
 
-	h, err := testutil.NewWithOptions(app, 180, 44, matrix.WithTerminal(mem))
+	h, err := matrixtest.NewWithOptions(app, 180, 44, matrix.WithTerminal(mem))
 	if err != nil {
 		b.Fatal(err)
 	}

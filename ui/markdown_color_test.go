@@ -7,13 +7,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 // Body text has one color: a paragraph with a bold part in it is not dimmer than one without.
 func TestMarkdownBoldParagraphKeepsBodyTextColor(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{Style: style.Style{Width: style.Pct(100)}},
 			ui.Markdown("plain paragraph\n\nmixed **strong** words"))
 	}, 50, 8)

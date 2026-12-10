@@ -5,36 +5,36 @@ This document records the package boundaries, threading invariants, and performa
 ## Package Dependency DAG
 
 ```text
-vdom  ──► layout ──► term ──► style
-  ▲         ▲          ▲
-  │         │          │
-fiber ──────┴──────────┼──► anim
-  ▲                    │
-  │                    │
-runtime ───────────────┘
+internal/vdom ──► internal/layout ──► term ──► style
+  ▲                 ▲                  ▲
+  │                 │                  │
+internal/fiber ─────┴──────────────────┼──► internal/anim
+  ▲                                    │
+  │                                    │
+internal/runtime ──────────────────────┘
   ▲
   │
-matrix (top-level public API)
+matrix (top-level public API: components, hooks, options, springs, metrics, Engine)
   ▲
   ├── ui/editor (Red-Black Tree Piece-Table, Document, CodeEditor, Highlighters)
   │     ▲
   ├── ui (widgets built strictly on public matrix + style + term + ui/editor APIs)
   │     ▲
   │     ├── keymap (declarative chords, modes, conflict checks, StatusBar/CommandPalette/Help adapters)
-  │     └── devtools (overlay built on ui + runtime snapshots)
-  └── testutil (headless deterministic driver built on term.MemoryTerminal + FakeClock + runtime)
+  │     └── devtools (overlay & remote Unix server built on ui + matrix + internal/bridge)
+  └── matrixtest (headless deterministic driver built on term.MemoryTerminal + FakeClock + matrix)
 ```
 
-No circular dependencies exist. `ui`, `ui/editor`, `keymap`, and `devtools` dogfood the exact public API exposed to end users.
+No circular dependencies exist. `ui`, `ui/editor`, `keymap`, `devtools`, and `matrixtest` dogfood the exact public API exposed to end users.
 
 ### Public Boundary Contract
-- **Application authors** need only `matrix`, `style`, `term`, `ui`, `ui/editor`, `keymap`, `anim`, `devtools`, and `testutil`.
-- **Ecosystem extensions** (custom transports like SSH/WebSocket, routers, syntax highlighters, design systems, dock managers in `ext/*`) import public `matrix` + `vdom`, `fiber`, `layout`, and `runtime` while internal Fiber mutation primitives (`hook`, `effect`, `updateQueue`, `fiberRoot`, internal Fiber constructors) remain unexported to enforce the single-writer invariant at compile time.
-- **Named Extension Seams:**
+- **All public packages** sit cleanly at the top level: `matrix`, `style`, `term`, `ui`, `ui/editor`, `keymap`, `devtools`, and `matrixtest` (plus the `cmd/matrix-devtools` CLI).
+- **Engine internals** (`internal/vdom`, `internal/layout`, `internal/fiber`, `internal/runtime`, `internal/anim`, `internal/bridge`) are unimportable outside `github.com/nickheyer/matrix`, enforcing single-writer Fiber/layout tree invariants at compile time and keeping `pkg.go.dev` clean.
+- **Named Extension Seams (used by `ext/*`):**
   - `term.CapabilityProvider`, `term.CapabilityApplier`, `term.AltScreenController`, `term.ClipboardReader`, `term.DetectCapabilitiesFromEnv`, and `term.DetectColorProfileFromEnv` for custom `term.Terminal` transports (`ext/ssh`, `ext/web`).
   - `editor.DocumentHighlighter` (`PrepareDocument(*Document)`) and `ui.MarkdownWith` for multi-line/CST syntax highlighters (`ext/syntax`).
-  - `matrix.Activity` (`ActivityVisible`/`ActivityHidden`) and Z-ordered `matrix.Portal` + `runtime.FocusManager` for stateful routing (`ext/router`) and tiling/floating workspaces (`ext/dock`).
-  - `layout.Node.MarkDirty` / `MarkPaintDirty` / `SetChildren` and `term.Buffer.Retain` / `BeginRegion` / `EndRegion` / `Invalidate` for code that edits host nodes, paints retained frames itself or draws over them (see Damage-Tracked Painting).
+  - `matrix.Activity` (`ActivityVisible`/`ActivityHidden`) and Z-ordered `matrix.Portal` for stateful routing (`ext/router`) and tiling/floating workspaces (`ext/dock`).
+  - `matrix.Canvas` / `matrix.PixelCanvas` and `term.Buffer.Retain` / `BeginRegion` / `EndRegion` / `Invalidate` for custom pixel rendering (`ext/neo`).
 
 ## Threading & Ownership Model
 
@@ -97,6 +97,12 @@ When a list, a log or an editor scrolls, most rows of the new frame are rows of 
 
 `style.Style.MouseShape` gives the mouse pointer a shape while it is over a node or its descendants, like the CSS `cursor` property (`MouseShapePointer` over something clickable, `MouseShapeText` over an input, `MouseShapeResizeEW` over a divider). The engine resolves the shape of the hovered node (during a drag: of the node being dragged) and sends it with OSC 22 when it changes, and hands the terminal its own pointer back on exit. kitty, Ghostty and foot take the CSS keywords; xterm takes names of the X11 cursor font and ignores the empty "reset" name, so `term.FormatMouseShape` speaks both dialects. Terminals without the capability (`Capabilities.MouseShapes`, from the environment and the XTVERSION reply) are sent nothing. `ui.Button`, `Checkbox`, `Toggle`, `TextInput` and the `SplitPane` divider set shapes out of the box.
 
+### Native Graphics Protocols
+
+`Canvas` images, `matrix.PixelCanvas` and `ui.Image` are sent as true pixels when the terminal has a pixel protocol and as cell glyphs otherwise: `term.ResolveGraphicsMode` picks Kitty Graphics, then DEC Sixel, then half blocks, from `term.Capabilities`. `KittyGraphics` and `Sixel` start as hints from the environment (`KITTY_WINDOW_ID`, `TERM`, `TERM_PROGRAM`) and are settled by the startup probe: a Kitty graphics query, and attribute 4 of the DA1 reply for Sixel.
+
+Detection can be wrong in both directions: something between the application and the terminal can keep a protocol's answer from arriving, and a terminal can report a protocol whose images never reach the viewer (recorded through VHS, an application sees Sixel in the DA1 reply, and the recording shows none of the images). `MATRIX_GRAPHICS` in the environment the capabilities are read from (the process's, or a session's own over SSH) decides instead of detection: `off` for cell glyphs only, `kitty` or `sixel` for that protocol. `Capabilities.GraphicsPinned` records that it did, and the probe leaves pinned protocols as they are (the Kitty graphics query is not sent).
+
 ### Inline Mode
 
 `WithInlineMode` renders the application as a block of rows in the terminal's normal screen, starting on the line the cursor is on, instead of taking over the alternate screen. The block is as tall as the application's root content (1 row up to the terminal height) and grows or shrinks with it; everything above it - the prompt, earlier output, the scrollback - is left alone, and the block stays on screen when the program exits, with the cursor handed back on the line below. Because the block's position on the screen is unknown and moves whenever the screen scrolls, the renderer never uses absolute cursor addressing in this mode: every move is relative to the block row the cursor is known to be on (`DiffRenderer.Inline`). Mouse reporting stays off (reports could not be mapped to the block, and capturing the mouse would take text selection and scrollback away from the terminal); after a resize the block is repainted from its first row, and after a suspend/resume (`ResizeEvent.Resumed`) a new block starts at the cursor. Every inline frame leaves the cursor on the block's last row, or - when it shows the cursor inside the block - saves that row (DECSC), and the terminal backend returns to it before it hands the screen to the shell on suspend: the shell's message always starts below the block.
@@ -104,8 +110,8 @@ When a list, a log or an editor scrolls, most rows of the new frame are rows of 
 ## Testing & Verification Contracts
 
 Every PR and release must satisfy:
-- `go vet ./...` — zero diagnostics across root and all `ext/*` modules
-- `go test -race -count=1 ./...` — zero data races across all core packages, example tests, and `ext/*` modules
+- `make vet` (`go vet ./...`) — zero diagnostics across root and all `ext/*` modules
+- `make test` (`MATRIX_PAINT=verify go test -race ./...`) — zero data races and full incremental-vs-full paint verification across all core packages, all 6 `ext/*` modules, and `examples/`
 - **>= 85% statement coverage** across every core package and extension module
 - **100% exported GoDoc coverage** (`TestAllExportedSymbolsDocumented`) and runnable `Example*` tests
 - Cross-platform compilation: `linux/amd64`, `darwin/arm64`, `windows/amd64`

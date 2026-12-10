@@ -10,13 +10,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
-func mountFileBrowser(t testing.TB, root string, opened *ui.FileEntry) *testutil.Harness {
+func mountFileBrowser(t testing.TB, root string, opened *ui.FileEntry) *matrixtest.Harness {
 	t.Helper()
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.FileBrowser(ui.FileBrowserProps{
 			RootDir:   root,
 			AutoFocus: true,
@@ -127,7 +127,7 @@ func TestFileBrowserFocusIDChangeKeepsHookOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	var setID func(string)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		id, sid := matrix.UseState(c, "")
 		setID = sid
 		return ui.FileBrowser(ui.FileBrowserProps{RootDir: tmp, FocusID: id})

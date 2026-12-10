@@ -9,22 +9,22 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
 // renderWithin mounts root in a w x h harness on a separate goroutine and fails the test if
 // the initial render does not complete within d (an infinite loop on the UI goroutine).
-func renderWithin(t *testing.T, d time.Duration, w, h int, root func(c *matrix.Ctx) matrix.Node) *testutil.Harness {
+func renderWithin(t *testing.T, d time.Duration, w, h int, root func(c *matrix.Ctx) matrix.Node) *matrixtest.Harness {
 	t.Helper()
 	type result struct {
-		h   *testutil.Harness
+		h   *matrixtest.Harness
 		err error
 	}
 	done := make(chan result, 1)
 	go func() {
-		hh, err := testutil.New(root, w, h)
+		hh, err := matrixtest.New(root, w, h)
 		done <- result{hh, err}
 	}()
 	select {
@@ -83,7 +83,7 @@ func TestBrailleChartNaNAxisBoundIsIgnored(t *testing.T) {
 
 // A series with exactly one sample is valid data and must be plotted as a dot.
 func TestBrailleChartSinglePointSeriesIsPlotted(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.BrailleChart(ui.BrailleChartProps{
 			Series: []ui.BrailleSeries{{Label: "x", Data: []float64{42}}},
 			Style:  style.Style{Width: style.Pct(100), Height: style.Pct(100)},
@@ -99,7 +99,7 @@ func TestBrailleChartSinglePointSeriesIsPlotted(t *testing.T) {
 }
 
 // sparkRow returns the sparkline glyphs on row y of the screen.
-func sparkRow(h *testutil.Harness, y, w int) []rune {
+func sparkRow(h *matrixtest.Harness, y, w int) []rune {
 	out := make([]rune, w)
 	for x := 0; x < w; x++ {
 		out[x] = h.CellAt(x, y).Rune
@@ -111,7 +111,7 @@ func sparkRow(h *testutil.Harness, y, w int) []rune {
 // collapse the scale of every finite sample.
 func TestSparklineNonFiniteSamples(t *testing.T) {
 	render := func(data []float64) []rune {
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return ui.Sparkline(ui.SparklineProps{Data: data})
 		}, len(data), 1)
 		if err != nil {
@@ -149,7 +149,7 @@ func TestSparklineNonFiniteSamples(t *testing.T) {
 
 // ProgressBar must treat a NaN fraction (0/0 progress) as 0%, not print "NaN%".
 func TestProgressBarNaN(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.ProgressBar(ui.ProgressBarProps{Value: math.NaN(), ShowPercent: true})
 	}, 30, 1)
 	if err != nil {
@@ -162,7 +162,7 @@ func TestProgressBarNaN(t *testing.T) {
 	}
 }
 
-func screenLines(h *testutil.Harness) []string {
+func screenLines(h *matrixtest.Harness) []string {
 	lines := strings.Split(h.ScreenText(), "\n")
 	for i := range lines {
 		lines[i] = strings.TrimRight(lines[i], " ")
@@ -176,7 +176,7 @@ func TestMarkdownInlineBoldFlowsAsParagraph(t *testing.T) {
 	src := "This is **bold** text\n" +
 		"- item **b** end\n" +
 		"alpha beta gamma delta **epsilon zeta** eta theta iota kappa lambda mu"
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.Markdown(src)
 	}, 30, 10)
 	if err != nil {
@@ -208,7 +208,7 @@ func TestMarkdownInlineBoldFlowsAsParagraph(t *testing.T) {
 
 // An unmatched ** delimiter is literal text (CommonMark), not a silent bold toggle.
 func TestMarkdownUnmatchedBoldDelimiterIsLiteral(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.Markdown("**a** b **c")
 	}, 30, 3)
 	if err != nil {
@@ -245,7 +245,7 @@ var testHL = func(string) editor.Highlighter { return testKeywordHighlighter{} }
 func BenchmarkMarkdownParentRerender(b *testing.B) {
 	src := testMarkdownDoc(60) // ~600 lines
 	var bump func(func(int) int)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, set := matrix.UseStateFunc(c, 0)
 		bump = set
 		return matrix.Col(matrix.HostProps{},

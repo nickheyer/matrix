@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -18,9 +18,9 @@ var testTree = []ui.TreeItem{
 	{ID: "b", Label: "Bravo"},
 }
 
-func mountTree(t *testing.T, selected string, got *[]string) *testutil.Harness {
+func mountTree(t *testing.T, selected string, got *[]string) *matrixtest.Harness {
 	t.Helper()
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		sel, setSel := matrix.UseState(c, selected)
 		return ui.TreeView(ui.TreeViewProps{
 			Items:      testTree,
@@ -76,7 +76,7 @@ func TestTreeViewUnknownSelectionActivatesNothing(t *testing.T) {
 func TestVirtualListEnterWithStaleSelectionActivatesNothing(t *testing.T) {
 	var setCount func(int)
 	activated := -1
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, sc := matrix.UseState(c, 10)
 		setCount = sc
 		return ui.VirtualList(ui.VirtualListProps{
@@ -102,7 +102,7 @@ func TestVirtualListEnterWithStaleSelectionActivatesNothing(t *testing.T) {
 
 func TestVirtualTableEnterWithStaleSelectionActivatesNothing(t *testing.T) {
 	activated := -1
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.VirtualTable(ui.VirtualTableProps{
 			Columns:    []ui.Column{{Key: "a", Title: "A"}},
 			RowCount:   3,
@@ -125,7 +125,7 @@ func TestVirtualTableEnterWithStaleSelectionActivatesNothing(t *testing.T) {
 // Tab while a Select popup is open must not leave the popup (and its backdrop) open over a UI
 // whose focus has moved elsewhere.
 func TestSelectPopupClosesWhenFocusLeaves(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{},
 			ui.Select(ui.SelectProps{
 				Options: []ui.SelectOption{{Value: "a", Label: "Alpha"}, {Value: "b", Label: "Bravo"}},
@@ -156,7 +156,7 @@ func TestSelectPopupClosesWhenFocusLeaves(t *testing.T) {
 func TestSelectInsideModalOpensOnTopAndIsClickable(t *testing.T) {
 	closed := 0
 	value := ""
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		open, so := matrix.UseState(c, true)
 		val, setVal := matrix.UseState(c, "a")
 		value = val

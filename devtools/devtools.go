@@ -7,17 +7,16 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/fiber"
-	"github.com/nickheyer/matrix/runtime"
+	"github.com/nickheyer/matrix/internal/bridge"
+	ifiber "github.com/nickheyer/matrix/internal/fiber"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/ui"
-	"github.com/nickheyer/matrix/vdom"
 )
 
 // Attach enables the live F12 / Ctrl+Shift+D DevTools Pro overlay and optional remote Unix socket
-// server (when opts.DevToolsSock / $MATRIX_DEVTOOLS_SOCK is set) on runtime.Options.
-func Attach(opts runtime.Options) runtime.Options {
+// server (when opts.DevToolsSock / $MATRIX_DEVTOOLS_SOCK is set) on [matrix.Options].
+func Attach(opts matrix.Options) matrix.Options {
 	opts.EnableDevTools = true
 	opts.DevToolsFactory = Overlay
 	opts.DevToolsServerFactory = serveUnixCloser
@@ -27,7 +26,7 @@ func Attach(opts runtime.Options) runtime.Options {
 // Option returns a functional matrix.Option that enables live F12 DevTools Pro (and auto-enables
 // remote Unix-socket attach whenever $MATRIX_DEVTOOLS_SOCK is set).
 func Option() matrix.Option {
-	return func(o *runtime.Options) {
+	return func(o *matrix.Options) {
 		o.EnableDevTools = true
 		o.DevToolsFactory = Overlay
 		o.DevToolsServerFactory = serveUnixCloser
@@ -36,7 +35,7 @@ func Option() matrix.Option {
 
 // WithUnixSocket enables DevTools Pro and binds a remote Unix domain socket at sockPath.
 func WithUnixSocket(sockPath string) matrix.Option {
-	return func(o *runtime.Options) {
+	return func(o *matrix.Options) {
 		o.EnableDevTools = true
 		o.DevToolsFactory = Overlay
 		o.DevToolsSock = sockPath
@@ -44,12 +43,12 @@ func WithUnixSocket(sockPath string) matrix.Option {
 	}
 }
 
-func serveUnixCloser(eng *runtime.Engine, addr string) (io.Closer, error) {
+func serveUnixCloser(eng *matrix.Engine, addr string) (io.Closer, error) {
 	return ServeUnix(eng, addr)
 }
 
 // Overlay builds the live Matrix DevTools Pro Portal element for the given Engine.
-func Overlay(eng *runtime.Engine) vdom.Node {
+func Overlay(eng *matrix.Engine) matrix.Node {
 	return matrix.FC(devToolsComponent, eng)
 }
 
@@ -61,7 +60,7 @@ type inspectNode struct {
 	Strict           bool
 	DevTools         bool // a Portal marked as developer tooling: never listed
 	HookCount        int
-	Hooks            []fiber.HookSnapshot
+	Hooks            []HookSnapshot
 	RenderCount      uint64
 	ActualDuration   time.Duration
 	TreeBaseDuration time.Duration
@@ -85,7 +84,7 @@ type dragState struct {
 }
 
 type devToolsData struct {
-	metrics       runtime.MetricsSnapshot
+	metrics       matrix.MetricsSnapshot
 	tree          *inspectNode
 	paintFlashing bool
 	title         string
@@ -95,7 +94,7 @@ type devToolsData struct {
 }
 
 // flameDepth returns the depth of the deepest node of the flamegraph under n, which is at depth d.
-func flameDepth(n *runtime.FlameNode, d int) int {
+func flameDepth(n *matrix.FlameNode, d int) int {
 	if n == nil {
 		return 0
 	}
@@ -106,7 +105,7 @@ func flameDepth(n *runtime.FlameNode, d int) int {
 	return deepest
 }
 
-func inspectFromFiber(s *fiber.FiberSnapshot) *inspectNode {
+func inspectFromFiber(s *ifiber.FiberSnapshot) *inspectNode {
 	if s == nil {
 		return nil
 	}
@@ -114,6 +113,13 @@ func inspectFromFiber(s *fiber.FiberSnapshot) *inspectNode {
 	if s.HasBounds {
 		r := s.Bounds
 		rect = &r
+	}
+	var hooks []HookSnapshot
+	if len(s.Hooks) > 0 {
+		hooks = make([]HookSnapshot, len(s.Hooks))
+		for i, h := range s.Hooks {
+			hooks[i] = HookSnapshot{Index: h.Index, Kind: h.Kind, Value: h.Value}
+		}
 	}
 	n := &inspectNode{
 		ID:               s.ID,
@@ -123,7 +129,7 @@ func inspectFromFiber(s *fiber.FiberSnapshot) *inspectNode {
 		Strict:           s.Strict,
 		DevTools:         s.DevTools,
 		HookCount:        s.HookCount,
-		Hooks:            s.Hooks,
+		Hooks:            hooks,
 		RenderCount:      s.RenderCount,
 		ActualDuration:   s.ActualDuration,
 		TreeBaseDuration: s.TreeBaseDuration,
@@ -137,7 +143,7 @@ func inspectFromFiber(s *fiber.FiberSnapshot) *inspectNode {
 	return n
 }
 
-func devToolsComponent(c *matrix.Ctx, eng *runtime.Engine) matrix.Node {
+func devToolsComponent(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 	winSize := matrix.UseWindowSize(c)
 	pos, setPos := matrix.UseState(c, dragPos{x: -1, y: -1})
 	drag, setDrag := matrix.UseState(c, dragState{})
@@ -150,7 +156,7 @@ func devToolsComponent(c *matrix.Ctx, eng *runtime.Engine) matrix.Node {
 
 	data := devToolsData{
 		metrics:       eng.MetricsSnapshot(),
-		tree:          inspectFromFiber(eng.FiberTreeSnapshot()),
+		tree:          inspectFromFiber(bridge.FiberTreeSnapshot(eng)),
 		paintFlashing: eng.PaintFlashing(),
 		title:         "Matrix DevTools Pro",
 		setFlash:      eng.SetPaintFlashing,
@@ -282,7 +288,7 @@ func devToolsComponent(c *matrix.Ctx, eng *runtime.Engine) matrix.Node {
 }
 
 type flameBar struct {
-	node  *runtime.FlameNode
+	node  *matrix.FlameNode
 	depth int
 	x0    int
 	x1    int
@@ -294,7 +300,7 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 	selectedIdx, setSelectedIdx := matrix.UseState(c, 0)
 	commitOffset, setCommitOffset := matrix.UseState(c, 0) // 0 = latest commit
 	flameScrollY, setFlameScrollY := matrix.UseState(c, 0)
-	selectedFlame, setSelectedFlame := matrix.UseState(c, (*runtime.FlameNode)(nil))
+	selectedFlame, setSelectedFlame := matrix.UseState(c, (*matrix.FlameNode)(nil))
 	barsRef := matrix.UseRef(c, []flameBar(nil))
 
 	var flat []flatFiber
@@ -805,13 +811,13 @@ func devToolsBodyComponent(c *matrix.Ctx, data devToolsData) matrix.Node {
 	)
 }
 
-func layoutFlameBars(root *runtime.FlameNode, totalW int) []flameBar {
+func layoutFlameBars(root *matrix.FlameNode, totalW int) []flameBar {
 	if root == nil || totalW <= 0 {
 		return nil
 	}
 	var out []flameBar
-	var walk func(n *runtime.FlameNode, depth, x0, w int)
-	walk = func(n *runtime.FlameNode, depth, x0, w int) {
+	var walk func(n *matrix.FlameNode, depth, x0, w int)
+	walk = func(n *matrix.FlameNode, depth, x0, w int) {
 		if n == nil || w <= 0 {
 			return
 		}
@@ -895,7 +901,7 @@ func layoutFlameBars(root *runtime.FlameNode, totalW int) []flameBar {
 	return out
 }
 
-func flameColors(th *style.Theme, n *runtime.FlameNode, commitTotal time.Duration, depth, idx int) (bg, fg style.Color) {
+func flameColors(th *style.Theme, n *matrix.FlameNode, commitTotal time.Duration, depth, idx int) (bg, fg style.Color) {
 	if n == nil {
 		return th.SurfaceElevated, th.TextMuted
 	}

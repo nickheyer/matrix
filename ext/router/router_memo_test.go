@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func memoScreen(name string) func(c *matrix.Ctx) matrix.Node {
@@ -29,7 +29,7 @@ func TestRouterCompilesAStableRouteTableOnce(t *testing.T) {
 	hist := NewHistory("/")
 	var rerender func(func(int) int)
 	var navigated []string
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		n, set := matrix.UseStateFunc(c, 0)
 		rerender = set
 		return Router(RouterProps{History: hist, Routes: routes, OnNavigate: func(_, to Location) {
@@ -68,7 +68,7 @@ func TestRouterReusesCompiledPatternsForARebuiltRouteTable(t *testing.T) {
 	hist := NewHistory("/")
 	var setAllowed func(bool)
 	var rerender func(func(int) int)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		allowed, setA := matrix.UseState(c, false)
 		setAllowed = setA
 		_, set := matrix.UseStateFunc(c, 0)
@@ -129,7 +129,7 @@ func TestRouterReusesCompiledPatternsForARebuiltRouteTable(t *testing.T) {
 func TestRouterRecompilesWhenTheRouteTableChangesShape(t *testing.T) {
 	hist := NewHistory("/")
 	var setExtra func(int)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		extra, set := matrix.UseState(c, 0)
 		setExtra = set
 		routes := []Route{{Path: "/", Component: memoScreen("home")}}

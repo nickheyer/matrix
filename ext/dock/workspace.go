@@ -1362,11 +1362,7 @@ func keymapBindings(getLayout func() Layout, onChange func(Layout), getArea func
 					}
 					for _, fw := range l.Floating {
 						if fw.PaneID == l.ActivePaneID {
-							targetGrp := ""
-							if grp := firstTabGroup(l.Root); grp != nil {
-								targetGrp = grp.ID
-							}
-							return l.DockFloating(fw.ID, targetGrp, ZoneCenter)
+							return l.RedockFloating(fw.ID)
 						}
 					}
 					meta, ok := l.Panes[l.ActivePaneID]

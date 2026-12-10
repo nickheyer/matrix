@@ -6,7 +6,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -14,7 +14,7 @@ import (
 // selection moves there later. The first render does not know the viewport's height yet, so
 // the row is revealed once the list has been measured.
 func TestVirtualListRevealsTheSelectionItMountsWith(t *testing.T) {
-	mount := func(p ui.VirtualListProps, height int) *testutil.Harness {
+	mount := func(p ui.VirtualListProps, height int) *matrixtest.Harness {
 		t.Helper()
 		p.ItemCount = 100
 		p.Style = style.Style{Height: style.Cells(height)}
@@ -27,7 +27,7 @@ func TestVirtualListRevealsTheSelectionItMountsWith(t *testing.T) {
 				return matrix.Text(fmt.Sprintf("%srow-%03d", mark, i))
 			}
 		}
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node { return ui.VirtualList(p) }, 30, height+3)
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node { return ui.VirtualList(p) }, 30, height+3)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestVirtualListRevealsTheSelectionItMountsWith(t *testing.T) {
 
 // A table that mounts with a selected row below its viewport shows that row.
 func TestVirtualTableRevealsTheSelectionItMountsWith(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.VirtualTable(ui.VirtualTableProps{
 			Columns:  []ui.Column{{Key: "a", Title: "A", Width: style.Cells(12)}},
 			RowCount: 100,

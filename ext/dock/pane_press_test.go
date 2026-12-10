@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix/ext/dock"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -35,7 +35,7 @@ func TestPressInPaneContentThatStopsMouseDownActivatesPane(t *testing.T) {
 				},
 			})
 		}
-		h, err := testutil.New(app, 60, 16)
+		h, err := matrixtest.New(app, 60, 16)
 		if err != nil {
 			t.Fatal(err)
 		}

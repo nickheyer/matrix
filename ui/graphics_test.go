@@ -10,7 +10,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -43,9 +43,9 @@ func TestUIImageFitModesAndPixelCanvas(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 40, 10)
+	h, err := matrixtest.New(app, 40, 10)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -89,9 +89,9 @@ func TestUIImagePortalOcclusionDemotesNativeKittyToHalfBlock(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 60, 20)
+	h, err := matrixtest.New(app, 60, 20)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -104,9 +104,9 @@ func TestUIImagePortalOcclusionDemotesNativeKittyToHalfBlock(t *testing.T) {
 
 	// Mirror the stream into kitty- and Konsole-dialect terminal models: after every frame both
 	// must show exactly the placements the renderer painted.
-	sims := []*testutil.KittySim{
-		testutil.NewKittySim(testutil.KittyDialectKitty),
-		testutil.NewKittySim(testutil.KittyDialectKonsole),
+	sims := []*matrixtest.KittySim{
+		matrixtest.NewKittySim(matrixtest.KittyDialectKitty),
+		matrixtest.NewKittySim(matrixtest.KittyDialectKonsole),
 	}
 	sync := func(phase string) string {
 		t.Helper()
@@ -178,9 +178,9 @@ func TestUIImageSixelAutoSelection(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 40, 12)
+	h, err := matrixtest.New(app, 40, 12)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 	caps := term.Capabilities{
@@ -216,9 +216,9 @@ func TestUIImageInteractiveHalfBlockDraftAndRefine(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 20)
+	h, err := matrixtest.New(app, 60, 20)
 	if err != nil {
-		t.Fatalf("testutil.New failed: %v", err)
+		t.Fatalf("matrixtest.New failed: %v", err)
 	}
 	defer h.Close()
 

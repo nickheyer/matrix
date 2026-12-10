@@ -5,7 +5,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -27,7 +27,7 @@ func ExampleButton() {
 		)
 	}
 
-	h, err := testutil.New(app, 32, 10)
+	h, err := matrixtest.New(app, 32, 10)
 	if err != nil {
 		panic(err)
 	}
@@ -57,7 +57,7 @@ func ExampleVirtualList() {
 		})
 	}
 
-	h, err := testutil.New(app, 24, 3)
+	h, err := matrixtest.New(app, 24, 3)
 	if err != nil {
 		panic(err)
 	}

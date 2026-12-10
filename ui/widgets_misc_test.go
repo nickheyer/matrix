@@ -10,11 +10,11 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
-func testFirstLine(h *testutil.Harness) string {
+func testFirstLine(h *matrixtest.Harness) string {
 	return strings.TrimSpace(strings.Split(h.ScreenText(), "\n")[0])
 }
 
@@ -23,7 +23,7 @@ func testFirstLine(h *testutil.Harness) string {
 // paragraph has a measured width of its own, and it re-wraps when its text grows.
 func TestMarkdownBoldLineInContentSizedContainer(t *testing.T) {
 	var setSrc func(string)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		src, ss := matrix.UseState(c, "**Note:** read me")
 		setSrc = ss
 		return matrix.Row(matrix.HostProps{Style: style.Style{Height: style.Cells(3)}},
@@ -50,7 +50,7 @@ func TestMarkdownBoldLineInContentSizedContainer(t *testing.T) {
 // offset returns to a value the scrollbar itself requested earlier (scroll down with the wheel
 // over the scrollbar, back up over the rows, then down over the scrollbar again).
 func TestScrollbarStepAfterOffsetReturns(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.VirtualList(ui.VirtualListProps{
 			ItemCount:  100,
 			ShowScroll: true,
@@ -94,7 +94,7 @@ func TestFileBrowserInitialFilterDoesNotStealFocus(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{},
 			ui.TextInput(ui.TextInputProps{FocusID: "editor", AutoFocus: true}),
 			ui.FileBrowser(ui.FileBrowserProps{RootDir: tmp, ShowFilter: true, TestID: "fb",
@@ -121,7 +121,7 @@ func TestFileBrowserTreeActionsRefreshListing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.FileBrowser(ui.FileBrowserProps{RootDir: tmp, FocusID: "fb", AutoFocus: true,
 			Style: style.Style{Height: style.Cells(14)}})
 	}, 60, 16)

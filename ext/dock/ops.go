@@ -319,6 +319,7 @@ func (l Layout) UndockToFloat(paneID string, rect term.Rect) Layout {
 		return out
 	}
 	meta := out.Panes[paneID]
+	home := homeOf(out.Root, grp)
 	removeTabFromGroup(grp, paneID)
 
 	floatIDs := newIDAllocator()
@@ -339,6 +340,7 @@ func (l Layout) UndockToFloat(paneID string, rect term.Rect) Layout {
 		MinW:   meta.MinW,
 		MinH:   meta.MinH,
 		ZIndex: z,
+		Home:   home,
 	})
 	if out.MaximizedPaneID == paneID {
 		out.MaximizedPaneID = ""
@@ -412,6 +414,46 @@ func (l Layout) DockFloating(floatID string, targetGroupID string, zone DropZone
 		out.Root = replaceTreeNode(out.Root, target, splitNode)
 	}
 
+	out.ActivePaneID = fw.PaneID
+	return out.Normalize()
+}
+
+// RedockFloating docks floating window floatID back where its pane was floated from: as a tab
+// of the group it left while that group exists, else beside the node its own group stood next
+// to, split as the two were. A window with neither left, or that never was tiled, joins the
+// first tab group (and becomes the root group of an empty tree).
+func (l Layout) RedockFloating(floatID string) Layout {
+	out := l.Normalize()
+	idx := -1
+	for i, fw := range out.Floating {
+		if fw.ID == floatID {
+			idx = i
+			break
+		}
+	}
+	if floatID == "" || idx < 0 {
+		return out
+	}
+	fw := out.Floating[idx]
+
+	if findGroupByID(out.Root, fw.Home.GroupID) != nil {
+		return out.DockFloating(floatID, fw.Home.GroupID, ZoneCenter)
+	}
+	sibling := findNode(out.Root, fw.Home.SiblingID)
+	if sibling == nil {
+		target := ""
+		if grp := firstTabGroup(out.Root); grp != nil {
+			target = grp.ID
+		}
+		return out.DockFloating(floatID, target, ZoneCenter)
+	}
+
+	treeIDs := newIDAllocator()
+	treeIDs.reserveTreeIDs(out.Root)
+	group := &Node{ID: treeIDs.alloc("group"), Kind: KindTabs, Tabs: []string{fw.PaneID}}
+	split := wrapGroupInSplit(treeIDs.alloc("split"), sibling, group, fw.Home.Direction, fw.Home.Before, fw.Home.Ratio)
+	out.Root = replaceTreeNode(out.Root, sibling, split)
+	out.Floating = append(out.Floating[:idx], out.Floating[idx+1:]...)
 	out.ActivePaneID = fw.PaneID
 	return out.Normalize()
 }
@@ -690,6 +732,52 @@ func removeTabFromGroup(grp *Node, paneID string) {
 	} else if grp.ActiveTab >= len(grp.Tabs) {
 		grp.ActiveTab = len(grp.Tabs) - 1
 	}
+}
+
+// homeOf describes where grp stands in the tree for a pane about to leave it.
+func homeOf(root, grp *Node) FloatHome {
+	if len(grp.Tabs) > 1 {
+		return FloatHome{GroupID: grp.ID}
+	}
+	// the last tab takes its group with it: remember what the group stood beside
+	parent := parentOf(root, grp)
+	if parent == nil {
+		return FloatHome{}
+	}
+	sibling, before := parent.Second, true
+	if parent.Second == grp {
+		sibling, before = parent.First, false
+	}
+	if sibling == nil {
+		return FloatHome{}
+	}
+	return FloatHome{SiblingID: sibling.ID, Direction: parent.Direction, Before: before, Ratio: parent.Ratio}
+}
+
+func parentOf(n, child *Node) *Node {
+	if n == nil || n.Kind != KindSplit {
+		return nil
+	}
+	if n.First == child || n.Second == child {
+		return n
+	}
+	if p := parentOf(n.First, child); p != nil {
+		return p
+	}
+	return parentOf(n.Second, child)
+}
+
+func findNode(n *Node, id string) *Node {
+	if n == nil || id == "" {
+		return nil
+	}
+	if n.ID == id {
+		return n
+	}
+	if f := findNode(n.First, id); f != nil {
+		return f
+	}
+	return findNode(n.Second, id)
 }
 
 func firstTabGroup(n *Node) *Node {

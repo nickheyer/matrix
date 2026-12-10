@@ -24,6 +24,13 @@ type Capabilities struct {
 	OSC8              bool // Clickable hyperlinks via OSC 8
 	ColorSchemeNotify bool // DEC Mode 2031 live dark/light color-scheme notifications
 
+	// GraphicsPinned reports that KittyGraphics and Sixel were set by the MATRIX_GRAPHICS
+	// environment variable ("off", "kitty" or "sixel") rather than detected. Probing leaves
+	// pinned protocols as they are: the switch for a terminal that reports a protocol whose
+	// images are not shown (a session recorded through VHS answers DA1 with Sixel), or that
+	// does not answer for a protocol it has.
+	GraphicsPinned bool
+
 	// SyncHold marks a terminal that repaints the moment a synchronized update BEGINS, drawing
 	// its live image placements over the text of the previous frame (Konsole). A frame bracketed
 	// the usual way is then shown half-applied whenever it spans more than one PTY read, so the
@@ -168,7 +175,8 @@ func DetectCapabilities() Capabilities {
 }
 
 // DetectCapabilitiesFromEnv detects terminal capabilities from environment variables
-// supplied by getenv (e.g., per-session SSH environment maps).
+// supplied by getenv (e.g., per-session SSH environment maps). MATRIX_GRAPHICS=off, kitty or
+// sixel pins the native graphics protocols (see [Capabilities.GraphicsPinned]).
 func DetectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
@@ -213,7 +221,24 @@ func DetectCapabilitiesFromEnv(getenv func(string) string) Capabilities {
 		caps.HasBackground = true
 		caps.BackgroundIsDark = dark
 	}
+	pinGraphics(&caps, getenv("MATRIX_GRAPHICS"))
 	return caps
+}
+
+// pinGraphics sets the native graphics protocols to what a MATRIX_GRAPHICS value asks for.
+// Any other value leaves them to detection.
+func pinGraphics(caps *Capabilities, value string) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "off":
+		caps.KittyGraphics, caps.Sixel = false, false
+	case "kitty":
+		caps.KittyGraphics, caps.Sixel = true, false
+	case "sixel":
+		caps.KittyGraphics, caps.Sixel = false, true
+	default:
+		return
+	}
+	caps.GraphicsPinned = true
 }
 
 // detectColorFGBGDark interprets the legacy COLORFGBG environment variable (e.g. "15;0" dark,

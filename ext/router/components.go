@@ -232,7 +232,8 @@ type BreadcrumbsProps struct {
 }
 
 // Breadcrumbs renders a clickable and keyboard-navigable breadcrumb trail derived either
-// from explicit [BreadcrumbsProps.Items] or from the active nested route matches.
+// from explicit [BreadcrumbsProps.Items] or from the active nested route matches. Derived
+// items link to each ancestor's path alone: pass Items to keep a query on the way back up.
 func Breadcrumbs(props BreadcrumbsProps) matrix.Node {
 	return matrix.FC(breadcrumbsComponent, props)
 }

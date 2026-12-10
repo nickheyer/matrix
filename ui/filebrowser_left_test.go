@@ -8,7 +8,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -35,7 +35,7 @@ func TestFileBrowserLeftSelectsParentDirectory(t *testing.T) {
 
 		var selected []ui.FileEntry
 		var opened ui.FileEntry
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			sel, setSel := matrix.UseState(c, "")
 			p := ui.FileBrowserProps{
 				RootDir:   root,

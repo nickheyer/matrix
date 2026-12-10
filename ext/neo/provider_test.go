@@ -7,7 +7,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func TestThemeProviderOpaqueLightAndControls(t *testing.T) {
@@ -54,7 +54,7 @@ func TestThemeProviderOpaqueLightAndControls(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 70, 20)
+	h, err := matrixtest.New(app, 70, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestThemeHandleOverrideFollowsModeSetInSameHandler(t *testing.T) {
 			return matrix.Text("x")
 		}))
 	}
-	h, err := testutil.New(app, 20, 3)
+	h, err := matrixtest.New(app, 20, 3)
 	if err != nil {
 		t.Fatal(err)
 	}

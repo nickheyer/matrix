@@ -11,7 +11,7 @@ import (
 	"github.com/nickheyer/matrix/ext/router"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -80,7 +80,7 @@ func TestRouterNestedOutletTitleRedirectNotFound(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 12)
+	h, err := matrixtest.New(app, 80, 12)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestRouterNestedOutletTitleRedirectNotFound(t *testing.T) {
 			},
 		})
 	}
-	h2, err := testutil.New(app2, 40, 6)
+	h2, err := matrixtest.New(app2, 40, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestRouterKeepAliveStateFocusIsolationAndRestoration(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 14)
+	h, err := matrixtest.New(app, 60, 14)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestRouterHistoryKeysStopPropagation(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.NewWithOptions(app, 60, 6, matrix.WithSpatialNavigation())
+	h, err := matrixtest.NewWithOptions(app, 60, 6, matrix.WithSpatialNavigation())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestRouterLinkBreadcrumbsTabRouterAndGuards(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 80, 14)
+	h, err := matrixtest.New(app, 80, 14)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +505,7 @@ func TestRouterInitialHistorySnapshotAndHooksOutsideRouter(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 50, 8)
+	h, err := matrixtest.New(app, 50, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +534,7 @@ func TestRouterInitialHistorySnapshotAndHooksOutsideRouter(t *testing.T) {
 		_ = router.Outlet(c)
 		return matrix.Text(fmt.Sprintf("OUT:%s:%d:%d:%v:%v", loc.Path, params.Len(), q.Len(), ok, m == nil))
 	}
-	hOut, err := testutil.New(outsideApp, 50, 4)
+	hOut, err := matrixtest.New(outsideApp, 50, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +607,7 @@ func TestRouterKeepAliveIsolatesDynamicParamInstances(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 10)
+	h, err := matrixtest.New(app, 60, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +698,7 @@ func TestRouterGuardsLocationNavigatedBeforeMount(t *testing.T) {
 		app := func(c *matrix.Ctx) matrix.Node {
 			return router.Router(router.RouterProps{History: tc.hist, Routes: routes})
 		}
-		h, err := testutil.New(app, 60, 6)
+		h, err := matrixtest.New(app, 60, 6)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -719,7 +719,7 @@ func TestRouterNavigationCostIndependentOfHistoryLength(t *testing.T) {
 				{Path: "/:n", Component: func(c *matrix.Ctx) matrix.Node { return matrix.Text("N" + router.UseParams(c).Get("n")) }},
 			}})
 		}
-		h, err := testutil.New(app, 40, 4)
+		h, err := matrixtest.New(app, 40, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -762,7 +762,7 @@ func TestRouterMountResolvingCurrentEntryNotifiesSubscribers(t *testing.T) {
 		}
 		return matrix.Col(matrix.HostProps{}, matrix.FC0(pathLabel), r)
 	}
-	h, err := testutil.New(app, 40, 4)
+	h, err := matrixtest.New(app, 40, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +804,7 @@ func TestRouterKeepAliveKeepsMostRecentlyShownInstances(t *testing.T) {
 				},
 			})
 		}
-		h, err := testutil.New(app, 60, 4)
+		h, err := matrixtest.New(app, 60, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -838,7 +838,7 @@ func TestRouterKeepAliveKeepsMostRecentlyShownInstances(t *testing.T) {
 					counts[id]++
 				}
 			}
-			if n := countFibersNamed(h.Engine().FiberTreeSnapshot(), "keptCounterScreen"); n > limit {
+			if n := h.CountFibersNamed("keptCounterScreen"); n > limit {
 				t.Fatalf("seed %d step %d: %d KeepAlive instances mounted, MaxKeepAlive is %d", seed, step, n, limit)
 			}
 		}

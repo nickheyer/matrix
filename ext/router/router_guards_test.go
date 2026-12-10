@@ -2,16 +2,14 @@ package router_test
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/router"
-	"github.com/nickheyer/matrix/fiber"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
 )
 
 func testDummy(c *matrix.Ctx) matrix.Node { return nil }
@@ -56,7 +54,7 @@ func TestInitialGuardDenyDoesNotRenderGuardedScreen(t *testing.T) {
 	app := func(c *matrix.Ctx) matrix.Node {
 		return router.Router(router.RouterProps{InitialPath: "/admin", Routes: routes})
 	}
-	h, err := testutil.New(app, 60, 6)
+	h, err := matrixtest.New(app, 60, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +68,7 @@ func TestInitialGuardDenyDoesNotRenderGuardedScreen(t *testing.T) {
 	app2 := func(c *matrix.Ctx) matrix.Node {
 		return router.Router(router.RouterProps{History: hist, Routes: routes})
 	}
-	h2, err := testutil.New(app2, 60, 6)
+	h2, err := matrixtest.New(app2, 60, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +225,7 @@ func TestRelativeLinksResolveAgainstRoute(t *testing.T) {
 			}},
 		})
 	}
-	h, err := testutil.New(app, 80, 10)
+	h, err := matrixtest.New(app, 80, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +315,7 @@ func TestHiddenKeepAliveScreensDoNotRerenderOnNavigation(t *testing.T) {
 			},
 		})
 	}
-	h, err := testutil.New(app, 40, 4)
+	h, err := matrixtest.New(app, 40, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +355,7 @@ func TestKeepAliveDroppedWhenRouteRemoved(t *testing.T) {
 		}
 		return router.Router(router.RouterProps{History: hist, Routes: routes})
 	}
-	h, err := testutil.New(app, 40, 4)
+	h, err := matrixtest.New(app, 40, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +388,7 @@ func TestKeepAliveInstancesAreBounded(t *testing.T) {
 			Routes:  []router.Route{{Path: "/users/:id", KeepAlive: true, Component: testKeptUser}},
 		})
 	}
-	h, err := testutil.New(app, 40, 4)
+	h, err := matrixtest.New(app, 40, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +400,7 @@ func TestKeepAliveInstancesAreBounded(t *testing.T) {
 	if !h.Contains("USER 200") {
 		t.Fatalf("navigation failed:\n%s", h.ScreenText())
 	}
-	if n := countFibersNamed(h.Engine().FiberTreeSnapshot(), "testKeptUser"); n != router.DefaultMaxKeepAlive {
+	if n := h.CountFibersNamed("testKeptUser"); n != router.DefaultMaxKeepAlive {
 		t.Fatalf("%d kept-alive /users/:id screens are mounted after 201 distinct visits, want DefaultMaxKeepAlive=%d", n, router.DefaultMaxKeepAlive)
 	}
 }
@@ -410,20 +408,6 @@ func TestKeepAliveInstancesAreBounded(t *testing.T) {
 func testKeptUser(c *matrix.Ctx) matrix.Node {
 	n, _ := matrix.UseState(c, 0)
 	return matrix.Text(fmt.Sprintf("USER %s %d", router.UseParams(c).Get("id"), n))
-}
-
-func countFibersNamed(s *fiber.FiberSnapshot, sub string) int {
-	if s == nil {
-		return 0
-	}
-	n := 0
-	if strings.Contains(s.Name, sub) {
-		n++
-	}
-	for _, ch := range s.Children {
-		n += countFibersNamed(ch, sub)
-	}
-	return n
 }
 
 // Router callbacks may be invoked from any goroutine that navigates the (thread-safe) History
@@ -441,7 +425,7 @@ func TestRouterCallbacksRaceFree(t *testing.T) {
 			},
 		})
 	}
-	h, err := testutil.New(app, 40, 4)
+	h, err := matrixtest.New(app, 40, 4)
 	if err != nil {
 		t.Fatal(err)
 	}

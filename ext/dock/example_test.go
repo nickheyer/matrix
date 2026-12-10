@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/dock"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func Example() {
@@ -30,7 +30,7 @@ func Example() {
 		})
 	}
 
-	h, err := testutil.New(app, 60, 16)
+	h, err := matrixtest.New(app, 60, 16)
 	if err != nil {
 		panic(err)
 	}

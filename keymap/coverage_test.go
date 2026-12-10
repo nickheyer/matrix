@@ -9,7 +9,7 @@ import (
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -330,7 +330,7 @@ func TestUseKeymapOptionsAdaptersAndDisabled(t *testing.T) {
 		)
 	}
 
-	h, err := testutil.New(app, 90, 24)
+	h, err := matrixtest.New(app, 90, 24)
 	if err != nil {
 		t.Fatal(err)
 	}

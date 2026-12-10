@@ -7,18 +7,18 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
-func mountPalette(t *testing.T, w, hgt, n int, ran *string) *testutil.Harness {
+func mountPalette(t *testing.T, w, hgt, n int, ran *string) *matrixtest.Harness {
 	t.Helper()
 	cmds := make([]ui.Command, n)
 	for i := range cmds {
 		id := fmt.Sprintf("c%02d", i)
 		cmds[i] = ui.Command{ID: id, Title: fmt.Sprintf("Command %02d", i), Run: func() { *ran = id }}
 	}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.CommandPalette(ui.CommandPaletteProps{Open: true, Commands: cmds, TestID: "pal"})
 	}, w, hgt)
 	if err != nil {

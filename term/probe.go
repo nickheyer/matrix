@@ -119,7 +119,7 @@ func canProbeModernDCS(base Capabilities) bool {
 }
 
 func canProbeKittyGraphics(base Capabilities) bool {
-	return base.OSC8 && !base.InScreen && !base.InTmux
+	return base.OSC8 && !base.InScreen && !base.InTmux && !base.GraphicsPinned
 }
 
 // ProbeSequence constructs a DA1-fenced startup capability query batch tailored to base.
@@ -182,6 +182,9 @@ func (s *ProbeState) ApplyEvent(ev Event) (consumed bool, done bool) {
 	case DA1Event:
 		s.sawDA1 = true
 		s.caps.Probed = true
+		if s.caps.GraphicsPinned {
+			return true, true
+		}
 		if e.HasParam(4) {
 			s.sawSixel = true
 			s.caps.Sixel = true
@@ -215,7 +218,9 @@ func (s *ProbeState) ApplyEvent(ev Event) (consumed bool, done bool) {
 		}
 		s.sawKittyGfx = true
 		s.caps.Probed = true
-		s.caps.KittyGraphics = e.OK
+		if !s.caps.GraphicsPinned {
+			s.caps.KittyGraphics = e.OK
+		}
 		return true, false
 
 	case XTVersionEvent:
@@ -261,19 +266,24 @@ func (s *ProbeState) ApplyEvent(ev Event) (consumed bool, done bool) {
 
 // Finalize returns the resolved Capabilities snapshot. When DA1 was received, unanswered
 // mandatory-response probes (Kitty keyboard, Kitty graphics if queried, Sixel) are cleared
-// so env heuristics cannot cause false positives.
+// so env heuristics cannot cause false positives. Graphics protocols pinned by
+// MATRIX_GRAPHICS are returned as they were pinned.
 func (s *ProbeState) Finalize() Capabilities {
 	caps := s.caps
-	if s.sawDA1 {
-		if !s.sawKittyKbd {
-			caps.KittyKeyboard = false
-		}
-		if s.probedKittyGfx && !s.sawKittyGfx {
-			caps.KittyGraphics = false
-		}
-		if !s.sawSixel {
-			caps.Sixel = false
-		}
+	if !s.sawDA1 {
+		return caps
+	}
+	if !s.sawKittyKbd {
+		caps.KittyKeyboard = false
+	}
+	if caps.GraphicsPinned {
+		return caps
+	}
+	if s.probedKittyGfx && !s.sawKittyGfx {
+		caps.KittyGraphics = false
+	}
+	if !s.sawSixel {
+		caps.Sixel = false
 	}
 	return caps
 }

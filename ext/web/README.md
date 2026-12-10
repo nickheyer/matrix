@@ -70,14 +70,13 @@ func main() {
 }
 ```
 
-## Demo
+## Example
 
-[`cmd/web-demo`](cmd/web-demo) is a small multi-user lobby: it greets `?user=`, shows the live window size, follows the browser's light/dark preference, sets the tab title, copies an invite link to the clipboard, and lists everyone online. Open it in two tabs.
+See [examples/web](../../examples/web) for a multi-user browser lobby over WebSocket + xterm.js:
 
 ```bash
-cd ext/web
-go run ./cmd/web-demo                # http://localhost:8080/?user=alice
-go run ./cmd/web-demo -addr :8080    # serve your network
+cd examples && go run ./web            # http://localhost:8080/?user=alice
+cd examples && go run ./web -addr :8080
 ```
 
 ## Verification

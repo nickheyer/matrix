@@ -6,7 +6,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -39,7 +39,7 @@ func TestSplitPaneDividerFollowsThePointer(t *testing.T) {
 					}),
 				)
 			}
-			h, err := testutil.New(app, 120, 44)
+			h, err := matrixtest.New(app, 120, 44)
 			if err != nil {
 				t.Fatal(err)
 			}

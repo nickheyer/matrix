@@ -6,7 +6,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -21,7 +21,7 @@ func TestChordInProgressTakesItsNextKeyFromTheFocusedField(t *testing.T) {
 		keymap.Binding{ID: "deep", Title: "Deep", Keys: []string{"ctrl+x x y"}, Run: func() { maximized += 100 }},
 		keymap.Binding{ID: "top", Title: "Top", Keys: []string{"g g"}, Run: func() { top++ }},
 	)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		km := keymap.UseKeymap(c, reg)
 		pending = km.PendingChord
 		val, setVal := matrix.UseState(c, "")
@@ -97,7 +97,7 @@ func TestDisabledKeymapDoesNotCaptureKeys(t *testing.T) {
 	ran := 0
 	reg := keymap.MustNew(keymap.Binding{ID: "max", Title: "Maximize", Keys: []string{"ctrl+x m"}, Run: func() { ran++ }})
 	var setEnabled func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		enabled, set := matrix.UseState(c, true)
 		setEnabled = set
 		keymap.UseKeymap(c, reg, keymap.WithEnabled(enabled))

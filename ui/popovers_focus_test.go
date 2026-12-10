@@ -7,13 +7,13 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
 // mountPopoverOverLists mounts two focusable lists ("first", "second") and a Popover with the
 // given content, focuses "second" and returns the harness and the popover's open setter.
-func mountPopoverOverLists(t *testing.T, opts matrix.Option, props ui.PopoverProps, content ...matrix.Node) (*testutil.Harness, func(bool), *listProbe) {
+func mountPopoverOverLists(t *testing.T, opts matrix.Option, props ui.PopoverProps, content ...matrix.Node) (*matrixtest.Harness, func(bool), *listProbe) {
 	t.Helper()
 	first, second := &listProbe{}, &listProbe{}
 	var setOpen func(bool)
@@ -30,12 +30,12 @@ func mountPopoverOverLists(t *testing.T, opts matrix.Option, props ui.PopoverPro
 			ui.Popover(pp, content...),
 		)
 	}
-	var h *testutil.Harness
+	var h *matrixtest.Harness
 	var err error
 	if opts != nil {
-		h, err = testutil.NewWithOptions(root, 60, 24, opts)
+		h, err = matrixtest.NewWithOptions(root, 60, 24, opts)
 	} else {
-		h, err = testutil.New(root, 60, 24)
+		h, err = matrixtest.New(root, 60, 24)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestPopoverReturnsFocusFromInsideOnClose(t *testing.T) {
 func TestPopoverUnmountedWhileOpenReturnsFocus(t *testing.T) {
 	first, second := &listProbe{}, &listProbe{}
 	var setShown, setOpen func(bool)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		shown, ss := matrix.UseState(c, true)
 		open, so := matrix.UseState(c, false)
 		setShown, setOpen = ss, so
@@ -144,7 +144,7 @@ func TestPopoverKeepsFocusTheUserMovedOutside(t *testing.T) {
 // The tooltip's show timer can fire in the same frame as the pointer leaves: the tooltip must
 // not be left on screen over a pointer that is elsewhere.
 func TestTooltipHidesWhenPointerLeavesBeforeTheShowIsRendered(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{Style: style.Style{Padding: style.PadTRBL(10, 0, 0, 10)}},
 			ui.Tooltip(ui.TooltipProps{Text: "TIPTEXT", TestID: "tip", Delay: 100 * time.Millisecond}, matrix.Text("ANCHOR")),
 		)

@@ -7,12 +7,12 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/syntax"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
-func findRenderedSubstringCell(h *testutil.Harness, w, height int, substr string) (int, int, bool) {
+func findRenderedSubstringCell(h *matrixtest.Harness, w, height int, substr string) (int, int, bool) {
 	runes := []rune(substr)
 	if len(runes) == 0 {
 		return 0, 0, false
@@ -185,7 +185,7 @@ func TestMarkdownWithSyntaxIntegration(t *testing.T) {
 	}, "\n")
 
 	const width, height = 80, 32
-	h, err := testutil.New(func(_ *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(_ *matrix.Ctx) matrix.Node {
 		return ui.MarkdownWith(ui.MarkdownProps{
 			Source:    mdSource,
 			Highlight: mdHL,
@@ -246,7 +246,7 @@ func TestCodeEditorSyntaxIntegrationAndLiveEditing(t *testing.T) {
 	goHL := syntax.ForFile("app.go", syntax.WithTheme(th))
 	const width, height = 70, 12
 
-	h, err := testutil.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		val, setVal := matrix.UseState(c, "package main\n\nfunc main() {\n\treturn\n}\n")
 		return editor.CodeEditor(editor.Props{
 			Value:       val,
@@ -282,7 +282,7 @@ func TestCodeEditorSyntaxIntegrationAndLiveEditing(t *testing.T) {
 
 	// 2. CodeEditor with Python Chroma multi-line highlighter.
 	pyHL := syntax.ForFile("script.py", syntax.WithTheme(th))
-	h2, err := testutil.NewWithOptions(func(_ *matrix.Ctx) matrix.Node {
+	h2, err := matrixtest.NewWithOptions(func(_ *matrix.Ctx) matrix.Node {
 		return editor.CodeEditor(editor.Props{
 			Value:       "\"\"\"multi-line\ndocstring\"\"\"\nx = 99\n",
 			LineNumbers: true,

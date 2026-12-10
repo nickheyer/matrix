@@ -416,31 +416,41 @@ func panelComponent(c *matrix.Ctx, cp panelComponentProps) matrix.Node {
 
 	var body []matrix.Node
 	if p.Title != "" && (p.HeaderRight != nil || p.Subtitle != "") {
-		body = append(body, matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					Height:         style.Cells(1),
-					Padding:        style.PadXY(1, 0),
-					BG:             th.SurfaceElevated,
-					JustifyContent: style.JustifySpaceBetween,
-					NoShrink:       true,
-				},
-			},
-			matrix.Row(
-				matrix.HostProps{Style: style.Style{Gap: 1}},
-				matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold}),
-				func() matrix.Node {
-					if p.Subtitle == "" {
-						return nil
-					}
-					return matrix.Text(p.Subtitle, style.Style{FG: th.TextMuted})
-				}(),
-			),
-			p.HeaderRight,
-		))
+		body = append(body, panelHeader(th, p))
 	}
 	body = append(body, cp.children...)
 	return matrix.Box(matrix.HostProps{Style: st, TestID: p.TestID}, body...)
+}
+
+// panelHeader is the one-row header of a Panel with a subtitle or a header slot. What does
+// not fit is cut, the subtitle before the title; the slot keeps its width.
+func panelHeader(th *style.Theme, p PanelProps) matrix.Node {
+	var subtitle, right matrix.Node
+	if p.Subtitle != "" {
+		// gives way before the title does
+		subtitle = matrix.Text(p.Subtitle, style.Style{FG: th.TextMuted, TextWrap: style.WrapTruncate, FlexShrink: 1 << 20})
+	}
+	if p.HeaderRight != nil {
+		right = matrix.Box(matrix.HostProps{Style: style.Style{NoShrink: true}}, p.HeaderRight)
+	}
+	return matrix.Row(
+		matrix.HostProps{
+			Style: style.Style{
+				Height:         style.Cells(1),
+				Padding:        style.PadXY(1, 0),
+				Gap:            1,
+				BG:             th.SurfaceElevated,
+				JustifyContent: style.JustifySpaceBetween,
+				NoShrink:       true,
+			},
+		},
+		matrix.Row(
+			matrix.HostProps{Style: style.Style{Gap: 1, Overflow: style.OverflowHidden}},
+			matrix.Text(p.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
+			subtitle,
+		),
+		right,
+	)
 }
 
 // Divider renders a crisp subtle horizontal rule with optional centered label.

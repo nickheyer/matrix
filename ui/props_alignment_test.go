@@ -12,7 +12,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -73,7 +73,7 @@ func TestEveryWidgetPropsHasStyleAndTestID(t *testing.T) {
 // TestID names each widget's own element, and Style reaches it.
 func TestWidgetTestIDAndStyleReachTheWidget(t *testing.T) {
 	margin := style.Style{Margin: style.Edges{Left: 3}}
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)}},
 			ui.Button(ui.ButtonProps{Label: "Go", TestID: "btn", FocusID: "btn", Style: style.Style{Width: style.Cells(20), Margin: style.Edges{Left: 3}}}),
 			ui.Badge(ui.BadgeProps{Label: "new", TestID: "badge", Style: margin}),
@@ -137,7 +137,7 @@ func TestWidgetTestIDAndStyleReachTheWidget(t *testing.T) {
 // Modal and CommandPalette: TestID names the card, Style is laid over it, and the card stays
 // inside the terminal.
 func TestOverlayCardsTakeTestIDAndStyle(t *testing.T) {
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Fragment(
 			ui.Modal(ui.ModalProps{Open: true, Title: "Dialog", TestID: "dlg", Style: style.Style{Width: style.Cells(30), MaxWidth: 500, BorderTitle: "Custom"}}, matrix.Text("body")),
 		)
@@ -158,7 +158,7 @@ func TestOverlayCardsTakeTestIDAndStyle(t *testing.T) {
 		t.Fatalf("modal card %+v left the 24-column terminal although Style.MaxWidth asked for more:\n%s", dlg.Rect, h.ScreenText())
 	}
 
-	h2, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h2, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.CommandPalette(ui.CommandPaletteProps{Open: true, TestID: "pal", Commands: []ui.Command{{ID: "a", Title: "Alpha"}},
 			Style: style.Style{Width: style.Cells(50)}})
 	}, 80, 24)
@@ -175,7 +175,7 @@ func TestOverlayCardsTakeTestIDAndStyle(t *testing.T) {
 // the same cells the unfocused button occupies.
 func TestFocusedButtonIsVisiblyFocused(t *testing.T) {
 	for _, variant := range []ui.Variant{ui.VariantDefault, ui.VariantPrimary, ui.VariantGhost, ui.VariantDanger} {
-		h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 			return matrix.Col(matrix.HostProps{},
 				ui.Button(ui.ButtonProps{Label: "First", FocusID: "first", TestID: "first", Variant: variant}),
 				ui.Button(ui.ButtonProps{Label: "Second", FocusID: "second", TestID: "second", Variant: variant}),
@@ -231,7 +231,7 @@ func TestFocusedButtonIsVisiblyFocused(t *testing.T) {
 func TestTextAreaForwardsEditorProps(t *testing.T) {
 	var cursors [][2]int
 	var value string
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		v, setV := matrix.UseState(c, "\tx")
 		value = v
 		return matrix.Col(matrix.HostProps{},

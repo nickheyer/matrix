@@ -7,13 +7,13 @@ import (
 	"github.com/nickheyer/matrix/ext/router"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
-func mountRouted(t *testing.T, at string, layout func(c *matrix.Ctx) matrix.Node, children ...router.Route) (*testutil.Harness, *router.History) {
+func mountRouted(t *testing.T, at string, layout func(c *matrix.Ctx) matrix.Node, children ...router.Route) (*matrixtest.Harness, *router.History) {
 	t.Helper()
 	hist := router.NewHistory(at)
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return router.Router(router.RouterProps{
 			History: hist,
 			Routes:  []router.Route{{Path: "/", Component: layout, Children: children}},

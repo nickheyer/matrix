@@ -7,14 +7,14 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 )
 
-func selTestMount(t *testing.T, p neo.SelectProps, got *string) *testutil.Harness {
+func selTestMount(t *testing.T, p neo.SelectProps, got *string) *matrixtest.Harness {
 	t.Helper()
 	p.FocusID, p.TestID = "sel", "sel"
 	p.OnChange = func(s string) { *got = s }
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return neo.ThemeProvider(neo.ThemeProviderProps{InitialMode: neo.ModeLight}, neo.Select(p))
 	}, 60, 20)
 	if err != nil {
@@ -25,7 +25,7 @@ func selTestMount(t *testing.T, p neo.SelectProps, got *string) *testutil.Harnes
 }
 
 // selTestRectText is the text of the screen cells inside r, row by row.
-func selTestRectText(h *testutil.Harness, r term.Rect) string {
+func selTestRectText(h *matrixtest.Harness, r term.Rect) string {
 	var sb strings.Builder
 	for y := r.Y; y < r.Y+r.H; y++ {
 		for x := r.X; x < r.X+r.W; x++ {
@@ -38,7 +38,7 @@ func selTestRectText(h *testutil.Harness, r term.Rect) string {
 	return sb.String()
 }
 
-func selTestOpen(t *testing.T, h *testutil.Harness) {
+func selTestOpen(t *testing.T, h *matrixtest.Harness) {
 	t.Helper()
 	h.Engine().SetFocus("sel")
 	h.Flush()
@@ -133,12 +133,12 @@ func TestSelectHighlightSkipsDisabledOptions(t *testing.T) {
 // drops the filter typed into it: the list opens unfiltered the next time.
 func TestSelectCloseClearsFilter(t *testing.T) {
 	opts := []neo.SelectOption{{Value: "neo", Label: "Neo"}, {Value: "glass", Label: "Glass"}}
-	closers := map[string]func(h *testutil.Harness){
-		"escape": func(h *testutil.Harness) { h.Press(term.KeyEscape) },
-		"click outside": func(h *testutil.Harness) {
+	closers := map[string]func(h *matrixtest.Harness){
+		"escape": func(h *matrixtest.Harness) { h.Press(term.KeyEscape) },
+		"click outside": func(h *matrixtest.Harness) {
 			h.Click(58, 18)
 		},
-		"trigger click": func(h *testutil.Harness) { h.ClickTestID("sel") },
+		"trigger click": func(h *matrixtest.Harness) { h.ClickTestID("sel") },
 	}
 	for name, closeList := range closers {
 		var got string

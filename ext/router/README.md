@@ -84,13 +84,12 @@ func main() {
 }
 ```
 
-## Demo
+## Example
 
-[`cmd/router-demo`](cmd/router-demo) is a runnable multi-screen tour of everything above:
+See [examples/router](../../examples/router) for a multi-screen routed application demonstrating nested `Outlet` layouts, `:id` params, `KeepAlive` routes, `BeforeLeave` guards, `Breadcrumbs`, `Link`, and `Alt+←`/`Alt+→` history:
 
 ```bash
-cd ext/router
-go run ./cmd/router-demo
+cd examples && go run ./router
 ```
 
 ## Verification

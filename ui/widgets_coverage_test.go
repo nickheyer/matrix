@@ -11,7 +11,7 @@ import (
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/testutil"
+	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui"
 	"github.com/nickheyer/matrix/ui/editor"
 )
@@ -59,7 +59,7 @@ func TestNavigationSplitPaneTreeViewScrollViewAndSelect(t *testing.T) {
 		scrollLines = append(scrollLines, matrix.Text(fmt.Sprintf("SV-Line-%02d", i)).WithKey(fmt.Sprintf("sv-%d", i)))
 	}
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		ratio, setRatio := matrix.UseState(c, 0.4)
 		svVal, setSVVal := matrix.UseState(c, "v00")
 		tabID, setTabID := matrix.UseState(c, "t1")
@@ -199,7 +199,7 @@ func TestOverlaysModalCommandPaletteAndToastStack(t *testing.T) {
 		})
 	}
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		showModal, setShowModal := matrix.UseState(c, true)
 		showPal, setShowPal := matrix.UseState(c, false)
 		var setToasts func([]ui.Toast)
@@ -287,7 +287,7 @@ func TestPrimitivesAndDataVizWidgets(t *testing.T) {
 	dh := &testDocHighlighter{}
 	var btnClicks int
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.Col(
 			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Gap: 0}},
 			matrix.Row(
@@ -383,7 +383,7 @@ func TestTextInputTextAreaAndComboboxCoverage(t *testing.T) {
 	var submitted string
 	var customPicked string
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		val, setVal := matrix.UseState(c, "hello world")
 		taVal, setTAVal := matrix.UseState(c, "line1\nline2")
 		cbVal, setCBVal := matrix.UseState(c, "")
@@ -476,7 +476,7 @@ func TestVirtualListVariableAutoMeasureTableAndScrollbarAndFileBrowser(t *testin
 	var listSel int
 	var rootChanged string
 
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		sel, setSel := matrix.UseState(c, 0)
 		listSel = sel
 		tblSel, setTblSel := matrix.UseState(c, 0)
@@ -620,7 +620,7 @@ func (h *crlfCheckDocHighlighter) HighlightLine(lineIdx int, lineText string) []
 func TestMarkdownWithCRLFAndTabs(t *testing.T) {
 	hl := &crlfCheckDocHighlighter{}
 	src := "```go\r\n\tfunc main() {}\r\n```\r\n"
-	h, err := testutil.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
 		return ui.MarkdownWith(ui.MarkdownProps{
 			Source: src,
 			Highlight: func(lang string) editor.Highlighter {
