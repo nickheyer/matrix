@@ -10,9 +10,9 @@ import (
 
 	"github.com/nickheyer/matrix/internal/fiber"
 	"github.com/nickheyer/matrix/internal/layout"
+	"github.com/nickheyer/matrix/internal/vdom"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/internal/vdom"
 )
 
 // DevToolsFactory injects the live DevTools overlay without creating circular package imports.

@@ -6,7 +6,7 @@ import (
 	"sync"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/ext/neo"
+	"github.com/nickheyer/matrix/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 )

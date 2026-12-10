@@ -6,9 +6,9 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/examples/3d/render3d"
+	"github.com/nickheyer/matrix/internal/harness"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/matrixtest"
 )
 
 func Example() {
@@ -94,7 +94,7 @@ func ExampleViewport() {
 				OnCamera: setCam,
 			}))
 	}
-	h, err := matrixtest.New(app, 60, 20)
+	h, err := harness.New(app, 60, 20)
 	if err != nil {
 		panic(err)
 	}

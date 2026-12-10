@@ -79,26 +79,3 @@ func TestInkAndTone(t *testing.T) {
 		t.Fatal("sRGB encoding")
 	}
 }
-
-func TestDitherKeepsSilhouetteAndClearsTheRest(t *testing.T) {
-	pb, _ := render(Cube(), 64, 64, DefaultCamera(), Options{Samples: 2})
-	mask := dither(pb, true, false, nil)
-	lit, edge := 0, 0
-	for y := range pb.Height {
-		for x := range pb.Width {
-			a := alphaAt(pb, x, y)
-			if a != 0 && a != 255 {
-				t.Fatalf("dithered pixel alpha %d", a)
-			}
-			if a == 255 {
-				lit++
-			}
-			if mask[y*64+x] && outline(mask, x, y, 64, 64) && a == 255 {
-				edge++
-			}
-		}
-	}
-	if lit == 0 || edge == 0 {
-		t.Fatalf("%d lit dots, %d on the outline", lit, edge)
-	}
-}

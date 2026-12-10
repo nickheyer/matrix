@@ -15,14 +15,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/ext/dock"
+	"github.com/nickheyer/matrix/dock"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
+	"github.com/nickheyer/matrix/ui"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
@@ -70,20 +69,6 @@ type buffer struct {
 	err      string
 }
 
-type entry struct {
-	name string
-	dir  bool
-	size int64
-}
-
-type listing struct {
-	entries []entry
-	ready   bool
-	loading bool
-	stale   bool
-	err     string
-}
-
 type logKind uint8
 
 const (
@@ -102,8 +87,7 @@ type logLine struct {
 
 // store revisions, one per kind of change
 const (
-	revTree = iota
-	revBufs
+	revBufs = iota
 	revLog
 	revIndex
 	revCount
@@ -117,7 +101,6 @@ type workspace struct {
 	mu       sync.Mutex
 	bufs     map[string]*buffer
 	loading  map[string]bool
-	dirs     map[string]*listing
 	index    []string
 	indexed  bool
 	indexing bool
@@ -127,10 +110,7 @@ type workspace struct {
 	watching bool
 	wrap     map[string]bool
 
-	revs   [revCount]atomic.Uint64
-	subMu  sync.Mutex
-	subs   map[uint64]func()
-	subSeq uint64
+	revs *matrix.Store[[revCount]uint64]
 }
 
 func newWorkspace(root string) *workspace {
@@ -139,9 +119,8 @@ func newWorkspace(root string) *workspace {
 		now:     time.Now,
 		bufs:    map[string]*buffer{},
 		loading: map[string]bool{},
-		dirs:    map[string]*listing{},
 		wrap:    map[string]bool{},
-		subs:    map[uint64]func(){},
+		revs:    matrix.NewStore([revCount]uint64{}),
 	}
 }
 
@@ -158,37 +137,18 @@ func (w *workspace) toggleWrap(rel string) {
 	w.bump(revBufs)
 }
 
-func (w *workspace) subscribe(fn func()) matrix.Cleanup {
-	w.subMu.Lock()
-	w.subSeq++
-	id := w.subSeq
-	w.subs[id] = fn
-	w.subMu.Unlock()
-	return func() {
-		w.subMu.Lock()
-		delete(w.subs, id)
-		w.subMu.Unlock()
-	}
-}
-
 func (w *workspace) bump(kinds ...int) {
-	for _, k := range kinds {
-		w.revs[k].Add(1)
-	}
-	w.subMu.Lock()
-	fns := make([]func(), 0, len(w.subs))
-	for _, fn := range w.subs {
-		fns = append(fns, fn)
-	}
-	w.subMu.Unlock()
-	for _, fn := range fns {
-		fn()
-	}
+	w.revs.Update(func(prev [revCount]uint64) [revCount]uint64 {
+		for _, k := range kinds {
+			prev[k]++
+		}
+		return prev
+	})
 }
 
 // useRev re-renders when one kind of change lands
 func useRev(c *matrix.Ctx, w *workspace, kind int) uint64 {
-	return matrix.UseSyncExternalStore(c, w.subscribe, w.revs[kind].Load, kind)
+	return matrix.UseStore(c, w.revs)[kind]
 }
 
 func (w *workspace) abs(rel string) string { return filepath.Join(w.root, filepath.FromSlash(rel)) }
@@ -216,68 +176,6 @@ func (w *workspace) logLines() []logLine {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return slices.Clone(w.logs)
-}
-
-// list returns a directory as last read; a missing or stale one is read off the UI goroutine
-func (w *workspace) list(dir string) listing {
-	w.mu.Lock()
-	l := w.dirs[dir]
-	if l == nil {
-		l = &listing{}
-		w.dirs[dir] = l
-	}
-	if (!l.ready || l.stale) && !l.loading {
-		l.loading = true
-		go w.readDir(dir)
-	}
-	out := *l
-	w.mu.Unlock()
-	return out
-}
-
-// reread marks a directory stale so its next listing reads it again
-func (w *workspace) reread(dir string) {
-	w.mu.Lock()
-	if l := w.dirs[dir]; l != nil {
-		l.stale = true
-	}
-	w.mu.Unlock()
-}
-
-func (w *workspace) readDir(dir string) {
-	des, err := os.ReadDir(dir)
-	out := make([]entry, 0, len(des))
-	for _, de := range des {
-		if de.Name() == ".git" {
-			continue
-		}
-		e := entry{name: de.Name(), dir: de.IsDir()}
-		if info, ierr := os.Stat(filepath.Join(dir, de.Name())); ierr == nil {
-			e.dir, e.size = info.IsDir(), info.Size() // follow symlinks
-		}
-		out = append(out, e)
-	}
-	slices.SortFunc(out, func(a, b entry) int {
-		if a.dir != b.dir {
-			if a.dir {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name))
-	})
-	w.mu.Lock()
-	l := w.dirs[dir]
-	if l == nil {
-		l = &listing{}
-		w.dirs[dir] = l
-	}
-	l.entries, l.ready, l.loading, l.stale, l.err = out, true, false, false, ""
-	if err != nil {
-		l.err = err.Error()
-	}
-	w.mu.Unlock()
-	w.bump(revTree)
 }
 
 // buffer returns a loaded file, starting the read if needed
@@ -396,7 +294,7 @@ func (w *workspace) save(rel string, done func(error)) bool {
 		if err != nil {
 			w.logf(logWarn, "save   %s failed: %v", rel, err)
 		} else {
-			w.logf(logOK, "save   %s  %s", rel, fmtBytes(int64(len(text))))
+			w.logf(logOK, "save   %s  %s", rel, ui.FormatBytes(int64(len(text))))
 		}
 		w.bump(revBufs)
 		if done != nil {
@@ -528,7 +426,7 @@ func loadFile(path, rel string) *buffer {
 		return fail(rel + " is a directory")
 	}
 	if info.Size() > maxFileBytes {
-		return fail(fmt.Sprintf("File too large to open (%s > 16 MiB)", fmtBytes(info.Size())))
+		return fail(fmt.Sprintf("File too large to open (%s > 16 MiB)", ui.FormatBytes(info.Size())))
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -548,7 +446,7 @@ func loadFile(path, rel string) *buffer {
 		b.kind, b.pixels, b.format, b.imgW, b.imgH = kindImage, term.PixelBufferFromImage(img), format, bounds.Dx(), bounds.Dy()
 		return b
 	}
-	if looksBinary(data) {
+	if ui.LooksBinary(data[:min(len(data), 8192)]) {
 		b.kind, b.head = kindBinary, data[:min(len(data), hexBytes)]
 		return b
 	}
@@ -556,47 +454,6 @@ func loadFile(path, rel string) *buffer {
 	b.doc = editor.NewDocument(b.saved)
 	b.savedVer = b.doc.Version()
 	return b
-}
-
-func looksBinary(data []byte) bool {
-	sample := data[:min(len(data), 8192)]
-	if bytes.IndexByte(sample, 0) >= 0 {
-		return true
-	}
-	// a rune cut at the sample edge is fine
-	for i := 0; i < 4 && len(sample) > 0 && !utf8.Valid(sample); i++ {
-		sample = sample[:len(sample)-1]
-	}
-	return !utf8.Valid(sample)
-}
-
-// hexDump prints per bytes a row: 16, 8 or 4 to fit the pane
-func hexDump(data []byte, per int) string {
-	var sb strings.Builder
-	for off := 0; off < len(data); off += per {
-		end := min(len(data), off+per)
-		fmt.Fprintf(&sb, "%08x  ", off)
-		for i := off; i < off+per; i++ {
-			if i < end {
-				fmt.Fprintf(&sb, "%02x ", data[i])
-			} else {
-				sb.WriteString("   ")
-			}
-			if i == off+7 && per > 8 {
-				sb.WriteByte(' ')
-			}
-		}
-		sb.WriteString(" |")
-		for _, c := range data[off:end] {
-			if c >= 0x20 && c <= 0x7e {
-				sb.WriteByte(c)
-			} else {
-				sb.WriteByte('.')
-			}
-		}
-		sb.WriteString("|\n")
-	}
-	return strings.TrimRight(sb.String(), "\n")
 }
 
 func isImage(name string) bool {
@@ -633,11 +490,11 @@ func language(name string) string {
 func describe(b *buffer) string {
 	switch b.kind {
 	case kindText:
-		return fmt.Sprintf("%s · %s · %d lines", language(b.rel), fmtBytes(b.size), b.doc.LineCount())
+		return fmt.Sprintf("%s · %s · %d lines", language(b.rel), ui.FormatBytes(b.size), b.doc.LineCount())
 	case kindImage:
-		return fmt.Sprintf("%s %dx%d · %s", strings.ToUpper(b.format), b.imgW, b.imgH, fmtBytes(b.size))
+		return fmt.Sprintf("%s %dx%d · %s", strings.ToUpper(b.format), b.imgW, b.imgH, ui.FormatBytes(b.size))
 	case kindBinary:
-		return "binary · " + fmtBytes(b.size)
+		return "binary · " + ui.FormatBytes(b.size)
 	}
 	return "error: " + b.err
 }
@@ -681,16 +538,6 @@ func glyphColor(th *style.Theme, name string, dir bool) style.Color {
 		return th.TextSecondary
 	}
 	return th.TextMuted
-}
-
-func fmtBytes(n int64) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
-	}
-	return fmt.Sprintf("%d B", n)
 }
 
 func fileID(rel string) string { return filePrefix + rel }
@@ -746,35 +593,10 @@ func focusTarget(l dock.Layout, w *workspace) string {
 	return "ed:" + rel
 }
 
-func floatOf(l dock.Layout, paneID string) string {
-	for _, fw := range l.Floating {
-		if fw.PaneID == paneID {
-			return fw.ID
-		}
-	}
-	return ""
-}
-
-func groupOf(n *dock.Node, paneID string) *dock.Node {
-	if n == nil {
-		return nil
-	}
-	if n.Kind == dock.KindTabs {
-		if slices.Contains(n.Tabs, paneID) {
-			return n
-		}
-		return nil
-	}
-	if g := groupOf(n.First, paneID); g != nil {
-		return g
-	}
-	return groupOf(n.Second, paneID)
-}
-
 // editorGroup is where files open: the active file's group, else the first holding a file
 func editorGroup(l dock.Layout) string {
 	if strings.HasPrefix(l.ActivePaneID, filePrefix) {
-		if g := groupOf(l.Root, l.ActivePaneID); g != nil {
+		if g := l.GroupOf(l.ActivePaneID); g != nil {
 			return g.ID
 		}
 	}
@@ -805,10 +627,10 @@ func placeFile(l dock.Layout, spec dock.PaneSpec) dock.Layout {
 		return l.AddTab(g, spec, true)
 	}
 	// no editors left: back above the log, else right of the explorer
-	if groupOf(l.Root, paneLog) != nil {
+	if l.GroupOf(paneLog) != nil {
 		return l.SplitPane(paneLog, dock.SplitVertical, spec, true, 0.7)
 	}
-	if groupOf(l.Root, paneExplorer) != nil {
+	if l.GroupOf(paneExplorer) != nil {
 		return l.SplitPane(paneExplorer, dock.SplitHorizontal, spec, false, 0.25)
 	}
 	return l.AddTab("", spec, true)

@@ -14,9 +14,9 @@ import (
 
 	"github.com/nickheyer/matrix/internal/anim"
 	"github.com/nickheyer/matrix/internal/layout"
+	"github.com/nickheyer/matrix/internal/vdom"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/internal/vdom"
 )
 
 // Cleanup is an optional teardown callback returned from UseEffect / UseLayoutEffect.

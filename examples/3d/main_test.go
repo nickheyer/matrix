@@ -7,7 +7,7 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/examples/3d/render3d"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/internal/harness"
 )
 
 func Test3DExampleBoundedHeapAndRender(t *testing.T) {
@@ -15,7 +15,7 @@ func Test3DExampleBoundedHeapAndRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
+	h, err := harness.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.FC(App, appProps{store: store})
 	}, 120, 36)
 	if err != nil {

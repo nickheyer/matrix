@@ -1,99 +1,78 @@
-package ui_test
+package ui
 
 import (
+	"image"
+	"image/color"
 	"testing"
-	"time"
 
-	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/matrixtest"
-	"github.com/nickheyer/matrix/ui"
 )
 
-func tooltipRect(t *testing.T, placement ui.Placement) (tip, target term.Rect) {
-	t.Helper()
-	h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
-		return matrix.Box(
-			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(8)}},
-			ui.Tooltip(ui.TooltipProps{Text: "hint", TestID: "tip", Placement: placement},
-				ui.Button(ui.ButtonProps{Label: "A wide enough target", TestID: "target"})),
-		)
-	}, 60, 20)
-	if err != nil {
-		t.Fatal(err)
+func TestUnexportedUIHelpersCoverage(t *testing.T) {
+	// All 8 Placement modes + edge clamping + flips + default winW/winH.
+	placements := []Placement{
+		PlacementBottomStart, PlacementBottomCenter, PlacementBottomEnd,
+		PlacementTopStart, PlacementTopCenter, PlacementTopEnd,
+		PlacementRight, PlacementLeft,
 	}
-	defer h.Close()
-	n := h.FindByTestID("target")
-	h.Hover(n.Rect.X+1, n.Rect.Y)
-	h.AdvanceClock(2 * time.Second)
-	h.Flush()
-	tn := h.FindByTestID("tip")
-	if tn == nil {
-		t.Fatalf("tooltip did not show:\n%s", h.ScreenText())
-	}
-	return tn.Rect, n.Rect
-}
-
-// The zero Placement is "the widget's default" (above and centered, for a Tooltip), so that
-// PlacementBottomStart can be asked for and is not mistaken for nothing having been asked.
-func TestTooltipPlacementBottomStartIsHonored(t *testing.T) {
-	if ui.PlacementAuto != 0 {
-		t.Fatalf("PlacementAuto must be the zero value, is %d", ui.PlacementAuto)
-	}
-	tip, target := tooltipRect(t, ui.PlacementAuto)
-	if tip.Y+tip.H > target.Y {
-		t.Fatalf("default tooltip at %+v is not above its target %+v", tip, target)
-	}
-	if tip.X == target.X {
-		t.Fatalf("default tooltip at %+v should be centered on its target %+v, not start-aligned", tip, target)
-	}
-
-	tip, target = tooltipRect(t, ui.PlacementBottomStart)
-	if tip.Y != target.Y+target.H || tip.X != target.X {
-		t.Fatalf("PlacementBottomStart tooltip at %+v, want it below the target %+v, aligned with its start", tip, target)
-	}
-
-	tip, target = tooltipRect(t, ui.PlacementTopCenter)
-	if tip.Y+tip.H > target.Y {
-		t.Fatalf("PlacementTopCenter tooltip at %+v is not above its target %+v", tip, target)
-	}
-	tip, target = tooltipRect(t, ui.PlacementBottomEnd)
-	if tip.Y != target.Y+target.H || tip.X+tip.W != target.X+target.W {
-		t.Fatalf("PlacementBottomEnd tooltip at %+v, want it below the target %+v, aligned with its end", tip, target)
-	}
-}
-
-// A Popover's default placement is below its trigger, aligned with its start - the same as
-// PlacementBottomStart asked for by name.
-func TestPopoverPlacementAutoIsBottomStart(t *testing.T) {
-	rects := map[ui.Placement]term.Rect{}
-	var trig term.Rect
-	for _, pl := range []ui.Placement{ui.PlacementAuto, ui.PlacementBottomStart, ui.PlacementRight} {
-		h, err := matrixtest.New(func(c *matrix.Ctx) matrix.Node {
-			return matrix.Box(
-				matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), Padding: style.Pad(5)}},
-				ui.Popover(ui.PopoverProps{
-					Open: true, Placement: pl, TestID: "pop", Width: style.Cells(14), Height: style.Cells(4),
-					Trigger: matrix.TextProps("trigger", matrix.HostProps{TestID: "trig"}),
-				}, matrix.Text("content")),
-			)
-		}, 60, 20)
-		if err != nil {
-			t.Fatal(err)
+	for _, pl := range placements {
+		x, y := computeAnchoredPosition(term.Rect{X: 35, Y: 10, W: 10, H: 1}, 12, 4, 80, 24, pl, 1)
+		if x < 0 || y < 0 || x+12 > 80 || y+4 > 24 {
+			t.Fatalf("placement %d out of bounds: (%d,%d)", pl, x, y)
 		}
-		h.Flush()
-		rects[pl] = h.FindByTestID("pop").Rect
-		trig = h.FindByTestID("trig").Rect
-		h.Close()
+		// Near the bottom-right and top-left corners the popup flips or clamps to stay on screen.
+		for _, anchor := range []term.Rect{{X: 75, Y: 22, W: 5, H: 1}, {X: 0, Y: 0, W: 5, H: 1}} {
+			if x, y := computeAnchoredPosition(anchor, 12, 4, 80, 24, pl, 1); x < 0 || y < 0 || x+12 > 80 || y+4 > 24 {
+				t.Fatalf("placement %d at anchor %+v out of bounds: (%d,%d)", pl, anchor, x, y)
+			}
+		}
 	}
-	if rects[ui.PlacementAuto] != rects[ui.PlacementBottomStart] {
-		t.Fatalf("PlacementAuto popover at %+v, PlacementBottomStart at %+v", rects[ui.PlacementAuto], rects[ui.PlacementBottomStart])
+	x0, y0 := computeAnchoredPosition(term.Rect{X: 1, Y: 1, W: 2, H: 1}, 0, 0, 0, 0, PlacementBottomStart, 0)
+	if x0 < 0 || y0 < 0 {
+		t.Fatalf("default clamp failed: %d, %d", x0, y0)
 	}
-	if r := rects[ui.PlacementAuto]; r.X != trig.X || r.Y != trig.Y+trig.H {
-		t.Fatalf("default popover at %+v, want it below the trigger %+v at its start", r, trig)
+
+	// heightTree edge cases.
+	var nilHT *heightTree
+	if nilHT.totalHeight() != 0 || nilHT.rowHeight(0) != 1 || nilHT.setHeight(0, 3) || nilHT.offsetOf(1) != 0 {
+		t.Fatal("nil heightTree invariants failed")
 	}
-	if r := rects[ui.PlacementRight]; r.X != trig.X+trig.W || r.Y != trig.Y {
-		t.Fatalf("PlacementRight popover at %+v, want it right of the trigger %+v", r, trig)
+	if idx, off := nilHT.indexAtOffset(10); idx != 0 || off != 0 {
+		t.Fatalf("nil heightTree indexAtOffset = (%d,%d)", idx, off)
+	}
+	ht := newHeightTree(4, 0, nil)
+	if ht.setHeight(-1, 2) || !ht.setHeight(1, 3) || ht.setHeight(1, 3) || !ht.setHeight(1, 0) {
+		t.Fatal("heightTree.setHeight edge cases failed")
+	}
+	if ht.offsetOf(0) != 0 || ht.offsetOf(99) != ht.totalHeight() {
+		t.Fatal("heightTree.offsetOf bounds failed")
+	}
+	if idx, _ := ht.indexAtOffset(0); idx != 0 {
+		t.Fatalf("indexAtOffset(0) = %d", idx)
+	}
+	if idx, _ := ht.indexAtOffset(999); idx != 3 {
+		t.Fatalf("indexAtOffset(999) = %d", idx)
+	}
+
+	// Graphics cropForCover & fitContainCellRect edge cases.
+	img := image.NewRGBA(image.Rect(0, 0, 40, 10))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	widePB := term.PixelBufferFromImage(img)
+	tallPB := term.NewPixelBuffer(10, 40)
+	if croppedW := cropForCover(widePB, 10, 10, 2.0); croppedW.Width >= widePB.Width {
+		t.Fatalf("expected widePB cropped horizontally, got width %d", croppedW.Width)
+	}
+	if croppedH := cropForCover(tallPB, 20, 5, 2.0); croppedH.Height >= tallPB.Height {
+		t.Fatalf("expected tallPB cropped vertically, got height %d", croppedH.Height)
+	}
+	if cropForCover(nil, 10, 10, 2.0) != nil {
+		t.Fatal("cropForCover(nil) should return nil")
+	}
+	// A tall image in a wide box is pillarboxed: full height, centred, narrower than the box.
+	if r := fitContainCellRect(term.Rect{X: 0, Y: 0, W: 20, H: 10}, 10, 40, 2.0); r.H != 10 || r.W >= 20 || r.X <= 0 || r.X+r.W > 20 {
+		t.Fatalf("fitContainCellRect(tall image) = %+v", r)
+	}
+	if r := fitContainCellRect(term.Rect{}, 10, 10, 2.0); r != (term.Rect{}) {
+		t.Fatalf("fitContainCellRect(empty box) = %+v", r)
 	}
 }

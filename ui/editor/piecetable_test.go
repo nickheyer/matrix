@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"fmt"
 	"math/rand"
 	"strings"
 	"testing"
@@ -189,30 +190,100 @@ func TestRowLayoutCacheReuseInvalidationAndBound(t *testing.T) {
 	}
 }
 
-func TestFirstTokenAtBinarySearch(t *testing.T) {
-	spans := []TokenSpan{
-		{Start: 0, End: 5},
-		{Start: 5, End: 10},
-		{Start: 12, End: 20},
-		{Start: 25, End: 30},
+// Edits and line reads cost the same on a 10MB document as on a 160KB one: each operation works
+// on O(log pieces) of the tree, never on the document. The cost is measured with
+// testing.AllocsPerRun (so background runtime allocations cannot pollute the check), and the tree
+// stays balanced with a piece count bounded by the number of edits.
+func TestPieceTableEditCostDoesNotGrowWithDocumentSize(t *testing.T) {
+	line := "func processEvent(id int, payload string) error { return nil }\n"
+	const edits = 500
+	run := func(lines int) float64 {
+		src := strings.Repeat(line, lines)
+		pt := NewPieceTable(src)
+		if pt.Len() != len(line)*lines || pt.LineCount() != lines+1 {
+			t.Fatalf("setup: bytes=%d lines=%d", pt.Len(), pt.LineCount())
+		}
+		for i := 0; i < edits; i++ {
+			ln := (i * 317) % lines
+			off := pt.LineOffset(ln)
+			pt.Insert(off, "// edit\n")
+			_ = pt.Line(ln)
+			pt.Delete(off, 3)
+		}
+		verifyRBInvariants(t, pt)
+		if n := countPieces(pt); n > 1+3*edits {
+			t.Fatalf("%d pieces after %d edits: the tree fragments beyond the edits made", n, edits)
+		}
+
+		ptBench := NewPieceTable(src)
+		step := 0
+		allocs := testing.AllocsPerRun(100, func() {
+			ln := (step * 317) % lines
+			step++
+			off := ptBench.LineOffset(ln)
+			ptBench.Insert(off, "// edit\n")
+			_ = ptBench.Line(ln)
+			ptBench.Delete(off, 3)
+		})
+		verifyRBInvariants(t, ptBench)
+		return allocs
 	}
-	cases := []struct {
-		off  int
-		want int
-	}{
-		{0, 0},
-		{4, 0},
-		{5, 1},
-		{10, 2},
-		{11, 2},
-		{20, 3},
-		{29, 3},
-		{30, 4},
-		{100, 4},
+	small, big := run(2_500), run(160_000) // about 160KB and 10MB
+	if big > 2*small+2 {
+		t.Fatalf("edit+read allocated %.1f times/op on a 10MB document vs %.1f on a 160KB one: edits scale with the document", big, small)
 	}
-	for _, tc := range cases {
-		if got := firstTokenAt(spans, tc.off); got != tc.want {
-			t.Errorf("firstTokenAt(%d) = %d, want %d", tc.off, got, tc.want)
+}
+
+// countPieces returns the number of pieces (tree nodes) of pt.
+func countPieces(pt *PieceTable) int {
+	var count func(n *rbNode) int
+	count = func(n *rbNode) int {
+		if n == pt.sentinel {
+			return 0
+		}
+		return 1 + count(n.left) + count(n.right)
+	}
+	return count(pt.root)
+}
+
+func BenchmarkPieceTableInsert10MB(b *testing.B) {
+	line := "func benchmarkLine(x int) int { return x * 2 }\n"
+	var sb strings.Builder
+	const nLines = 220_000 // ~10.3MB
+	sb.Grow(len(line) * nLines)
+	for i := 0; i < nLines; i++ {
+		sb.WriteString(line)
+	}
+	pt := NewPieceTable(sb.String())
+	mid := pt.LineOffset(nLines / 2)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		pt.Insert(mid+(i%32), "a")
+	}
+}
+
+func BenchmarkPieceTableViewportRead10MB(b *testing.B) {
+	line := "func benchmarkLine(x int) int { return x * 2 }\n"
+	var sb strings.Builder
+	const nLines = 220_000 // ~10.3MB
+	sb.Grow(len(line) * nLines)
+	for i := 0; i < nLines; i++ {
+		sb.WriteString(line)
+	}
+	pt := NewPieceTable(sb.String())
+	// Fragment with 1,000 scattered edits first.
+	for i := 0; i < 1000; i++ {
+		pt.Insert(pt.LineOffset(i*200), fmt.Sprintf("// %d\n", i))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		start := 100_000
+		for row := 0; row < 40; row++ {
+			_ = pt.Line(start + row)
 		}
 	}
 }

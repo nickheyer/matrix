@@ -7,15 +7,15 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/ext/web"
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/ui"
+	"github.com/nickheyer/matrix/web"
 )
 
 func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 	sess := web.UseSession(c)
-	r := matrix.UseSyncExternalStore(c, h.subscribe, h.snapshot)
+	r := matrix.UseStore(c, h.store)
 	th := matrix.UseTheme(c)
 	app := matrix.UseApp(c)
 	clip := matrix.UseClipboard(c)
@@ -62,15 +62,16 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 	}
 
 	v := view{th: th}
-	header := matrix.Row(
-		matrix.HostProps{Style: style.Style{
-			Height: style.Cells(1), BG: th.SurfaceElevated, Padding: style.PadXY(1, 0), Gap: 1, NoShrink: true,
-		}},
-		matrix.Text("◆ matrix-web", style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
-		matrix.Text("Hello, "+me.name, style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
-		ui.Badge(ui.BadgeProps{Label: fmt.Sprintf("%d online", r.online), Variant: ui.VariantSuccess}),
-		ui.Badge(ui.BadgeProps{Label: scheme, Variant: ui.VariantInfo}),
-	)
+	header := ui.Toolbar(ui.ToolbarProps{
+		Left: []matrix.Node{
+			matrix.Text("◆ matrix-web", style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
+			matrix.Text("Hello, "+me.name, style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
+		},
+		Right: []matrix.Node{
+			ui.Badge(ui.BadgeProps{Label: fmt.Sprintf("%d online", r.online), Variant: ui.VariantSuccess}),
+			ui.Badge(ui.BadgeProps{Label: scheme, Variant: ui.VariantInfo}),
+		},
+	})
 	footer := ui.StatusBar(ui.StatusBarProps{Hints: km.Hints(3)})
 
 	// tiny window: plain lines, no panels
@@ -96,14 +97,23 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 		case wave != nil:
 			lines = append(lines, v.line("» "+wave.text, th.Accent))
 		}
-		return v.screen(header, matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(1, 0)}}, lines...), footer)
+		return ui.AppShell(ui.AppShellProps{
+			Header: header,
+			Body:   matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(1, 0)}}, lines...),
+			Footer: footer,
+		})
 	}
 
 	you := v.panel("You", 0,
-		v.kv("name", me.name),
-		v.kv("from", me.addr),
-		v.kv("here", ago(now.Sub(me.since))),
-		v.kv("query", queryHint(sess)),
+		ui.KeyValueList(ui.KeyValueListProps{
+			KeyWidth: 5,
+			Items: []ui.KeyValueItem{
+				{Key: "name", Value: me.name},
+				{Key: "from", Value: me.addr},
+				{Key: "here", Value: ago(now.Sub(me.since))},
+				{Key: "query", Value: queryHint(sess)},
+			},
+		}),
 	)
 
 	caps := app.Capabilities()
@@ -118,8 +128,13 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 	browser := v.panel("Browser", 0,
 		matrix.Text(fmt.Sprintf("%d × %d", win.W, win.H), style.Style{FG: th.Accent, Attrs: style.AttrBold}),
 		matrix.Text(px, style.Style{FG: th.TextMuted, TextWrap: style.WrapTruncate}),
-		v.kv("theme", follow),
-		v.kv("tab", title),
+		ui.KeyValueList(ui.KeyValueListProps{
+			KeyWidth: 5,
+			Items: []ui.KeyValueItem{
+				{Key: "theme", Value: follow},
+				{Key: "tab", Value: title},
+			},
+		}),
 	)
 
 	rows := make([]matrix.Node, 0, len(r.peers))
@@ -151,16 +166,18 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 		),
 	)
 
-	feed := make([]matrix.Node, 0, len(r.events))
-	for i := len(r.events) - 1; i >= 0; i-- {
-		e := r.events[i]
-		feed = append(feed, matrix.Row(
-			matrix.HostProps{Style: style.Style{Gap: 2}},
-			matrix.Text(e.at.Format("15:04:05"), style.Style{FG: th.TextMuted, NoShrink: true}),
-			matrix.Text(e.text, style.Style{FG: th.TextPrimary, TextWrap: style.WrapTruncate}),
-		).WithKey(fmt.Sprint(e.seq)))
+	feed := make([]ui.LogEntry, 0, len(r.events))
+	for _, e := range r.events {
+		feed = append(feed, ui.LogEntry{
+			Key:       fmt.Sprint(e.seq),
+			Timestamp: e.at.Format("15:04:05"),
+			Text:      e.text,
+		})
 	}
-	activity := v.panel("Activity", 1, feed...)
+	activity := v.panel("Activity", 1, ui.LogView(ui.LogViewProps{
+		Entries: feed,
+		Style:   style.Style{FlexGrow: 1, Padding: style.PadXY(0, 0)},
+	}))
 
 	// cards sized to content, lists take the rest
 	var body matrix.Node
@@ -179,18 +196,16 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 		toasts = append(toasts, ui.Toast{ID: fmt.Sprint("wave-", seq), Title: wave.text, Variant: ui.VariantInfo,
 			OnDismiss: func() { setDismissed(seq) }})
 	}
-	return v.screen(header, body, footer, ui.ToastStack(toasts))
+	return ui.AppShell(ui.AppShellProps{
+		Header: header,
+		Body:   body,
+		Footer: footer,
+		Toasts: toasts,
+	})
 }
 
 type view struct {
 	th *style.Theme
-}
-
-func (v view) screen(children ...matrix.Node) matrix.Node {
-	return matrix.Col(
-		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: v.th.Canvas}},
-		children...,
-	)
 }
 
 // grow 0 keeps a panel to its content
@@ -217,14 +232,6 @@ func (v view) row(grow float64, children ...matrix.Node) matrix.Node {
 
 func (v view) col(children ...matrix.Node) matrix.Node {
 	return matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1, FlexBasis: style.Cells(0)}}, children...)
-}
-
-func (v view) kv(key, value string) matrix.Node {
-	return matrix.Row(
-		matrix.HostProps{Style: style.Style{Gap: 1}},
-		matrix.Text(key, style.Style{FG: v.th.TextMuted, Width: style.Cells(5), NoShrink: true}),
-		matrix.Text(value, style.Style{FG: v.th.TextPrimary, TextWrap: style.WrapTruncate}),
-	)
 }
 
 func (v view) line(text string, fg style.Color) matrix.Node {

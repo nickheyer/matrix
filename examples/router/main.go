@@ -1,4 +1,4 @@
-// Command router demonstrates ext/router: nested Outlet layouts, URL params, KeepAlive tabs,
+// Command router demonstrates the router package: nested Outlet layouts, URL params, KeepAlive tabs,
 // navigation guards, Breadcrumbs, Link, and Alt+Left/Right history.
 package main
 
@@ -8,8 +8,8 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/devtools"
-	"github.com/nickheyer/matrix/ext/router"
 	"github.com/nickheyer/matrix/keymap"
+	"github.com/nickheyer/matrix/router"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/ui"
 )
@@ -100,31 +100,31 @@ func shellLayout(c *matrix.Ctx) matrix.Node {
 		})
 	}
 
-	header := matrix.Row(
-		matrix.HostProps{Style: style.Style{Height: style.Cells(1), BG: th.SurfaceElevated, Padding: style.PadXY(1, 0), Gap: 2, AlignItems: style.AlignCenter, NoShrink: true}},
-		matrix.Text("◆ MATRIX ROUTER", style.Style{GradientFrom: th.GradientStart, GradientTo: th.GradientEnd, Attrs: style.AttrBold, NoShrink: true}),
-		navLink("/", "1 Overview", true),
-		navLink("/services", "2 Services", false),
-		navLink("/settings", "3 Settings", false),
-		matrix.Spacer(),
-		matrix.Text(loc.String(), style.Style{FG: th.Accent, TextWrap: style.WrapTruncate}),
-	)
+	header := ui.Toolbar(ui.ToolbarProps{
+		Left: []matrix.Node{
+			matrix.Text("◆ MATRIX ROUTER", style.Style{GradientFrom: th.GradientStart, GradientTo: th.GradientEnd, Attrs: style.AttrBold, NoShrink: true}),
+			navLink("/", "1 Overview", true),
+			navLink("/services", "2 Services", false),
+			navLink("/settings", "3 Settings", false),
+		},
+		Right: []matrix.Node{
+			matrix.Text(loc.String(), style.Style{FG: th.Accent, TextWrap: style.WrapTruncate}),
+		},
+	})
 
 	crumbs := matrix.Row(
 		matrix.HostProps{Style: style.Style{Height: style.Cells(1), Padding: style.PadXY(1, 0), BG: th.Surface, NoShrink: true}},
 		router.Breadcrumbs(router.BreadcrumbsProps{}),
 	)
 
-	return matrix.Col(
-		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
-		header,
-		crumbs,
-		matrix.Box(
+	return ui.AppShell(ui.AppShellProps{
+		Header: matrix.Col(matrix.HostProps{Style: style.Style{NoShrink: true}}, header, crumbs),
+		Body: matrix.Box(
 			matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.Pad(1), Overflow: style.OverflowHidden}},
 			router.Outlet(c),
 		),
-		ui.StatusBar(ui.StatusBarProps{Hints: km.Hints(6)}),
-	)
+		Footer: ui.StatusBar(ui.StatusBarProps{Hints: km.Hints(6)}),
+	})
 }
 
 func overviewPage(c *matrix.Ctx) matrix.Node {
@@ -198,9 +198,13 @@ func serviceDetailPage(c *matrix.Ctx) matrix.Node {
 	}
 	return ui.Panel(
 		ui.PanelProps{Title: found.Name + " (" + found.ID + ")", Style: style.Style{FlexGrow: 1, Padding: style.Pad(1), Gap: 1}},
-		matrix.Text("Region: "+found.Region, style.Style{FG: th.TextPrimary}),
-		matrix.Text("Status: "+found.Status, style.Style{FG: th.TextPrimary}),
-		matrix.Text("P95 Latency: "+found.Latency, style.Style{FG: th.Accent}),
+		ui.KeyValueList(ui.KeyValueListProps{
+			Items: []ui.KeyValueItem{
+				{Key: "Region", Value: found.Region},
+				{Key: "Status", Value: found.Status},
+				{Key: "P95 Latency", Value: found.Latency, FG: th.Accent},
+			},
+		}),
 		matrix.Row(
 			matrix.HostProps{Style: style.Style{Gap: 2, Padding: style.PadTRBL(1, 0, 0, 0)}},
 			ui.Button(ui.ButtonProps{Label: "← Back", FocusID: "detail-back", OnClick: func() { r.Back() }}),

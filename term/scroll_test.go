@@ -1,7 +1,6 @@
 package term
 
 import (
-	"bytes"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -37,155 +36,6 @@ func paintDocument(b *Buffer, first, top, bottom, indent int) {
 				b.DrawText(0, y, indent-1, fmt.Sprintf("entry %c%02d", 'A'+y%20, y), fg, style.NoColor, style.NoColor, 0, "")
 			}
 			b.DrawText(indent, y, b.Width-indent, logLine(first+y-top), fg, style.NoColor, style.NoColor, 0, "")
-		}
-	}
-}
-
-// scrollPair is two renderers given the same frames: one scrolls with the terminal, one writes
-// every row. Each has a terminal of its own.
-type scrollPair struct {
-	scroll, plain     *DiffRenderer
-	scrollVT, plainVT *testVT
-}
-
-func newScrollPair(w, h int) *scrollPair {
-	p := &scrollPair{
-		scroll: NewDiffRenderer(w, h, style.ProfileTrueColor), plain: NewDiffRenderer(w, h, style.ProfileTrueColor),
-		scrollVT: newTestVT(w, h), plainVT: newTestVT(w, h),
-	}
-	p.plain.NoScrollRegions = true
-	return p
-}
-
-// frame paints the same frame into both renderers and returns what each wrote.
-func (p *scrollPair) frame(t *testing.T, paint func(b *Buffer)) (scrolled, plain []byte, stats DiffStats) {
-	t.Helper()
-	paint(p.scroll.Back)
-	paint(p.plain.Back)
-	out, stats := p.scroll.DiffEncode(false)
-	scrolled = append([]byte(nil), out...)
-	p.scrollVT.feed(scrolled)
-	plain = flushTo(t, p.plain, p.plainVT, false)
-	requireScreenMatches(t, p.scrollVT, p.scroll.Back)
-	requireScreenMatches(t, p.plainVT, p.plain.Back)
-	return scrolled, plain, stats
-}
-
-func TestDiffScrollsRowsThatMoved(t *testing.T) {
-	const w, h = 60, 20
-	for _, k := range []int{1, 3, 7, -1, -4, -9} {
-		p := newScrollPair(w, h)
-		p.frame(t, func(b *Buffer) { paintDocument(b, 100, 0, h, 0) })
-		scrolled, plain, stats := p.frame(t, func(b *Buffer) { paintDocument(b, 100+k, 0, h, 0) })
-
-		moved := h - max(k, -k)
-		if stats.RowsScrolled != moved {
-			t.Fatalf("shift %d: %d rows were scrolled, want %d", k, stats.RowsScrolled, moved)
-		}
-		want := fmt.Sprintf("\x1b[1;%dr\x1b[1;1H\x1b[%dM\x1b[r", h, k)
-		if k < 0 {
-			want = fmt.Sprintf("\x1b[1;%dr\x1b[1;1H\x1b[%dL\x1b[r", h, -k)
-		}
-		if !bytes.Contains(scrolled, []byte(want)) {
-			t.Fatalf("shift %d: the frame does not contain %q:\n%q", k, want, scrolled)
-		}
-		// Only the lines that came into view are written.
-		if stats.CellsChanged > max(k, -k)*w {
-			t.Fatalf("shift %d: %d cells were written, the %d new lines hold at most %d", k, stats.CellsChanged, max(k, -k), max(k, -k)*w)
-		}
-		if lines := max(k, -k); len(scrolled) > len(plain)*(lines+3)/h {
-			t.Fatalf("shift %d: scrolling wrote %d bytes for %d new lines, writing all %d rows takes %d", k, len(scrolled), lines, h, len(plain))
-		}
-	}
-}
-
-// Rows above and below the scrolled pane stay where they are: the margins go around the pane.
-func TestDiffScrollLeavesRowsOutsideThePaneAlone(t *testing.T) {
-	const w, h = 60, 20
-	p := newScrollPair(w, h)
-	p.frame(t, func(b *Buffer) { paintDocument(b, 40, 2, h-1, 0) })
-	scrolled, plain, stats := p.frame(t, func(b *Buffer) { paintDocument(b, 42, 2, h-1, 0) })
-	if want := "\x1b[3;19r\x1b[3;1H\x1b[2M\x1b[r"; !bytes.Contains(scrolled, []byte(want)) {
-		t.Fatalf("the frame does not scroll rows 3 to 19 by two lines (%q):\n%q", want, scrolled)
-	}
-	if stats.RowsScrolled != 15 || len(scrolled)*2 > len(plain) {
-		t.Fatalf("%d rows scrolled, %d bytes against %d for writing every row", stats.RowsScrolled, len(scrolled), len(plain))
-	}
-}
-
-// What stands beside the scrolled pane has to be written again after the terminal moved whole
-// lines. Scrolling is used when that is the smaller part, and not when it is the larger.
-func TestDiffScrollsBesideContentThatStaysOnlyWhenItSaves(t *testing.T) {
-	const w, h = 80, 24
-	narrow := newScrollPair(w, h)
-	narrow.frame(t, func(b *Buffer) { paintDocument(b, 10, 0, h, 12) })
-	scrolled, plain, stats := narrow.frame(t, func(b *Buffer) { paintDocument(b, 13, 0, h, 12) })
-	if stats.RowsScrolled == 0 || len(scrolled) >= len(plain) {
-		t.Fatalf("next to a 12-column sidebar: %d rows scrolled, %d bytes against %d for writing every row", stats.RowsScrolled, len(scrolled), len(plain))
-	}
-
-	wide := newScrollPair(w, h)
-	wide.frame(t, func(b *Buffer) { paintDocument(b, 10, 0, h, 66) })
-	scrolled, plain, stats = wide.frame(t, func(b *Buffer) { paintDocument(b, 13, 0, h, 66) })
-	if stats.RowsScrolled != 0 || !bytes.Equal(scrolled, plain) {
-		t.Fatalf("next to a 66-column sidebar: %d rows scrolled (%d bytes against %d)", stats.RowsScrolled, len(scrolled), len(plain))
-	}
-}
-
-func TestDiffWritesRowsInFullWhereScrollingCannotHelp(t *testing.T) {
-	const w, h = 60, 20
-	for name, tc := range map[string]struct {
-		setup  func(dr *DiffRenderer)
-		before func(b *Buffer)
-		after  func(b *Buffer)
-	}{
-		"a whole new page": {
-			before: func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-			after:  func(b *Buffer) { paintDocument(b, 100+h, 0, h, 0) },
-		},
-		"nothing moved": {
-			before: func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-			after:  func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-		},
-		"three rows": {
-			before: func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-			after: func(b *Buffer) {
-				// Rows 5..7 take the text of rows 6..8; only those three are dirty.
-				for y := 5; y < 8; y++ {
-					b.FillRect(Rect{X: 0, Y: y, W: w, H: 1}, style.RGB(16, 18, 26), ' ')
-					b.DrawText(0, y, w, logLine(100+y+1), style.RGB(200, 200, 210), style.NoColor, style.NoColor, 0, "")
-				}
-			},
-		},
-		"an inline block": {
-			setup:  func(dr *DiffRenderer) { dr.Inline = true },
-			before: func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-			after:  func(b *Buffer) { paintDocument(b, 103, 0, h, 0) },
-		},
-		"switched off": {
-			setup:  func(dr *DiffRenderer) { dr.NoScrollRegions = true },
-			before: func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-			after:  func(b *Buffer) { paintDocument(b, 103, 0, h, 0) },
-		},
-		"an image on screen": {
-			before: func(b *Buffer) { paintDocument(b, 100, 0, h, 0) },
-			after: func(b *Buffer) {
-				paintDocument(b, 103, 0, h, 0)
-				b.Caps.KittyGraphics = true
-				b.DrawImage(Rect{X: 40, Y: 2, W: 4, H: 2}, NewPixelBuffer(8, 8), GraphicsKitty)
-			},
-		},
-	} {
-		dr := NewDiffRenderer(w, h, style.ProfileTrueColor)
-		if tc.setup != nil {
-			tc.setup(dr)
-		}
-		tc.before(dr.Back)
-		dr.DiffEncode(false)
-		tc.after(dr.Back)
-		out, stats := dr.DiffEncode(false)
-		if stats.RowsScrolled != 0 || bytes.Contains(out, []byte("\x1b[r")) {
-			t.Fatalf("%s: %d rows were scrolled:\n%q", name, stats.RowsScrolled, out)
 		}
 	}
 }
@@ -343,5 +193,36 @@ func BenchmarkDiffScrolledPage240x67(b *testing.B) {
 			}
 			b.ReportMetric(float64(bytesOut)/float64(b.N), "bytes/frame")
 		})
+	}
+}
+
+// requireScreenMatches fails t unless every glyph cell of buf is shown by vt with the same text,
+// width, background, and (wherever the foreground is visible) foreground and attributes.
+func requireScreenMatches(t *testing.T, vt *testVT, buf *Buffer) {
+	t.Helper()
+	for y := 0; y < buf.Height; y++ {
+		for x := 0; x < buf.Width; x++ {
+			want := buf.Cells[y*buf.Width+x]
+			if want.Width == 0 {
+				if x == 0 || buf.Cells[y*buf.Width+x-1].Width != 2 {
+					t.Fatalf("cell (%d,%d) is the right half of a wide glyph whose left half is gone", x, y)
+				}
+				continue
+			}
+			if want.Width == 2 && (x+1 >= buf.Width || buf.Cells[y*buf.Width+x+1].Width != 0) {
+				t.Fatalf("cell (%d,%d) is the left half of a wide glyph whose right half is gone", x, y)
+			}
+			got := vt.at(x, y)
+			if got.s != cellGlyph(want) || got.w != int(want.Width) {
+				t.Fatalf("cell (%d,%d): screen shows %q (w=%d), buffer holds %q (w=%d)\nscreen:\n%s",
+					x, y, got.s, got.w, cellGlyph(want), want.Width, vt.text())
+			}
+			if got.bg != vtExpectColor(want.BG) {
+				t.Fatalf("cell (%d,%d) %q: screen BG %+v, buffer BG %+v", x, y, got.s, got.bg, want.BG)
+			}
+			if got.s != " " && (got.fg != vtExpectColor(want.FG) || got.attrs != want.Attrs) {
+				t.Fatalf("cell (%d,%d) %q: screen FG %+v attrs %b, buffer FG %+v attrs %b", x, y, got.s, got.fg, got.attrs, want.FG, want.Attrs)
+			}
+		}
 	}
 }

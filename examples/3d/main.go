@@ -1,4 +1,4 @@
-// Command 3d-renderer-demo is a model viewer on ext/3d-renderer: a library of built-in and
+// Command 3d is a model viewer on the render3d package: a library of built-in and
 // imported models, every output method and shading, and a side-by-side compare view.
 package main
 
@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/devtools"
@@ -26,13 +26,13 @@ import (
 func main() {
 	dir := flag.String("store", defaultStoreDir(), "directory that keeps imported models")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: 3d-renderer-demo [-store DIR] [model files...]")
+		fmt.Fprintln(os.Stderr, "usage: 3d [-store DIR] [model files...]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	store, err := render3d.NewStore(*dir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "3d-renderer-demo: %v\n", err)
+		fmt.Fprintf(os.Stderr, "3d: %v\n", err)
 		os.Exit(1)
 	}
 	root := func(c *matrix.Ctx) matrix.Node {
@@ -43,7 +43,7 @@ func main() {
 		matrix.WithTheme(&style.TokyoNight),
 		devtools.Option(),
 	); err != nil {
-		fmt.Fprintf(os.Stderr, "3d-renderer-demo: %v\n", err)
+		fmt.Fprintf(os.Stderr, "3d: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -65,7 +65,6 @@ const (
 
 // picker, viewport or compare grid, controls, readout
 func App(c *matrix.Ctx, p appProps) matrix.Node {
-	th := matrix.UseTheme(c)
 	app := matrix.UseApp(c)
 	win := matrix.UseWindowSize(c)
 	caps := app.Capabilities()
@@ -81,8 +80,8 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	ups, setUps := matrix.UseState(c, map[string]render3d.UpAxis{})
 	statsRef := matrix.UseRef(c, &atomic.Pointer[render3d.ViewportStats]{}).Current
 	dialog, setDialog := matrix.UseState(c, dialogNone)
-	toasts, toast := useToasts(c)
-	imp := useImporter(c, p, toast, setSelected)
+	toasts := ui.UseToasts(c, 4*time.Second)
+	imp := useImporter(c, p, toasts.Push, setSelected)
 
 	idx := max(0, slices.IndexFunc(models, func(m render3d.Model) bool { return m.ID == selected }))
 	model := models[idx]
@@ -100,7 +99,7 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	editImport := func(kind dialogKind) func() {
 		return func() {
 			if model.Builtin {
-				toast(ui.VariantInfo, "Built-in model", "import a file to rename or remove it")
+				toasts.Push(ui.VariantInfo, "Built-in model", "import a file to rename or remove it")
 				return
 			}
 			setDialog(kind)
@@ -126,7 +125,7 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 				next[model.ID] = flip(up)
 				setUps(next)
 			} else if err := p.store.SetUp(model.ID, flip(up)); err != nil {
-				toast(ui.VariantDanger, "Up axis not saved", err.Error())
+				toasts.Push(ui.VariantDanger, "Up axis not saved", err.Error())
 			}
 		},
 	}
@@ -141,84 +140,78 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	}
 	closeDialog := func() { setDialog(dialogNone) }
 
-	return matrix.Col(
+	return matrix.Box(
 		matrix.HostProps{
 			TestID:   "app",
-			Style:    style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas},
+			Style:    style.Style{Width: style.Pct(100), Height: style.Pct(100)},
 			Handlers: matrix.EventHandlers{OnPaste: func(ev matrix.PasteEvent) { imp.run(droppedPaths(ev.Text)) }},
 		},
-		header(c, headerProps{model: model, busy: imp.busy, busyName: imp.name, compare: compare, onOpen: func() { setDialog(dialogOpen) }, onCompare: act.compare, onHelp: func() { setDialog(dialogHelp) }}),
-		matrix.Row(
-			matrix.HostProps{Style: style.Style{FlexGrow: 1, Gap: 1, Padding: style.PadXY(1, 0)}},
-			matrix.FC(picker, pickerProps{
-				store: p.store, models: models, selected: idx, narrow: narrow, ups: ups,
-				onSelect: pick, onOpen: func() { setDialog(dialogOpen) },
-				onRename: editImport(dialogRename), onRemove: editImport(dialogRemove),
-			}),
-			matrix.FC(stage, view),
-		),
-		matrix.FC(statusBarReadout, statusBarProps{model: model, method: method, caps: caps, statsRef: statsRef, spinning: spinning, narrow: narrow, hints: km.Hints(12), winW: win.W}),
-		dialogs(dialogState{
-			store: p.store, open: dialog, model: model, keys: km, imp: imp, toast: toast,
-			close: closeDialog, removed: func() { pick(idx - 1) },
+		ui.AppShell(ui.AppShellProps{
+			Header: header(c, headerProps{model: model, busy: imp.busy, busyName: imp.name, compare: compare, onOpen: func() { setDialog(dialogOpen) }, onCompare: act.compare, onHelp: func() { setDialog(dialogHelp) }}),
+			Body: matrix.Row(
+				matrix.HostProps{Style: style.Style{FlexGrow: 1, Gap: 1, Padding: style.PadXY(1, 0)}},
+				matrix.FC(picker, pickerProps{
+					store: p.store, models: models, selected: idx, narrow: narrow, ups: ups,
+					onSelect: pick, onOpen: func() { setDialog(dialogOpen) },
+					onRename: editImport(dialogRename), onRemove: editImport(dialogRemove),
+				}),
+				matrix.FC(stage, view),
+			),
+			Footer: matrix.FC(statusBarReadout, statusBarProps{model: model, method: method, caps: caps, statsRef: statsRef, spinning: spinning, narrow: narrow, hints: km.Hints(12)}),
+			Overlays: []matrix.Node{
+				ui.FileDialog(ui.FileDialogProps{
+					Open:         dialog == dialogOpen,
+					Title:        "Open model  " + strings.Join(render3d.Extensions(), " "),
+					Extensions:   render3d.Extensions(),
+					ConfirmLabel: "Import",
+					TestID:       "open-dialog",
+					OnClose:      closeDialog,
+					OnSelect: func(target string) {
+						closeDialog()
+						paths := droppedPaths(target)
+						if len(paths) == 0 {
+							paths = []string{expandHome(target)}
+						}
+						imp.run(paths)
+					},
+				}),
+				ui.PromptDialog(ui.PromptDialogProps{
+					Open:         dialog == dialogRename,
+					Title:        "Rename " + model.Name,
+					InitialValue: model.Name,
+					ConfirmLabel: "Rename",
+					TestID:       "rename-dialog",
+					OnClose:      closeDialog,
+					OnSubmit: func(name string) {
+						closeDialog()
+						if err := p.store.Rename(model.ID, name); err != nil {
+							toasts.Push(ui.VariantDanger, "Rename failed", err.Error())
+						}
+					},
+				}),
+				ui.ConfirmDialog(ui.ConfirmDialogProps{
+					Open:         dialog == dialogRemove,
+					Title:        "Remove model",
+					Message:      fmt.Sprintf("Remove %q from the library? Its stored copy is deleted; the original file stays.", model.Name),
+					ConfirmLabel: "Remove",
+					Variant:      ui.VariantDanger,
+					TestID:       "remove-dialog",
+					OnClose:      closeDialog,
+					OnConfirm: func() {
+						closeDialog()
+						if err := p.store.Remove(model.ID); err != nil {
+							toasts.Push(ui.VariantDanger, "Remove failed", err.Error())
+							return
+						}
+						pick(idx - 1)
+						toasts.Push(ui.VariantInfo, "Removed "+model.Name, "its stored copy is deleted")
+					},
+				}),
+				keymap.HelpModal(keymap.HelpModalProps{Open: dialog == dialogHelp, Title: "3D renderer keys", Handle: km, OnClose: closeDialog}),
+			},
+			Toasts: toasts.Items,
 		}),
-		ui.ToastStack(toasts),
 	)
-}
-
-type dialogState struct {
-	store   *render3d.Store
-	open    dialogKind
-	model   render3d.Model
-	keys    keymap.Handle
-	imp     importer
-	toast   toastFunc
-	close   func()
-	removed func()
-}
-
-func dialogs(d dialogState) matrix.Node {
-	return matrix.Fragment(
-		matrix.FC(openDialog, openProps{open: d.open == dialogOpen, onClose: d.close, onImport: func(paths []string) {
-			d.close()
-			d.imp.run(paths)
-		}}),
-		matrix.FC(renameDialog, renameProps{open: d.open == dialogRename, model: d.model, onClose: d.close, onRename: func(name string) {
-			d.close()
-			if err := d.store.Rename(d.model.ID, name); err != nil {
-				d.toast(ui.VariantDanger, "Rename failed", err.Error())
-			}
-		}}),
-		matrix.FC(removeDialog, removeProps{open: d.open == dialogRemove, model: d.model, onClose: d.close, onRemove: func() {
-			d.close()
-			if err := d.store.Remove(d.model.ID); err != nil {
-				d.toast(ui.VariantDanger, "Remove failed", err.Error())
-				return
-			}
-			d.removed()
-			d.toast(ui.VariantInfo, "Removed "+d.model.Name, "its stored copy is deleted")
-		}}),
-		keymap.HelpModal(keymap.HelpModalProps{Open: d.open == dialogHelp, Title: "3D renderer keys", Handle: d.keys, OnClose: d.close}),
-	)
-}
-
-type toastFunc func(v ui.Variant, title, msg string)
-
-// one toast at a time, gone after 4s
-func useToasts(c *matrix.Ctx) ([]ui.Toast, toastFunc) {
-	svc := c.Services()
-	toasts, setToasts := matrix.UseState(c, []ui.Toast(nil))
-	seq, setSeq := matrix.UseStateFunc(c, 0)
-	matrix.UseEffect(c, func() matrix.Cleanup {
-		if seq == 0 || svc == nil || svc.Clock() == nil {
-			return nil
-		}
-		return svc.Clock().AfterFunc(4*time.Second, func() { setToasts(nil) })
-	}, seq)
-	return toasts, func(v ui.Variant, title, msg string) {
-		setToasts([]ui.Toast{{ID: title, Title: title, Message: msg, Variant: v, OnDismiss: func() { setToasts(nil) }}})
-		setSeq(func(n int) int { return n + 1 })
-	}
 }
 
 type importer struct {
@@ -228,7 +221,7 @@ type importer struct {
 }
 
 // imports off ui goroutine, cli files at start
-func useImporter(c *matrix.Ctx, p appProps, toast toastFunc, selectModel func(string)) importer {
+func useImporter(c *matrix.Ctx, p appProps, toast func(ui.Variant, string, string), selectModel func(string)) importer {
 	busy, setBusy := matrix.UseStateFunc(c, 0)
 	name, setName := matrix.UseState(c, "")
 	run := func(paths []string) {
@@ -314,7 +307,6 @@ type statusBarProps struct {
 	spinning bool
 	narrow   bool
 	hints    []ui.KeyHint
-	winW     int
 }
 
 func statusBarReadout(c *matrix.Ctx, p statusBarProps) matrix.Node {
@@ -333,7 +325,7 @@ func statusBarReadout(c *matrix.Ctx, p statusBarProps) matrix.Node {
 	}
 	info := readout(p.model, stats, p.narrow)
 	return ui.StatusBar(ui.StatusBarProps{
-		Hints: fitHints(p.hints, p.winW-utf8.RuneCountInString(info)-10),
+		Hints: p.hints,
 		Right: []matrix.Node{matrix.Text(info, style.Style{FG: th.TextMuted, TextWrap: style.WrapNone})},
 	})
 }

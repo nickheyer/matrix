@@ -1421,7 +1421,6 @@ func codeEditorComponent(c *matrix.Ctx, p Props) matrix.Node {
 					}
 					buf.SetCell(gx, y, term.Cell{Rune: ch, Width: 1, FG: col, BG: baseBG})
 				}
-				gx += diffW
 			}
 
 			// 2. Syntax highlight spans for this logical line (reused across wrapped segments).

@@ -1,3 +1,4 @@
+// Command ssh serves a multi-user lobby over SSH: every connection gets its own Matrix session.
 package main
 
 import (
@@ -17,7 +18,7 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	matrixssh "github.com/nickheyer/matrix/ext/ssh"
+	matrixssh "github.com/nickheyer/matrix/ssh"
 	"github.com/nickheyer/matrix/style"
 	"golang.org/x/crypto/ssh"
 )

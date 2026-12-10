@@ -4,12 +4,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/ext/web"
+	"github.com/nickheyer/matrix/web"
 )
 
 type peer struct {
@@ -64,64 +63,34 @@ const keepEvents = 8
 
 // every session reads it, joins and waves write it
 type hub struct {
-	srv *web.Server
-
-	mu     sync.Mutex
-	cur    *roster
+	srv    *web.Server
+	store  *matrix.Store[*roster]
 	seq    int
 	ids    int
 	guests int
-	subs   map[int]func()
-	subID  int
 }
 
 func newHub() *hub {
-	return &hub{cur: &roster{}, subs: map[int]func(){}}
-}
-
-func (h *hub) snapshot() *roster {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.cur
-}
-
-func (h *hub) subscribe(fn func()) matrix.Cleanup {
-	h.mu.Lock()
-	h.subID++
-	id := h.subID
-	h.subs[id] = fn
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		delete(h.subs, id)
-		h.mu.Unlock()
-	}
+	return &hub{store: matrix.NewStore(&roster{})}
 }
 
 func (h *hub) online() int {
-	return h.snapshot().online
+	return h.store.Get().online
 }
 
 // copy, change, swap, wake everyone
 func (h *hub) update(change func(r *roster)) {
-	h.mu.Lock()
-	next := &roster{peers: slices.Clone(h.cur.peers), events: slices.Clone(h.cur.events)}
-	change(next)
-	if len(next.events) > keepEvents {
-		next.events = next.events[len(next.events)-keepEvents:]
-	}
-	if h.srv != nil {
-		next.online = h.srv.ActiveSessions()
-	}
-	h.cur = next
-	wake := make([]func(), 0, len(h.subs))
-	for _, fn := range h.subs {
-		wake = append(wake, fn)
-	}
-	h.mu.Unlock()
-	for _, fn := range wake {
-		fn()
-	}
+	h.store.Update(func(cur *roster) *roster {
+		next := &roster{peers: slices.Clone(cur.peers), events: slices.Clone(cur.events)}
+		change(next)
+		if len(next.events) > keepEvents {
+			next.events = next.events[len(next.events)-keepEvents:]
+		}
+		if h.srv != nil {
+			next.online = h.srv.ActiveSessions()
+		}
+		return next
+	})
 }
 
 // caller holds mu

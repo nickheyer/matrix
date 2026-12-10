@@ -1,3 +1,4 @@
+// Command web serves a multi-user lobby to browsers over WebSocket and xterm.js.
 package main
 
 import (
@@ -15,8 +16,8 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/ext/web"
 	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/web"
 )
 
 const defaultAddr = "127.0.0.1:8080"

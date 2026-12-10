@@ -1,4 +1,4 @@
-// Package bridge connects the public matrix, devtools, and matrixtest packages
+// Package bridge connects the public matrix and devtools packages and the internal test harness
 // to the internal runtime without exposing internal types in public signatures.
 package bridge
 

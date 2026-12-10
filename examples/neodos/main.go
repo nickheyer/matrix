@@ -7,8 +7,8 @@ import (
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/devtools"
-	"github.com/nickheyer/matrix/ext/neo"
 	"github.com/nickheyer/matrix/keymap"
+	"github.com/nickheyer/matrix/neo"
 	"github.com/nickheyer/matrix/style"
 )
 
@@ -122,7 +122,12 @@ func console(c *matrix.Ctx) matrix.Node {
 			matrix.FC(status, statusProps{glyphs: glyphSets[glyphs].label, dense: densities[dense].label, speed: speed}),
 			matrix.FC(readout, readoutProps{sim: sim, running: running}),
 		)
-		bottom = matrix.FC(hintStrip, hintProps{hints: km.Hints(max(2, min(10, (stageW-8)/13)))})
+		uiHints := km.Hints(max(2, min(10, (stageW-8)/13)))
+		hints := make([]neo.KeyHint, len(uiHints))
+		for i, h := range uiHints {
+			hints[i] = neo.KeyHint{Key: h.Key, Label: h.Label}
+		}
+		bottom = neo.HintStrip(neo.HintStripProps{Hints: hints, TestID: "hints"})
 	}
 	if showTTY {
 		card = matrix.FC(tty, ttyProps{

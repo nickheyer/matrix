@@ -209,7 +209,6 @@ func normalizeSourceRect(pb *PixelBuffer, src PixelRect) PixelRect {
 	return src
 }
 
-
 func isNarrowRune(r rune) bool {
 	switch {
 	case r < 0x7f:

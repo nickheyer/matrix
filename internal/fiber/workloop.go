@@ -12,8 +12,8 @@ import (
 	"unsafe"
 
 	"github.com/nickheyer/matrix/internal/layout"
-	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/internal/vdom"
+	"github.com/nickheyer/matrix/style"
 )
 
 // RenderStats reports timing and fiber work counts for a single render/commit pass.
@@ -1199,7 +1199,7 @@ var errFewerHooks = errors.New("matrix/fiber: rendered fewer hooks than during t
 
 // renderWithHooks runs the component function once, converting a panic into either a captured
 // error or a suspension signal.
-func (r *Reconciler) renderWithHooks(current, wip *Fiber, renderLanes Lanes, isMount bool) (ctx *Ctx, rendered vdom.Node, caughtErr error, caughtStack string, suspended bool, suspSig suspenseSignal) {
+func (r *Reconciler) renderWithHooks(current, wip *Fiber, renderLanes Lanes, isMount bool) (ctx *Ctx, rendered vdom.Node, caughtStack string, suspended bool, suspSig suspenseSignal, caughtErr error) {
 	ctx = &Ctx{
 		reconciler:     r,
 		current:        current,
@@ -1258,7 +1258,7 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 	wip.RenderCount++
 	wip.LastCommitSeq = r.renderSeq
 
-	ctx, rendered, caughtErr, caughtStack, suspended, suspSig := r.renderWithHooks(current, wip, renderLanes, isMount)
+	ctx, rendered, caughtStack, suspended, suspSig, caughtErr := r.renderWithHooks(current, wip, renderLanes, isMount)
 	if strict && !suspended && caughtErr == nil {
 		// StrictMode: double-invoke pure render function to surface impure side effects.
 		if isMount {
@@ -1269,7 +1269,7 @@ func (r *Reconciler) updateFunctionComponent(current, wip *Fiber, renderLanes La
 				}
 			}
 		}
-		ctx, rendered, caughtErr, caughtStack, suspended, suspSig = r.renderWithHooks(current, wip, renderLanes, isMount)
+		ctx, rendered, caughtStack, suspended, suspSig, caughtErr = r.renderWithHooks(current, wip, renderLanes, isMount)
 	}
 
 	// The end of a component render doubles as the work loop's clock reading: components are

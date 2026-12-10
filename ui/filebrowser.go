@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -25,21 +26,39 @@ type FileEntry struct {
 	ModTime time.Time
 }
 
+// FileRowDecoration customizes the icon, colors, emphasis, and trailing badge of a
+// [FileBrowser] row.
+type FileRowDecoration struct {
+	Icon    string
+	IconFG  style.Color
+	FG      style.Color
+	BG      style.Color
+	Bold    bool
+	Badge   string
+	BadgeFG style.Color
+}
+
 // FileBrowserProps configures a reusable, virtualized filesystem tree browser widget.
 type FileBrowserProps struct {
 	RootDir         string
 	SelectedPath    string
+	RevealPath      string // relative or absolute path to expand and select whenever it changes
+	RefreshKey      any    // changing this value invalidates cached directory listings and re-reads visible dirs
 	ShowHidden      bool
 	DirsOnly        bool
 	Extensions      []string // Optional lowercase extension filter (e.g. ".go", ".md")
 	HideBreadcrumbs bool
+	HideUp          bool // hides the ".." parent-directory button when breadcrumbs are shown
+	HideSize        bool // hides the trailing file-size column
 	ShowFilter      bool
 	FocusID         string
 	AutoFocus       bool
 	TestID          string
 	Style           style.Style
+	DecorateRow     func(entry FileEntry) FileRowDecoration
 	OnSelect        func(entry FileEntry)
 	OnOpen          func(entry FileEntry)
+	OnContextMenu   func(entry FileEntry, x, y int)
 	OnDirChange     func(dir string)
 }
 
@@ -100,6 +119,41 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 		setCurRoot(rootDir)
 		setExpanded(map[string]bool{})
 		bumpTree()
+	}
+
+	// External refresh signal invalidates cached directory listings.
+	prevRefreshRef := matrix.UseRef(c, p.RefreshKey)
+	if !reflect.DeepEqual(prevRefreshRef.Current, p.RefreshKey) {
+		prevRefreshRef.Current = p.RefreshKey
+		loader.invalidate()
+		bumpTree()
+	}
+
+	// RevealPath expands ancestor folders inside curRoot and selects the target path when changed.
+	prevRevealRef := matrix.UseRef(c, "")
+	if p.RevealPath != "" && p.RevealPath != prevRevealRef.Current {
+		prevRevealRef.Current = p.RevealPath
+		target := p.RevealPath
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(curRoot, target)
+		}
+		target = filepath.Clean(target)
+		next := make(map[string]bool, len(expanded)+4)
+		maps.Copy(next, expanded)
+		changed := false
+		for dir := filepath.Dir(target); dir != curRoot && strings.HasPrefix(dir, curRoot+string(filepath.Separator)); dir = filepath.Dir(dir) {
+			if !next[dir] {
+				next[dir] = true
+				changed = true
+			}
+		}
+		if changed {
+			setExpanded(next)
+			bumpTree()
+		}
+		setLocalSel(target)
+	} else if p.RevealPath == "" && prevRevealRef.Current != "" {
+		prevRevealRef.Current = ""
 	}
 
 	selPath := p.SelectedPath
@@ -248,7 +302,7 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 	var crumbsNode matrix.Node
 	if !p.HideBreadcrumbs {
 		parentDir := filepath.Dir(curRoot)
-		canGoUp := parentDir != curRoot
+		canGoUp := !p.HideUp && parentDir != curRoot
 		var upBtn matrix.Node
 		if canGoUp {
 			upBtn = matrix.Box(
@@ -371,29 +425,67 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 			fg := th.TextPrimary
 			metaFG := th.TextMuted
 			attrs := style.AttrNone
+			var badgeNode matrix.Node
+			if p.DecorateRow != nil {
+				dec := p.DecorateRow(r.entry)
+				if dec.Icon != "" {
+					icon = dec.Icon
+				}
+				if dec.IconFG.IsSet() {
+					iconFG = dec.IconFG
+				}
+				if dec.FG.IsSet() {
+					fg = dec.FG
+				}
+				if dec.BG.IsSet() {
+					bg = dec.BG
+				}
+				if dec.Bold {
+					attrs |= style.AttrBold
+				}
+				if dec.Badge != "" {
+					bfg := dec.BadgeFG
+					if !bfg.IsSet() {
+						bfg = th.Warning
+					}
+					badgeNode = matrix.Text(dec.Badge, style.Style{FG: bfg, TextWrap: style.WrapNone, NoShrink: true})
+				}
+			}
 			if selected {
 				bg = th.SelectionBG
 				fg = th.SelectionFG
 				iconFG = th.SelectionFG
 				metaFG = th.SelectionFG
 				attrs = style.AttrBold
-			} else if r.entry.IsDir {
+			} else if r.entry.IsDir && fg == th.TextPrimary {
 				fg = th.Accent
 			}
-			sizeStr := ""
-			if !r.entry.IsDir {
-				sizeStr = fmtFileSize(r.entry.Size)
+			var sizeNode matrix.Node
+			if !p.HideSize && !r.entry.IsDir {
+				sizeNode = matrix.Text(fmtFileSize(r.entry.Size), style.Style{FG: metaFG, TextWrap: style.WrapNone, NoShrink: true})
 			}
 			return matrix.Row(
 				matrix.HostProps{
+					TestID: subTestID(p.TestID, "row-"+filepath.ToSlash(r.entry.RelPath)),
 					Style: style.Style{
 						BG:             bg,
 						Height:         style.Cells(1),
 						Padding:        style.PadXY(1, 0),
+						Gap:            1,
 						JustifyContent: style.JustifySpaceBetween,
 						NoShrink:       true,
 					},
 					Handlers: matrix.EventHandlers{
+						OnMouseDown: func(ev *matrix.SyntheticMouseEvent) {
+							if ev.Button == term.MouseRight && p.OnContextMenu != nil {
+								ev.StopPropagation()
+								setLocalSel(r.entry.Path)
+								if p.OnSelect != nil {
+									p.OnSelect(r.entry)
+								}
+								p.OnContextMenu(r.entry, ev.X, ev.Y)
+							}
+						},
 						OnClick: func(ev *matrix.SyntheticMouseEvent) {
 							ev.StopPropagation()
 							setLocalSel(r.entry.Path)
@@ -414,7 +506,8 @@ func fileBrowserComponent(c *matrix.Ctx, p FileBrowserProps) matrix.Node {
 					matrix.Text(indent+chevron+icon+" ", style.Style{FG: iconFG, TextWrap: style.WrapNone, NoShrink: true}),
 					matrix.Text(r.entry.Name, style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapTruncate}),
 				),
-				matrix.Text(sizeStr, style.Style{FG: metaFG, TextWrap: style.WrapNone, NoShrink: true}),
+				badgeNode,
+				sizeNode,
 			)
 		},
 	})

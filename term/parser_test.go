@@ -1,25 +1,13 @@
 package term
 
 import (
+	"fmt"
+	"math/rand"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
-
-func feedAll(data string) []Event {
-	var p InputParser
-	evs := p.Feed([]byte(data), false)
-	return append(evs, p.Feed(nil, true)...)
-}
-
-// feedBytewise feeds data one byte per read, as a slow PTY or SSH link may deliver it.
-func feedBytewise(data string) []Event {
-	var p InputParser
-	var evs []Event
-	for i := 0; i < len(data); i++ {
-		evs = append(evs, p.Feed([]byte{data[i]}, false)...)
-	}
-	return append(evs, p.Feed(nil, true)...)
-}
 
 func requireEvents(t *testing.T, input string, want ...Event) {
 	t.Helper()
@@ -73,34 +61,6 @@ func TestParserEscPrefixedSpecialKeysAreAlt(t *testing.T) {
 	requireEvents(t, "\x1b\x1bx", KeyEvent{Key: KeyEscape}, KeyEvent{Key: KeyRune, Rune: 'x', Mod: ModAlt})
 }
 
-// Ctrl+\ Ctrl+] Ctrl+^ Ctrl+_ arrive as 0x1c..0x1f on every legacy terminal; under the Kitty
-// keyboard protocol the same chords arrive as CSI u. Both must produce the same key.
-func TestParserCtrlPunctuationMatchesKittyProtocol(t *testing.T) {
-	cases := []struct {
-		legacy byte
-		kitty  string
-		name   string
-	}{
-		{0x1c, "\x1b[92;5u", "ctrl+\\"},
-		{0x1d, "\x1b[93;5u", "ctrl+]"},
-		{0x1e, "\x1b[94;5u", "ctrl+^"},
-		{0x1f, "\x1b[95;5u", "ctrl+_"},
-	}
-	for _, tc := range cases {
-		legacy := feedAll(string([]byte{tc.legacy}))
-		kitty := feedAll(tc.kitty)
-		if len(legacy) != 1 || len(kitty) != 1 {
-			t.Fatalf("%s: legacy %#v kitty %#v", tc.name, legacy, kitty)
-		}
-		lk, kk := legacy[0].(KeyEvent), kitty[0].(KeyEvent)
-		if lk.String() != tc.name || kk.String() != tc.name || !lk.Matches(tc.name) {
-			t.Fatalf("%s: legacy %q kitty %q", tc.name, lk.String(), kk.String())
-		}
-	}
-	// And with Alt (ESC prefix).
-	requireEvents(t, "\x1b\x1d", KeyEvent{Key: KeyRune, Rune: ']', Mod: ModCtrl | ModAlt})
-}
-
 // Mouse buttons 8-11 (back/forward thumb buttons) are reported with bit 128. They must not be
 // decoded as left/middle/right presses: a "back" press would click whatever is under the pointer.
 func TestParserExtraMouseButtonsAreNotClicks(t *testing.T) {
@@ -110,24 +70,6 @@ func TestParserExtraMouseButtonsAreNotClicks(t *testing.T) {
 	requireEvents(t, "\x1b[<161;5;3M", MouseEvent{X: 4, Y: 2, Button: MouseButton5, Action: MouseDrag})
 	requireEvents(t, "\x1b[<130;5;3M")
 	requireEvents(t, "\x1b[<131;5;3m")
-}
-
-// Terminals without SGR 1006 (the Linux console with gpm, older emulators) answer the enabled
-// mouse modes with X10-encoded reports: ESC [ M Cb Cx Cy. Each report used to be decoded as an
-// unknown key followed by three typed characters.
-func TestParserX10MouseReports(t *testing.T) {
-	x10 := func(cb, x, y int) string { return "\x1b[M" + string([]byte{byte(32 + cb), byte(33 + x), byte(33 + y)}) }
-	requireEvents(t, x10(0, 10, 5), MouseEvent{X: 10, Y: 5, Button: MouseLeft, Action: MousePress})
-	requireEvents(t, x10(2, 0, 0), MouseEvent{X: 0, Y: 0, Button: MouseRight, Action: MousePress})
-	requireEvents(t, x10(3, 10, 5), MouseEvent{X: 10, Y: 5, Button: MouseNone, Action: MouseRelease})
-	requireEvents(t, x10(32, 11, 5), MouseEvent{X: 11, Y: 5, Button: MouseLeft, Action: MouseDrag})
-	requireEvents(t, x10(35, 12, 6), MouseEvent{X: 12, Y: 6, Button: MouseNone, Action: MouseMove})
-	requireEvents(t, x10(64, 1, 1), MouseEvent{X: 1, Y: 1, Action: MouseWheelUp})
-	requireEvents(t, x10(16, 3, 3), MouseEvent{X: 3, Y: 3, Button: MouseLeft, Action: MousePress, Mod: ModCtrl})
-	requireEvents(t, x10(0, 1, 1)+"ab", MouseEvent{X: 1, Y: 1, Button: MouseLeft, Action: MousePress},
-		KeyEvent{Key: KeyRune, Rune: 'a'}, KeyEvent{Key: KeyRune, Rune: 'b'})
-	// Alt+[ followed by M typed by hand (nothing else arrives) is still those two keys.
-	requireEvents(t, "\x1b[M", KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}, KeyEvent{Key: KeyRune, Rune: 'M'})
 }
 
 // Under the Kitty keyboard protocol (pushed with the disambiguate flag) keypad keys and keys
@@ -155,58 +97,298 @@ func TestParserKittyFunctionalKeys(t *testing.T) {
 	}
 }
 
-// xterm's modifyOtherKeys (a common X resource, and what tmux forwards with extended-keys)
-// reports modified keys as CSI 27 ; mod ; code ~.
-func TestParserModifyOtherKeys(t *testing.T) {
-	requireEvents(t, "\x1b[27;5;13~", KeyEvent{Key: KeyEnter, Mod: ModCtrl})
-	requireEvents(t, "\x1b[27;2;13~", KeyEvent{Key: KeyEnter, Mod: ModShift})
-	requireEvents(t, "\x1b[27;5;105~", KeyEvent{Key: KeyRune, Rune: 'i', Mod: ModCtrl})
-	requireEvents(t, "\x1b[27;3;127~", KeyEvent{Key: KeyBackspace, Mod: ModAlt})
-	evs := feedAll("\x1b[27;6;65~")
-	if len(evs) != 1 || !evs[0].(KeyEvent).Matches("ctrl+shift+a") {
-		t.Fatalf("ctrl+shift+a = %#v", evs)
+func describeEvents(evs []Event) string {
+	var parts []string
+	for _, ev := range evs {
+		switch e := ev.(type) {
+		case KeyEvent:
+			s := fmt.Sprintf("key(%d", e.Key)
+			if e.Rune != 0 {
+				s += fmt.Sprintf(",%q", e.Rune)
+			}
+			if e.Mod != 0 {
+				s += fmt.Sprintf(",mod=%d", e.Mod)
+			}
+			parts = append(parts, s+")")
+		case PasteEvent:
+			parts = append(parts, fmt.Sprintf("paste(%d)", len(e.Text)))
+		default:
+			parts = append(parts, fmt.Sprintf("%T", ev))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// A CSI sequence that is cut short - the terminal was interrupted, bytes were lost, a user
+// typed Alt+[ - ends where something that cannot be part of it begins: an ESC, a control
+// byte, DEL or a non-ASCII byte. The key that follows is not eaten along with it.
+func TestTruncatedCSIDoesNotSwallowFollowingKeys(t *testing.T) {
+	up := KeyEvent{Key: KeyUp}
+	altBracket := KeyEvent{Key: KeyRune, Rune: '[', Mod: ModAlt}
+	cases := []struct {
+		name  string
+		input string
+		want  []Event
+	}{
+		{"truncated CSI then arrow", "\x1b[1;5\x1b[A", []Event{up}},
+		{"truncated CSI then SS3 key", "\x1b[12\x1bOP", []Event{KeyEvent{Key: KeyF1}}},
+		{"truncated CSI then Enter", "\x1b[1;2\rx", []Event{KeyEvent{Key: KeyEnter}, KeyEvent{Key: KeyRune, Rune: 'x'}}},
+		{"truncated CSI then Tab", "\x1b[5\t", []Event{KeyEvent{Key: KeyTab}}},
+		{"truncated CSI then DEL", "\x1b[5\x7f", []Event{KeyEvent{Key: KeyBackspace}}},
+		{"truncated CSI then non-ASCII text", "\x1b[1;é", []Event{KeyEvent{Key: KeyRune, Rune: 'é'}}},
+		{"Alt+[ then arrow", "\x1b[\x1b[A", []Event{altBracket, up}},
+		{"Alt+[ then non-ASCII text", "\x1b[é", []Event{altBracket, KeyEvent{Key: KeyRune, Rune: 'é'}}},
+		{"Alt+[ then Enter", "\x1b[\r", []Event{altBracket, KeyEvent{Key: KeyEnter}}},
+		{"complete sequences are untouched", "\x1b[1;5A\x1b[A", []Event{KeyEvent{Key: KeyUp, Mod: ModCtrl}, up}},
+		{"intermediate bytes are still part of a sequence", "\x1b[?2026;2$y", nil},
+	}
+	for _, tc := range cases {
+		got := feedAll(tc.input)
+		if tc.want == nil {
+			// Only checked for swallowing nothing visible as keys.
+			for _, ev := range got {
+				if _, isKey := ev.(KeyEvent); isKey {
+					t.Errorf("%s: produced key events: %s", tc.name, describeEvents(got))
+				}
+			}
+			continue
+		}
+		if describeEvents(got) != describeEvents(tc.want) {
+			t.Errorf("%s: got %s, want %s", tc.name, describeEvents(got), describeEvents(tc.want))
+		}
+	}
+
+	// The same input arriving byte by byte resolves the same way.
+	if got := feedBytewise("\x1b[1;5\x1b[A"); describeEvents(got) != describeEvents([]Event{up}) {
+		t.Errorf("byte by byte: got %s, want %s", describeEvents(got), describeEvents([]Event{up}))
 	}
 }
 
-// FuzzInputParserAmbiguousPrefixes checks the parser invariants (chunking never changes
-// the result, Feed(nil, true) always resolves every pending escape, no nil events) on inputs
-// built around the prefixes that now wait for more bytes: ESC ESC, ESC [ [, ESC [ M, and SS3
-// with modifier digits.
-func FuzzInputParserAmbiguousPrefixes(f *testing.F) {
-	for _, s := range []string{
-		"\x1b\x1b", "\x1b\x1b[", "\x1b\x1bO", "\x1b\x1b[A", "\x1b\x1b[1;5", "\x1b\x1b[[", "\x1b\x1b[M !",
-		"\x1b[[", "\x1b[[A", "\x1b[[Z", "\x1b[M", "\x1b[M !!", "\x1b[M\x1b\x1b\x1b", "\x1b[M\x00\x00\x00",
-		"\x1bO", "\x1bO5", "\x1bO55", "\x1bO555", "\x1bO5555P", "\x1bO5P", "\x1bO;P",
-		"\x1b[3$", "\x1b[3$x", "\x1b[?3$y", "\x1b[27;5;13~", "\x1b[57414u", "\x1b[<128;1;1M",
-		"\x1b\x1b[200~x\x1b[201~", "\x1c\x1d\x1e\x1f",
+// CSI R is F3 with xterm-style modifiers (CSI 1 ; mod R) - and it is also the terminal's
+// answer to a cursor position request (CSI row ; col R). Only the first is a key press.
+func TestCursorPositionReportIsNotF3(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  []Event
+	}{
+		{"\x1b[R", []Event{KeyEvent{Key: KeyF3}}},
+		{"\x1b[1R", []Event{KeyEvent{Key: KeyF3}}},
+		{"\x1b[1;5R", []Event{KeyEvent{Key: KeyF3, Mod: ModCtrl}}},
+		{"\x1b[1;2R", []Event{KeyEvent{Key: KeyF3, Mod: ModShift}}},
+		{"\x1b[24;80R", nil},
+		{"\x1b[2;1R", nil},
+		{"\x1b[37;5Rx", []Event{KeyEvent{Key: KeyRune, Rune: 'x'}}},
 	} {
-		f.Add(s, uint8(0))
-		f.Add(s, uint8(1))
-		f.Add(s, uint8(3))
-		f.Add(s, uint8(255))
-	}
-	f.Fuzz(func(t *testing.T, data string, split uint8) {
-		whole := feedAll(data)
-		var p InputParser
-		cut := int(split) % (len(data) + 1)
-		chunked := append(p.Feed([]byte(data[:cut]), false), p.Feed([]byte(data[cut:]), false)...)
-		chunked = append(chunked, p.Feed(nil, true)...)
-		if p.HasPendingEscape() {
-			t.Fatal("pending escape survives a flush")
-		}
-		bytewise := whole
-		if len(data) <= 64 {
-			bytewise = feedBytewise(data)
-		}
-		for _, evs := range [][]Event{whole, chunked, bytewise} {
-			for i, ev := range evs {
-				if ev == nil {
-					t.Fatalf("nil event %d", i)
-				}
+		for _, got := range [][]Event{feedAll(tc.input), feedBytewise(tc.input)} {
+			if describeEvents(got) != describeEvents(tc.want) {
+				t.Errorf("Feed(%q) = %s, want %s", tc.input, describeEvents(got), describeEvents(tc.want))
 			}
 		}
-		if !reflect.DeepEqual(whole, chunked) || !reflect.DeepEqual(whole, bytewise) {
-			t.Fatalf("chunking changed the result:\nwhole=%#v\nchunk=%#v\nbytes=%#v", whole, chunked, bytewise)
+	}
+}
+
+// feedChunked feeds data in pieces of n bytes.
+func feedChunked(data string, n int) []Event {
+	var p InputParser
+	var evs []Event
+	for len(data) > 0 {
+		k := min(n, len(data))
+		evs = append(evs, p.Feed([]byte(data[:k]), false)...)
+		data = data[k:]
+	}
+	return append(evs, p.Feed(nil, true)...)
+}
+
+// An OSC, DCS or APC string longer than the parser is willing to hold is dropped - all of it,
+// up to its terminator. What comes after the size limit used to be parsed as typed keys.
+func TestOverlongStringSequenceIsDiscardedToItsTerminator(t *testing.T) {
+	long := strings.Repeat("a", 3*4096+17)
+	x := []Event{KeyEvent{Key: KeyRune, Rune: 'x'}}
+	up := []Event{KeyEvent{Key: KeyUp}}
+	cases := []struct {
+		name  string
+		input string
+		want  []Event
+	}{
+		{"OSC ended by BEL", "\x1b]52;c;" + long + "\x07x", x},
+		{"OSC ended by ST", "\x1b]52;c;" + long + "\x1b\\x", x},
+		{"DCS ended by ST", "\x1bP>|" + long + "\x1b\\x", x},
+		{"APC ended by ST", "\x1b_G" + long + "\x1b\\x", x},
+		{"DCS does not end at BEL", "\x1bP" + long + "\x07" + long + "\x1b\\x", x},
+		{"cut off by the next escape sequence", "\x1b]52;c;" + long + "\x1b[A", up},
+		{"two in a row", "\x1b]1;" + long + "\x07\x1b_G" + long + "\x1b\\x", x},
+	}
+	for _, tc := range cases {
+		for name, got := range map[string][]Event{
+			"at once":        feedAll(tc.input),
+			"byte by byte":   feedBytewise(tc.input),
+			"in 1000s":       feedChunked(tc.input, 1000),
+			"in 4096s":       feedChunked(tc.input, 4096),
+			"in 4097s":       feedChunked(tc.input, 4097),
+			"in 3 byte bits": feedChunked(tc.input, 3),
+		} {
+			if describeEvents(got) != describeEvents(tc.want) {
+				d := describeEvents(got)
+				if len(d) > 120 {
+					d = d[:120] + "..."
+				}
+				t.Errorf("%s, fed %s: %d events (%s), want %s", tc.name, name, len(got), d, describeEvents(tc.want))
+			}
 		}
-	})
+	}
+
+	// A string within the limit is still parsed for what it is.
+	if got := feedAll("\x1b]11;rgb:1111/2222/3333\x07"); len(got) != 1 {
+		t.Fatalf("OSC 11 reply: %s", describeEvents(got))
+	} else if _, ok := got[0].(BackgroundColorEvent); !ok {
+		t.Fatalf("OSC 11 reply parsed as %T", got[0])
+	}
+
+	// While the rest of an overlong string is still on its way the parser holds nothing back
+	// and reports no pending escape (there is nothing a flush could resolve).
+	var p InputParser
+	if evs := p.Feed([]byte("\x1b]52;c;"+long), false); len(evs) != 0 {
+		t.Fatalf("overlong string produced events before its terminator: %s", describeEvents(evs[:min(3, len(evs))]))
+	}
+	if p.HasPendingEscape() {
+		t.Fatalf("a string being discarded counts as a pending escape")
+	}
+	if len(p.buf) > 1 {
+		t.Fatalf("parser retains %d bytes of a string it is discarding", len(p.buf))
+	}
+	if evs := p.Feed(nil, true); len(evs) != 0 {
+		t.Fatalf("flush produced %s", describeEvents(evs))
+	}
+	if evs := p.Feed([]byte(long+"\x07y"), false); describeEvents(evs) != describeEvents([]Event{KeyEvent{Key: KeyRune, Rune: 'y'}}) {
+		t.Fatalf("after the terminator: %s", describeEvents(evs[:min(3, len(evs))]))
+	}
+}
+
+// A key code beyond the Unicode range must not wrap around into a valid character when it is
+// narrowed to a rune (4294967361 is 1<<32 + 'A').
+func TestKittyKeyCodeBeyondUnicodeIsNotText(t *testing.T) {
+	for _, input := range []string{
+		"\x1b[4294967361u",      // kitty keyboard protocol
+		"\x1b[4294967361;5u",    // with modifiers
+		"\x1b[27;5;4294967361~", // xterm modifyOtherKeys
+		"\x1b[1114112u",         // utf8.MaxRune + 1
+		"\x1b[9223372036854775807u",
+	} {
+		for _, ev := range feedAll(input) {
+			ke, ok := ev.(KeyEvent)
+			if !ok {
+				continue
+			}
+			if ke.Key != KeyUnknown || ke.Rune != 0 {
+				t.Errorf("Feed(%q) produced key %d rune %q, want an unknown key without text", input, ke.Key, ke.Rune)
+			}
+		}
+	}
+	if got := feedAll("\x1b[1114111u"); len(got) != 1 || got[0].(KeyEvent).Rune != 0x10FFFF {
+		t.Errorf("utf8.MaxRune itself: %s", describeEvents(got))
+	}
+	if got := feedAll("\x1b[97u"); len(got) != 1 || got[0].(KeyEvent).Rune != 'a' {
+		t.Errorf("an ordinary key code: %s", describeEvents(got))
+	}
+}
+
+// A bracketed paste has no size limit of its own: the terminal - or, over SSH and the web
+// transport, any remote peer - decides how much arrives before the closing marker, or whether
+// one arrives at all. The parser must hand a huge paste on in pieces instead of holding all of
+// it: its own memory stays bounded no matter how much is sent.
+func TestUnterminatedPasteDoesNotAccumulateWithoutBound(t *testing.T) {
+	var p InputParser
+	if evs := p.Feed([]byte("\x1b[200~"), false); len(evs) != 0 {
+		t.Fatalf("unexpected events %v", evs)
+	}
+	chunk := []byte(strings.Repeat("0123456789abcdef", 4096)) // 64 KiB
+	total, delivered := 0, 0
+	for i := 0; i < 512; i++ { // 32 MiB, never terminated
+		for _, ev := range p.Feed(chunk, false) {
+			pe, ok := ev.(PasteEvent)
+			if !ok {
+				t.Fatalf("unexpected event %T inside a paste", ev)
+			}
+			delivered += len(pe.Text)
+		}
+		total += len(chunk)
+		if held := p.pasteBuf.Len() + len(p.buf); held > 2*maxPasteChunk {
+			t.Fatalf("after %d bytes of an unterminated paste the parser holds %d bytes", total, held)
+		}
+	}
+	if delivered < total-2*maxPasteChunk {
+		t.Fatalf("only %d of %d pasted bytes were handed on", delivered, total)
+	}
+	// The end of the paste still ends it, and typing works again.
+	evs := p.Feed([]byte("tail\x1b[201~x"), false)
+	if len(evs) < 2 {
+		t.Fatalf("after the closing marker: %d events, want the last piece(s) and a key", len(evs))
+	}
+	var rest strings.Builder
+	for _, ev := range evs[:len(evs)-1] {
+		pe, ok := ev.(PasteEvent)
+		if !ok {
+			t.Fatalf("unexpected event %T before the end of the paste", ev)
+		}
+		rest.WriteString(pe.Text)
+	}
+	if delivered+rest.Len() != total+len("tail") || !strings.HasSuffix(rest.String(), "tail") {
+		t.Fatalf("paste delivered %d bytes in total, want %d, ending in \"tail\"", delivered+rest.Len(), total+len("tail"))
+	}
+	if ke, ok := evs[len(evs)-1].(KeyEvent); !ok || ke.Rune != 'x' {
+		t.Fatalf("key after paste = %#v", evs[len(evs)-1])
+	}
+	if p.pasteBuf.Cap() > 64<<10 {
+		t.Fatalf("the parser keeps a %d byte buffer after the paste ended", p.pasteBuf.Cap())
+	}
+}
+
+// Pieces of a split paste join back to exactly what was pasted, never cut a UTF-8 sequence in
+// two, and never separate a CR from its LF (a consumer that normalizes line endings per event
+// would turn that into two line breaks).
+func TestSplitPastePiecesAreSeamless(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	alphabet := []string{"a", "b", " ", "\r\n", "\r\n", "é", "日本", "👩‍💻", "\n", "\t", "x\r\ny"}
+	for round := 0; round < 6; round++ {
+		var sb strings.Builder
+		for sb.Len() < 3*maxPasteChunk+rng.Intn(4096) {
+			sb.WriteString(alphabet[rng.Intn(len(alphabet))])
+		}
+		want := sb.String()
+		stream := []byte("\x1b[200~" + want + "\x1b[201~")
+
+		var p InputParser
+		var pieces []string
+		for len(stream) > 0 {
+			n := 1 + rng.Intn(70000)
+			if n > len(stream) {
+				n = len(stream)
+			}
+			for _, ev := range p.Feed(stream[:n], false) {
+				pe, ok := ev.(PasteEvent)
+				if !ok {
+					t.Fatalf("unexpected event %T", ev)
+				}
+				pieces = append(pieces, pe.Text)
+			}
+			stream = stream[n:]
+		}
+		if got := strings.Join(pieces, ""); got != want {
+			t.Fatalf("round %d: pieces join to %d bytes, want %d (content differs)", round, len(got), len(want))
+		}
+		if len(pieces) < 3 {
+			t.Fatalf("round %d: a %d byte paste came as %d piece(s)", round, len(want), len(pieces))
+		}
+		for i, piece := range pieces {
+			if !utf8.ValidString(piece) {
+				t.Fatalf("round %d: piece %d is not valid UTF-8 (a character was cut in two)", round, i)
+			}
+			if len(piece) > maxPasteChunk {
+				t.Fatalf("round %d: piece %d is %d bytes, above the %d limit", round, i, len(piece), maxPasteChunk)
+			}
+			if i+1 < len(pieces) && strings.HasSuffix(piece, "\r") && strings.HasPrefix(pieces[i+1], "\n") {
+				t.Fatalf("round %d: CR LF split between pieces %d and %d", round, i, i+1)
+			}
+		}
+	}
 }

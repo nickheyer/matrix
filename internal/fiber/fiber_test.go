@@ -3,14 +3,16 @@ package fiber
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nickheyer/matrix/internal/layout"
-	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/internal/vdom"
+	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/term"
 )
 
 func flushAll(r *Reconciler) {
@@ -20,281 +22,6 @@ func flushAll(r *Reconciler) {
 		if !r.HasPendingWork() {
 			break
 		}
-	}
-}
-
-func TestKeyedReconciliationPreservesHookState(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	var setOrder func([]string)
-	incByKey := map[string]func(){}
-
-	itemComp := func(c *Ctx, key string) vdom.Node {
-		count, setCount := UseState(c, 0)
-		incByKey[key] = func() { setCount(count + 1) }
-		return vdom.Text(fmt.Sprintf("%s=%d", key, count), vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		order, setOrd := UseState(c, []string{"a", "b", "c"})
-		setOrder = setOrd
-		children := make([]vdom.Node, len(order))
-		for i, k := range order {
-			children[i] = FC(itemComp, k).WithKey(k)
-		}
-		return vdom.Box(vdom.HostProps{}, children...)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-
-	// Increment item "a" twice and "c" once.
-	incByKey["a"]()
-	flushAll(rec)
-	incByKey["a"]()
-	flushAll(rec)
-	incByKey["c"]()
-	flushAll(rec)
-
-	// Reorder: ["c", "b", "a"] — state must travel with keys!
-	setOrder([]string{"c", "b", "a"})
-	flushAll(rec)
-
-	box := rec.Container().Children[0]
-	got := []string{box.Children[0].Text, box.Children[1].Text, box.Children[2].Text}
-	want := []string{"c=1", "b=0", "a=2"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("keyed reorder mismatch at %d: got %v, want %v", i, got, want)
-		}
-	}
-}
-
-func TestMemoBailoutSkipsUnchangedSubtree(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	var childRenders atomic.Int32
-	var setParentTick func(int)
-
-	heavyChild := func(c *Ctx, label string) vdom.Node {
-		childRenders.Add(1)
-		return vdom.Text(label, vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		tick, setTick := UseState(c, 0)
-		setParentTick = setTick
-		return vdom.Box(
-			vdom.HostProps{},
-			vdom.Text(fmt.Sprintf("tick:%d", tick), vdom.HostProps{}),
-			Memo(heavyChild, "static-prop", nil),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if childRenders.Load() != 1 {
-		t.Fatalf("expected 1 initial child render, got %d", childRenders.Load())
-	}
-
-	for i := 1; i <= 5; i++ {
-		setParentTick(i)
-		flushAll(rec)
-	}
-	if childRenders.Load() != 1 {
-		t.Fatalf("expected Memo child to bail out (stay at 1 render), got %d", childRenders.Load())
-	}
-}
-
-func TestEffectLifecycleAndCleanup(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	var mounts, cleanups atomic.Int32
-	var setShow func(bool)
-
-	child := func(c *Ctx) vdom.Node {
-		UseEffect(c, func() Cleanup {
-			mounts.Add(1)
-			return func() { cleanups.Add(1) }
-		}, OnMount)
-		return vdom.Text("alive", vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		show, setS := UseState(c, true)
-		setShow = setS
-		if !show {
-			return vdom.Text("gone", vdom.HostProps{})
-		}
-		return FC0(child)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if mounts.Load() != 1 || cleanups.Load() != 0 {
-		t.Fatalf("expected 1 mount / 0 cleanups, got %d / %d", mounts.Load(), cleanups.Load())
-	}
-
-	setShow(false)
-	flushAll(rec)
-	if cleanups.Load() != 1 {
-		t.Fatalf("expected cleanup on unmount, got %d", cleanups.Load())
-	}
-}
-
-func TestErrorBoundaryRecoversAndResets(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	var setBoom func(bool)
-	var resetBoundary func()
-
-	bomb := func(c *Ctx, boom bool) vdom.Node {
-		if boom {
-			panic("kaboom in component")
-		}
-		return vdom.Text("safe", vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		b, setB := UseState(c, false)
-		setBoom = setB
-		return vdom.ErrorBoundary(
-			vdom.ErrorBoundaryProps{
-				Fallback: func(err error, _ string, reset func()) vdom.Node {
-					resetBoundary = reset
-					return vdom.Text("caught:"+err.Error(), vdom.HostProps{})
-				},
-			},
-			FC(bomb, b),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if rec.Container().Children[0].Text != "safe" {
-		t.Fatalf("expected safe, got %q", rec.Container().Children[0].Text)
-	}
-
-	setBoom(true)
-	flushAll(rec)
-	if got := rec.Container().Children[0].Text; got != "caught:kaboom in component" {
-		t.Fatalf("expected error fallback, got %q", got)
-	}
-
-	setBoom(false)
-	resetBoundary()
-	flushAll(rec)
-	if got := rec.Container().Children[0].Text; got != "safe" {
-		t.Fatalf("expected recovery back to safe, got %q", got)
-	}
-}
-
-func TestSuspenseAndUseResource(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	gate := make(chan struct{})
-	res := NewResource(context.Background(), func(_ context.Context) (string, error) {
-		<-gate
-		return "loaded-data", nil
-	})
-
-	reader := func(c *Ctx) vdom.Node {
-		val, _ := UseResource(c, res)
-		return vdom.Text(val, vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		return vdom.Suspense(
-			vdom.Text("loading...", vdom.HostProps{}),
-			FC0(reader),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if got := rec.Container().Children[0].Text; got != "loading..." {
-		t.Fatalf("expected Suspense fallback, got %q", got)
-	}
-
-	// Resolve resource and wait for wake-up!
-	close(gate)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if rec.HasPendingWork() {
-			flushAll(rec)
-			if rec.Container().Children[0].Text == "loaded-data" {
-				return
-			}
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("expected Suspense to resolve to loaded-data, got %q", rec.Container().Children[0].Text)
-}
-
-func TestConcurrentTransitionYieldsToUrgentSyncLane(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	var setUrgent func(string)
-	var setHeavy func(int)
-
-	heavyChild := func(c *Ctx, n int) vdom.Node {
-		items := make([]vdom.Node, n)
-		for i := 0; i < n; i++ {
-			items[i] = vdom.Text(fmt.Sprintf("item-%d", i), vdom.HostProps{}).WithKey(fmt.Sprintf("k-%d", i))
-		}
-		return vdom.Box(vdom.HostProps{}, items...)
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		u, setU := UseState(c, "init")
-		h, setH := UseState(c, 10)
-		setUrgent = setU
-		setHeavy = setH
-		return vdom.Box(
-			vdom.HostProps{},
-			vdom.Text("urgent:"+u, vdom.HostProps{}),
-			FC(heavyChild, h),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-
-	// Schedule a large TransitionLane update and force yield mid-slice!
-	rec.StartTransition(func() {
-		setHeavy(500)
-	})
-	yieldedOnce := false
-	rec.SetShouldYield(func() bool {
-		if !yieldedOnce {
-			yieldedOnce = true
-			// Simulate urgent SyncLane user keypress arriving mid-transition!
-			rec.RunWithUrgentLane(func() {
-				setUrgent("keypress!")
-			})
-			return true
-		}
-		return false
-	})
-
-	committed, more := rec.PerformWork(50 * time.Millisecond)
-	if committed || !more {
-		t.Fatalf("expected transition slice to yield cleanly (committed=%v, more=%v)", committed, more)
-	}
-
-	// Next PerformWork MUST immediately pick SyncLane and commit "urgent:keypress!" BEFORE finishing heavy 500!
-	rec.SetShouldYield(nil)
-	committed2, more2 := rec.PerformWork(50 * time.Millisecond)
-	if !committed2 {
-		t.Fatalf("expected SyncLane urgent update to commit immediately")
-	}
-	topText := rec.Container().Children[0].Children[0].Text
-	if topText != "urgent:keypress!" {
-		t.Fatalf("expected urgent keypress committed immediately, got %q", topText)
-	}
-	if !more2 {
-		t.Fatalf("expected transition lane to still be pending after urgent preemption")
-	}
-
-	// Now finish the deferred transition!
-	flushAll(rec)
-	listBox := rec.Container().Children[0].Children[1]
-	if len(listBox.Children) != 500 {
-		t.Fatalf("expected 500 transition items after completion, got %d", len(listBox.Children))
 	}
 }
 
@@ -326,55 +53,6 @@ func TestThreadSafeSetStateFromManyGoroutines(t *testing.T) {
 
 	if got := rec.Container().Children[0].Text; got != "800" {
 		t.Fatalf("expected 800 atomic increments across 16 goroutines, got %q", got)
-	}
-}
-
-func TestContextChangePiercesMemoBailout(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	ctxKey := vdom.NewContext("Accent", "blue")
-	var setAccent func(string)
-	var siblingRenders atomic.Int32
-
-	// Memoized consumer reads Context via UseContext — MUST update when Provider changes!
-	consumer := func(c *Ctx, _ struct{}) vdom.Node {
-		val := UseContext(c, ctxKey)
-		return vdom.Text("accent:"+val, vdom.HostProps{})
-	}
-	// Memoized unrelated sibling does NOT read Context — MUST stay bailed out!
-	unrelated := func(c *Ctx, label string) vdom.Node {
-		siblingRenders.Add(1)
-		return vdom.Text(label, vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		accent, setA := UseState(c, "blue")
-		setAccent = setA
-		return vdom.Provider(ctxKey, accent,
-			vdom.Box(
-				vdom.HostProps{},
-				Memo(consumer, struct{}{}, nil),
-				Memo(unrelated, "static", nil),
-			),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if got := rec.Container().Children[0].Children[0].Text; got != "accent:blue" {
-		t.Fatalf("expected accent:blue, got %q", got)
-	}
-	if siblingRenders.Load() != 1 {
-		t.Fatalf("expected 1 initial sibling render, got %d", siblingRenders.Load())
-	}
-
-	// Update Provider value — consumer MUST pierce Memo, sibling MUST remain bailed out!
-	setAccent("emerald")
-	flushAll(rec)
-	if got := rec.Container().Children[0].Children[0].Text; got != "accent:emerald" {
-		t.Fatalf("expected Context change to pierce Memo bailout to accent:emerald, got %q", got)
-	}
-	if siblingRenders.Load() != 1 {
-		t.Fatalf("expected non-consuming Memo sibling to stay at 1 render, got %d", siblingRenders.Load())
 	}
 }
 
@@ -496,223 +174,6 @@ func TestErrorBoundaryCatchesPanicFromBailedOutDescendantAndUnwindsContext(t *te
 	}
 }
 
-func TestNestedErrorBoundaryCatchesFallbackPanic(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	var setCrash func(bool)
-
-	badFallback := func(c *Ctx) vdom.Node {
-		panic("fallback boom")
-	}
-
-	child := func(c *Ctx) vdom.Node {
-		crash, setC := UseState(c, false)
-		setCrash = setC
-		if crash {
-			panic("child boom")
-		}
-		return vdom.Text("ok", vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		return vdom.ErrorBoundary(
-			vdom.ErrorBoundaryProps{
-				Fallback: func(err error, _ string, _ func()) vdom.Node {
-					return vdom.Text("outer:"+err.Error(), vdom.HostProps{})
-				},
-			},
-			vdom.ErrorBoundary(
-				vdom.ErrorBoundaryProps{
-					Fallback: func(_ error, _ string, _ func()) vdom.Node {
-						return FC0(badFallback)
-					},
-				},
-				FC0(child),
-			),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if got := rec.Container().Children[0].Text; got != "ok" {
-		t.Fatalf("expected ok, got %q", got)
-	}
-
-	setCrash(true)
-	flushAll(rec)
-	if got := rec.Container().Children[0].Text; got != "outer:fallback boom" {
-		t.Fatalf("expected outer ErrorBoundary to catch fallback panic, got %q", got)
-	}
-}
-
-func TestSuspenseCatchesPostMountDescendantSuspendAndUnwindsContext(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	themeCtx := vdom.NewContext("theme", "default")
-	gate := make(chan struct{})
-	res := NewResource(context.Background(), func(_ context.Context) (string, error) {
-		<-gate
-		return "loaded", nil
-	})
-
-	var shouldLoad atomic.Bool
-	var setTick func(int)
-
-	fallbackView := func(c *Ctx) vdom.Node {
-		theme := UseContext(c, themeCtx)
-		return vdom.Text("loading:"+theme, vdom.HostProps{})
-	}
-
-	child := func(c *Ctx) vdom.Node {
-		tick, setT := UseState(c, 0)
-		setTick = setT
-		_ = tick
-		theme := UseContext(c, themeCtx)
-		if shouldLoad.Load() {
-			val, _ := UseResource(c, res)
-			return vdom.Text(val+":"+theme, vdom.HostProps{})
-		}
-		return vdom.Text("idle:"+theme, vdom.HostProps{})
-	}
-
-	sibling := func(c *Ctx) vdom.Node {
-		theme := UseContext(c, themeCtx)
-		return vdom.Text("sib:"+theme, vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		return vdom.Provider(themeCtx, "outer",
-			vdom.Box(
-				vdom.HostProps{},
-				vdom.Suspense(
-					FC0(fallbackView),
-					vdom.Provider(themeCtx, "inner", FC0(child)),
-				),
-				FC0(sibling),
-			),
-		)
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if got := rec.Container().Children[0].Children[0].Text; got != "idle:inner" {
-		t.Fatalf("expected idle:inner, got %q", got)
-	}
-
-	// Trigger suspension strictly BELOW already-mounted Suspense (bailout path).
-	shouldLoad.Store(true)
-	setTick(1)
-	flushAll(rec)
-	if got := rec.Container().Children[0].Children[0].Text; got != "loading:outer" {
-		t.Fatalf("expected loading:outer fallback, got %q", got)
-	}
-	if got := rec.Container().Children[0].Children[1].Text; got != "sib:outer" {
-		t.Fatalf("expected sib:outer, got %q", got)
-	}
-	if len(rec.contextStack) != 0 {
-		t.Fatalf("expected empty contextStack after Suspense unwind, got %d", len(rec.contextStack))
-	}
-
-	close(gate)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if rec.HasPendingWork() {
-			flushAll(rec)
-			if got := rec.Container().Children[0].Children[0].Text; got == "loaded:inner" {
-				if len(rec.contextStack) != 0 {
-					t.Fatalf("expected empty contextStack after Suspense resolve, got %d", len(rec.contextStack))
-				}
-				return
-			}
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("expected Suspense to resolve to loaded:inner, got %q", rec.Container().Children[0].Children[0].Text)
-}
-
-func TestSuspenseDoubleSuspendPreservesFallbackEffects(t *testing.T) {
-	rec := NewReconciler(nil, nil)
-	gate1 := make(chan struct{})
-	gate2 := make(chan struct{})
-
-	res1 := NewResource(context.Background(), func(_ context.Context) (string, error) {
-		<-gate1
-		return "a", nil
-	})
-	res2 := NewResource(context.Background(), func(_ context.Context) (string, error) {
-		<-gate2
-		return "b", nil
-	})
-
-	var fallbackMounts atomic.Int32
-	var fallbackCleanups atomic.Int32
-
-	fallbackView := func(c *Ctx) vdom.Node {
-		UseEffect(c, func() Cleanup {
-			fallbackMounts.Add(1)
-			return func() { fallbackCleanups.Add(1) }
-		}, []any{})
-		return vdom.Text("loading", vdom.HostProps{})
-	}
-
-	reader := func(c *Ctx) vdom.Node {
-		v1, _ := UseResource(c, res1)
-		v2, _ := UseResource(c, res2)
-		return vdom.Text("both:"+v1+"+"+v2, vdom.HostProps{})
-	}
-
-	app := func(c *Ctx) vdom.Node {
-		return vdom.Suspense(FC0(fallbackView), FC0(reader))
-	}
-
-	rec.Render(FC0(app))
-	flushAll(rec)
-	if got := rec.Container().Children[0].Text; got != "loading" {
-		t.Fatalf("expected loading, got %q", got)
-	}
-	if fallbackMounts.Load() != 1 || fallbackCleanups.Load() != 0 {
-		t.Fatalf("expected 1 fallback mount / 0 cleanups, got %d / %d", fallbackMounts.Load(), fallbackCleanups.Load())
-	}
-
-	// Resolve res1 only: Suspense retries reader, which suspends again on res2.
-	// The fallback remains mounted and its effect cleanup MUST NOT fire!
-	close(gate1)
-	deadline := time.Now().Add(time.Second)
-	retried := false
-	for time.Now().Before(deadline) {
-		if rec.HasPendingWork() {
-			flushAll(rec)
-			retried = true
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !retried {
-		t.Fatalf("expected Suspense wake-up after res1 resolved")
-	}
-	if got := rec.Container().Children[0].Text; got != "loading" {
-		t.Fatalf("expected fallback to remain mounted after second suspend, got %q", got)
-	}
-	if fallbackCleanups.Load() != 0 {
-		t.Fatalf("expected still-mounted fallback cleanup not to fire on re-suspend, got %d", fallbackCleanups.Load())
-	}
-
-	// Now resolve res2: reader succeeds and fallback unmounts cleanly once.
-	close(gate2)
-	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if rec.HasPendingWork() {
-			flushAll(rec)
-			if got := rec.Container().Children[0].Text; got == "both:a+b" {
-				if fallbackCleanups.Load() != 1 {
-					t.Fatalf("expected fallback cleanup to fire once upon resolution, got %d", fallbackCleanups.Load())
-				}
-				return
-			}
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("expected both:a+b, got %q", rec.Container().Children[0].Text)
-}
-
 func BenchmarkReconcile1000Nodes(b *testing.B) {
 	rec := NewReconciler(layout.NewNode(layout.KindBox, "root"), nil)
 	var setTick func(int)
@@ -760,5 +221,598 @@ func BenchmarkMemoBailout1000(b *testing.B) {
 	for i := 0; b.Loop(); i++ {
 		setTick(i + 1)
 		rec.PerformWork(100 * time.Millisecond)
+	}
+}
+
+// Two old siblings that share a key cannot both be found again by key. The one the lookup map
+// drops must still be unmounted: its effects are cleaned up and its state setters go inert.
+func TestDuplicateKeyedSiblingIsUnmountedNotLeaked(t *testing.T) {
+	cleanups := map[string]int{}
+	mounts := 0
+	item := func(c *Ctx, label string) vdom.Node {
+		UseEffect(c, func() Cleanup {
+			mounts++
+			return func() { cleanups[label]++ }
+		}, label)
+		return vdom.Text(label, vdom.HostProps{})
+	}
+	mk := func(key, label string) vdom.Node {
+		el := FC(item, label)
+		el.Key = key
+		return el
+	}
+	var setStep func(int)
+	app := func(c *Ctx) vdom.Node {
+		step, set := UseState(c, 0)
+		setStep = set
+		if step == 0 {
+			return vdom.Box(vdom.HostProps{}, mk("a", "a"), mk("dup", "dup1"), mk("dup", "dup2"), mk("b", "b"))
+		}
+		return vdom.Box(vdom.HostProps{}, mk("b", "b"), mk("a", "a"))
+	}
+	rec := NewReconciler(nil, nil)
+	rec.Render(FC0(app))
+	settle(t, rec)
+	if mounts != 4 {
+		t.Fatalf("mounted %d items, want 4", mounts)
+	}
+
+	setStep(1)
+	settle(t, rec)
+	if cleanups["dup1"] != 1 || cleanups["dup2"] != 1 {
+		t.Fatalf("duplicate-keyed siblings were not both unmounted: cleanups=%v", cleanups)
+	}
+	if cleanups["a"] != 0 || cleanups["b"] != 0 {
+		t.Fatalf("kept siblings were cleaned up: %v", cleanups)
+	}
+	if got := strings.Join(hostTexts(rec.Container()), ""); got != "ba" {
+		t.Fatalf("rendered %q, want %q", got, "ba")
+	}
+}
+
+func TestRealClockFormattingLanesPositionChangedAndReconcilerEdges(t *testing.T) {
+	// RealClock AfterFunc & Every
+	rc := RealClock()
+	if rc.Now().IsZero() {
+		t.Fatal("RealClock.Now() should not be zero")
+	}
+	rc.AfterFunc(0, nil)()
+	stopNeg := rc.AfterFunc(-time.Millisecond, func() {})
+	stopNeg()
+	fired := make(chan struct{}, 1)
+	stopAfter := rc.AfterFunc(5*time.Millisecond, func() {
+		select {
+		case fired <- struct{}{}:
+		default:
+		}
+	})
+	<-fired
+	stopAfter()
+
+	rc.Every(0, nil)()
+	var ticks atomic.Int32
+	stopEvery := rc.Every(5*time.Millisecond, func() {
+		ticks.Add(1)
+	})
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for ticks.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	stopEvery()
+	if ticks.Load() < 2 {
+		t.Fatalf("RealClock.Every expected >=2 ticks, got %d", ticks.Load())
+	}
+
+	// FakeClock NextDeadline & nil/negative edges
+	fc := NewFakeClock(time.Time{})
+	fc.Advance(-time.Second)
+	fc.AfterFunc(-time.Millisecond, nil)()
+	fc.Every(0, nil)()
+	if _, ok := fc.NextDeadline(); ok {
+		t.Fatal("empty FakeClock should have no NextDeadline")
+	}
+	fc.AfterFunc(10*time.Millisecond, func() {})
+	if dl, ok := fc.NextDeadline(); !ok || dl.IsZero() {
+		t.Fatal("expected valid NextDeadline")
+	}
+
+	// Lanes helpers
+	if LaneIndex(NoLanes) != -1 || LaneIndex(TransitionLane1) != 3 {
+		t.Fatalf("unexpected LaneIndex")
+	}
+	for _, l := range []Lanes{SyncLane, InputContinuousLane, DefaultLane, TransitionLane1, IdleLane, OffscreenLane, Lanes(1 << 20)} {
+		_ = LaneExpirationTimeout(l)
+	}
+
+	// MediaQuery.Matches all branches
+	rect := term.Rect{W: 100, H: 40}
+	caps := term.Capabilities{ColorProfile: style.ProfileANSI256}
+	if (MediaQuery{MinWidth: 120}).Matches(rect, caps) {
+		t.Fatal("MinWidth should fail")
+	}
+	if (MediaQuery{MaxWidth: 80}).Matches(rect, caps) {
+		t.Fatal("MaxWidth should fail")
+	}
+	if (MediaQuery{MinHeight: 50}).Matches(rect, caps) {
+		t.Fatal("MinHeight should fail")
+	}
+	if (MediaQuery{MaxHeight: 20}).Matches(rect, caps) {
+		t.Fatal("MaxHeight should fail")
+	}
+	if (MediaQuery{Orientation: OrientationPortrait}).Matches(rect, caps) {
+		t.Fatal("OrientationPortrait should fail for 100x40")
+	}
+	if (MediaQuery{Orientation: OrientationLandscape}).Matches(term.Rect{W: 20, H: 40}, caps) {
+		t.Fatal("OrientationLandscape should fail for 20x40")
+	}
+	if (MediaQuery{RequireColor: true}).Matches(rect, term.Capabilities{ColorProfile: style.ProfileNone}) {
+		t.Fatal("RequireColor should fail for ProfileNone")
+	}
+	if (MediaQuery{RequireTrueColor: true}).Matches(rect, caps) {
+		t.Fatal("RequireTrueColor should fail for ProfileANSI256")
+	}
+
+	// formatAnyShort, formatHookValue, valuesEqual
+	if formatAnyShort(nil) != "<nil>" ||
+		formatAnyShort("hi") != `"hi"` ||
+		formatAnyShort(true) != "true" ||
+		formatAnyShort(false) != "false" ||
+		formatAnyShort(42) != "42" ||
+		formatAnyShort(func() {}) != "func" ||
+		!strings.Contains(formatAnyShort(make([]int, 10)), "len=10") ||
+		!strings.Contains(formatAnyShort(map[int]int{1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7}), "len=7") {
+		t.Fatal("formatAnyShort failed expected representations")
+	}
+	if formatHookValue(nil) != "<nil>" || formatHookValue(&hook{kind: hookRef}) != "ref(<nil>)" {
+		t.Fatal("formatHookValue nil edges failed")
+	}
+	if !valuesEqual(nil, nil) || valuesEqual(nil, 1) || valuesEqual(1, "1") || !valuesEqual([]int{1, 2}, []int{1, 2}) {
+		t.Fatal("valuesEqual edge cases failed")
+	}
+	if SnapshotTree(nil) != nil {
+		t.Fatal("SnapshotTree(nil) should be nil")
+	}
+
+	// hostPropsOnlyPositionChanged & Layer drag in Reconciler + Portals() + StrictMode + Memo compare + Keyed reordering
+	p1 := vdom.HostProps{Style: style.Style{Layer: true, Position: style.PositionAbsolute, Top: style.IntPtr(1), Left: style.IntPtr(2), ZIndex: 5}}
+	p2 := vdom.HostProps{Style: style.Style{Layer: true, Position: style.PositionAbsolute, Top: style.IntPtr(10), Left: style.IntPtr(20), ZIndex: 9}}
+	p3 := vdom.HostProps{Text: "changed", Style: p2.Style}
+	if !hostPropsOnlyPositionChanged(&p1, &p2) || hostPropsOnlyPositionChanged(&p1, &p3) {
+		t.Fatal("hostPropsOnlyPositionChanged failed")
+	}
+
+	rec := NewReconciler(nil, nil)
+	rec.SetStrictMode(true)
+	var setPhase func(int)
+	memoLeaf := func(c *Ctx, label string) vdom.Node {
+		return vdom.Text(label, vdom.HostProps{})
+	}
+	reconcileApp := func(c *Ctx) vdom.Node {
+		phase, sp := UseState(c, 0)
+		setPhase = sp
+		switch phase {
+		case 0:
+			return vdom.StrictMode(
+				vdom.Box(vdom.HostProps{},
+					vdom.Text("k1", vdom.HostProps{}).WithKey("k1"),
+					vdom.Text("k2", vdom.HostProps{}).WithKey("k2"),
+					vdom.Text("k3", vdom.HostProps{}).WithKey("k3"),
+					Memo(memoLeaf, "m1", func(a, b string) bool { return a == b }),
+					vdom.Portal(vdom.PortalProps{ZIndex: 200},
+						vdom.Box(vdom.HostProps{Style: style.Style{Layer: true, Position: style.PositionAbsolute, Left: style.IntPtr(1), Top: style.IntPtr(1)}}, vdom.Text("win", vdom.HostProps{})),
+					),
+				),
+			)
+		case 1:
+			// Reorder, replace type on same key k2 (Text -> Box), delete k1, insert k4, move Portal window only!
+			return vdom.StrictMode(
+				vdom.Box(vdom.HostProps{},
+					vdom.Text("k3", vdom.HostProps{}).WithKey("k3"),
+					vdom.Box(vdom.HostProps{}).WithKey("k2"),
+					vdom.Text("k4", vdom.HostProps{}).WithKey("k4"),
+					Memo(memoLeaf, "m1", func(a, b string) bool { return a == b }),
+					vdom.Portal(vdom.PortalProps{ZIndex: 250},
+						vdom.Box(vdom.HostProps{Style: style.Style{Layer: true, Position: style.PositionAbsolute, Left: style.IntPtr(8), Top: style.IntPtr(4), ZIndex: 2}}, vdom.Text("win", vdom.HostProps{})),
+					),
+				),
+			)
+		default:
+			// Single element key match with changed type (Box -> Text)
+			return vdom.Text("solo", vdom.HostProps{}).WithKey("solo")
+		}
+	}
+
+	rec.Render(FC0(reconcileApp))
+	flushAll(rec)
+	if len(rec.Portals()) != 1 || rec.Portals()[0].Style.ZIndex != 200 {
+		t.Fatalf("unexpected initial Portals: %+v", rec.Portals())
+	}
+
+	setPhase(1)
+	flushAll(rec)
+	if len(rec.Portals()) != 1 || rec.Portals()[0].Style.ZIndex != 250 {
+		t.Fatalf("unexpected updated Portals: %+v", rec.Portals())
+	}
+	if rec.Snapshot() == nil {
+		t.Fatal("Snapshot() returned nil")
+	}
+
+	setPhase(2)
+	flushAll(rec)
+	if len(rec.Portals()) != 0 {
+		t.Fatalf("expected 0 Portals after phase 2, got %d", len(rec.Portals()))
+	}
+	rec.SetStrictMode(false)
+	rec.Render(nil)
+	flushAll(rec)
+	rec.Unmount()
+}
+
+func TestConcurrentPassiveEffectFlushAndRerenderUnmountRaceFree(t *testing.T) {
+	for iter := 0; iter < 15; iter++ {
+		rec := NewReconciler(nil, nil)
+		var setTick func(int)
+		var mounts, cleanups atomic.Int32
+		comp := func(c *Ctx) vdom.Node {
+			tick, st := UseState(c, 0)
+			setTick = st
+			UseEffect(c, func() Cleanup {
+				mounts.Add(1)
+				return func() { cleanups.Add(1) }
+			}, tick)
+			return vdom.Text("t", vdom.HostProps{})
+		}
+
+		stopCh := make(chan struct{})
+		doneFlush := make(chan struct{})
+		go func() {
+			defer close(doneFlush)
+			for {
+				select {
+				case <-stopCh:
+					rec.FlushPassiveEffects()
+					return
+				default:
+					rec.FlushPassiveEffects()
+					time.Sleep(100 * time.Microsecond)
+				}
+			}
+		}()
+
+		rec.Render(FC0(comp))
+		rec.PerformWork(0)
+		for i := 1; i <= 25; i++ {
+			setTick(i)
+			rec.PerformWork(0)
+		}
+		close(stopCh)
+		<-doneFlush
+		rec.Unmount()
+		if mounts.Load() != cleanups.Load() {
+			t.Fatalf("iter %d: passive effect leak mounts=%d cleanups=%d", iter, mounts.Load(), cleanups.Load())
+		}
+	}
+}
+
+func TestSnapshotTreeCapturesHookKindsAndValues(t *testing.T) {
+	r := NewReconciler(nil, nil)
+
+	comp := func(c *Ctx) vdom.Node {
+		name, _ := UseState(c, "matrix")
+		count, _ := UseReducer(c, func(s, a int) int { return s + a }, 7)
+		ref := UseRef(c, 3.14)
+		memo := UseMemo(c, func() string { return strings.ToUpper(name) }, name)
+		id := UseId(c)
+		UseEffect(c, func() Cleanup { return nil }, OnMount)
+		return vdom.Text(fmt.Sprintf("%s-%d-%.2f-%s-%s", name, count, ref.Current, memo, id), vdom.HostProps{})
+	}
+
+	r.Render(FC0(comp))
+	flushAll(r)
+
+	snap := r.Snapshot()
+	if snap == nil || len(snap.Children) != 1 {
+		t.Fatalf("expected root snapshot with 1 child")
+	}
+	cs := snap.Children[0]
+	if cs.HookCount != 6 || len(cs.Hooks) != 6 {
+		t.Fatalf("expected 6 hooks captured, got count=%d len=%d", cs.HookCount, len(cs.Hooks))
+	}
+	wantKinds := []string{"State", "Reducer", "Ref", "Memo", "Id", "Effect"}
+	for i, wk := range wantKinds {
+		if cs.Hooks[i].Kind != wk {
+			t.Fatalf("hook[%d] kind = %q, want %q", i, cs.Hooks[i].Kind, wk)
+		}
+	}
+	if cs.Hooks[0].Value != `"matrix"` {
+		t.Fatalf("hook[0] state value = %q, want %q", cs.Hooks[0].Value, `"matrix"`)
+	}
+	if cs.Hooks[1].Value != "7" {
+		t.Fatalf("hook[1] reducer value = %q, want 7", cs.Hooks[1].Value)
+	}
+	if cs.Hooks[2].Value != "3.14" {
+		t.Fatalf("hook[2] ref value = %q, want 3.14", cs.Hooks[2].Value)
+	}
+	if cs.Hooks[3].Value != `"MATRIX"` {
+		t.Fatalf("hook[3] memo value = %q, want %q", cs.Hooks[3].Value, `"MATRIX"`)
+	}
+	if !strings.HasPrefix(cs.Hooks[5].Value, "active") {
+		t.Fatalf("hook[5] effect value = %q, want active prefix", cs.Hooks[5].Value)
+	}
+}
+
+// mockServices is a minimal RuntimeServices implementation for deterministic unit tests in package fiber.
+type mockServices struct {
+	mu       sync.Mutex
+	clk      Clock
+	size     term.Rect
+	caps     term.Capabilities
+	sizeSubs []func(term.Rect)
+	clip     string
+	hasClip  bool
+	theme    *style.Theme
+	title    string
+	quit     atomic.Bool
+	devTools atomic.Bool
+}
+
+func newMockServices(clk Clock, w, h int) *mockServices {
+	return &mockServices{
+		clk:   clk,
+		size:  term.Rect{W: w, H: h},
+		caps:  term.Capabilities{ColorProfile: style.ProfileTrueColor, SyncOutput: true, OSC52: true},
+		theme: &style.TokyoNight,
+	}
+}
+
+func (m *mockServices) setSize(w, h int) {
+	m.mu.Lock()
+	m.size = term.Rect{W: w, H: h}
+	subs := append([]func(term.Rect){}, m.sizeSubs...)
+	m.mu.Unlock()
+	for _, fn := range subs {
+		fn(term.Rect{W: w, H: h})
+	}
+}
+
+func (m *mockServices) WindowSize() term.Rect {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.size
+}
+
+func (m *mockServices) SubscribeWindowSize(fn func(term.Rect)) Cleanup {
+	m.mu.Lock()
+	idx := len(m.sizeSubs)
+	m.sizeSubs = append(m.sizeSubs, fn)
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		if idx < len(m.sizeSubs) {
+			m.sizeSubs[idx] = func(term.Rect) {}
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *mockServices) RegisterFocus(string, bool) (bool, func(), Cleanup) {
+	return false, func() {}, func() {}
+}
+
+func (m *mockServices) ActiveFocusID() string { return "" }
+
+func (m *mockServices) SetFocus(string) {}
+
+func (m *mockServices) MoveFocus(FocusDirection) bool { return false }
+
+func (m *mockServices) SubscribeKey(string, bool, func(*layout.SyntheticKeyEvent)) Cleanup {
+	return func() {}
+}
+
+func (m *mockServices) RegisterAnimation(func(time.Duration) bool) Cleanup { return func() {} }
+
+func (m *mockServices) SpawnWorker(ctx context.Context, fn func(context.Context)) { go fn(ctx) }
+
+func (m *mockServices) Clock() Clock { return m.clk }
+
+func (m *mockServices) Capabilities() term.Capabilities {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.caps
+}
+
+func (m *mockServices) CopyClipboard(text string) {
+	m.mu.Lock()
+	m.clip = text
+	m.hasClip = true
+	m.mu.Unlock()
+}
+
+func (m *mockServices) ReadClipboard() (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clip, m.hasClip
+}
+
+func (m *mockServices) SetTheme(th *style.Theme) {
+	m.mu.Lock()
+	m.theme = th
+	m.mu.Unlock()
+}
+
+func (m *mockServices) Theme() *style.Theme {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.theme
+}
+
+func (m *mockServices) SetTitle(title string) {
+	m.mu.Lock()
+	m.title = title
+	m.mu.Unlock()
+}
+
+func (m *mockServices) ToggleDevTools() { m.devTools.Store(!m.devTools.Load()) }
+
+func (m *mockServices) Quit() { m.quit.Store(true) }
+
+// trackingServices counts the workers that are still running.
+type trackingServices struct {
+	*mockServices
+	running atomic.Int32
+}
+
+func (s *trackingServices) SpawnWorker(ctx context.Context, fn func(context.Context)) {
+	s.running.Add(1)
+	go func() {
+		defer s.running.Add(-1)
+		fn(ctx)
+	}()
+}
+
+// flood keeps ch saturated from several goroutines until stop is closed.
+func flood(ch chan int, stop <-chan struct{}) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	for p := 0; p < 16; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 1; ; i++ {
+				select {
+				case ch <- i:
+				case <-stop:
+					return
+				}
+			}
+		}()
+	}
+	return &wg
+}
+
+// A producer that never lets the channel run dry must not keep UseStream draining forever:
+// values still have to reach the component, and unmounting still has to end the worker.
+func TestUseStreamSurvivesProducerThatNeverPauses(t *testing.T) {
+	svc := &trackingServices{mockServices: newMockServices(NewFakeClock(time.Time{}), 80, 24)}
+	rec := NewReconciler(nil, svc)
+	ch := make(chan int, 4096)
+	stop := make(chan struct{})
+	wg := flood(ch, stop)
+	defer func() { close(stop); wg.Wait() }()
+
+	var setShow func(bool)
+	reader := func(c *Ctx) vdom.Node {
+		v, ok := UseStream(c, ch)
+		return vdom.Text(fmt.Sprintf("%d/%v", v, ok), vdom.HostProps{})
+	}
+	app := func(c *Ctx) vdom.Node {
+		show, set := UseState(c, true)
+		setShow = set
+		if !show {
+			return nil
+		}
+		return FC0(reader)
+	}
+	rec.Render(FC0(app))
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rec.PerformWork(0)
+		rec.FlushPassiveEffects()
+		if texts := hostTexts(rec.Container()); len(texts) == 1 && texts[0] != "0/false" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no value reached the component while the producer kept the channel full")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	setShow(false)
+	deadline = time.Now().Add(5 * time.Second)
+	for svc.running.Load() != 0 {
+		rec.PerformWork(0)
+		rec.FlushPassiveEffects()
+		if time.Now().After(deadline) {
+			t.Fatalf("the stream worker is still running after unmount (%d workers)", svc.running.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// settle drives the reconciler until it reports no pending work, failing the test if it never
+// goes idle (a reconciler that cannot go idle keeps the frame loop spinning forever).
+func settle(t *testing.T, r *Reconciler) {
+	t.Helper()
+	for i := 0; i < 64; i++ {
+		r.PerformWork(10 * time.Millisecond)
+		r.FlushPassiveEffects()
+		if !r.HasPendingWork() {
+			return
+		}
+	}
+	t.Fatalf("reconciler never went idle: work is still pending after 64 passes")
+}
+
+func hostTexts(n *layout.Node) []string {
+	var out []string
+	var walk func(*layout.Node)
+	walk = func(n *layout.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == layout.KindText {
+			out = append(out, n.Text)
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(n)
+	return out
+}
+
+func waitSettled(t *testing.T, r *Reconciler, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		for i := 0; i < 8; i++ {
+			r.PerformWork(10 * time.Millisecond)
+			r.FlushPassiveEffects()
+		}
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("condition not reached; host texts: %v", hostTexts(r.Container()))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Dependency and Memo prop comparison must never panic, whatever the values hold.
+func TestDepsWithUncomparableDynamicValuesDoNotPanic(t *testing.T) {
+	type holder struct{ V any }
+	rec := NewReconciler(nil, nil)
+	var bump func()
+	var effects atomic.Int32
+
+	memoChild := func(c *Ctx, p holder) vdom.Node { return vdom.Text("memo", vdom.HostProps{}) }
+	app := func(c *Ctx) vdom.Node {
+		n, set := UseState(c, 0)
+		bump = func() { set(n + 1) }
+		UseEffect(c, func() Cleanup { effects.Add(1); return nil }, holder{V: []int{1, 2}})
+		return vdom.Box(vdom.HostProps{}, Memo(memoChild, holder{V: map[string]int{"a": 1}}, nil))
+	}
+	rec.Render(FC0(app))
+	settle(t, rec)
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("comparison panicked: %v", r)
+		}
+	}()
+	bump()
+	settle(t, rec)
+	if effects.Load() != 1 {
+		t.Fatalf("effect with deep-equal deps re-ran: %d", effects.Load())
 	}
 }

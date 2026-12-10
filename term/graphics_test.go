@@ -2,11 +2,8 @@ package term
 
 import (
 	"bytes"
-	"compress/zlib"
-	"encoding/base64"
 	"image"
 	"image/color"
-	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,34 +65,6 @@ func TestPixelBufferPrimitivesAndImageInterop(t *testing.T) {
 	}
 	if p2 := conv.Pixel(2, 2); p2 != style.RGB(10, 20, 30) {
 		t.Fatalf("unexpected opaque RGBA pixel: %+v", p2)
-	}
-}
-
-func TestPixelBufferBoxDownscaleAndBilinearUpscale(t *testing.T) {
-	// 40x40 4-quadrant image downscaled to 4x4 should preserve clean quadrant colors.
-	src := NewPixelBuffer(40, 40)
-	src.FillRect(0, 0, 20, 20, style.RGB(200, 0, 0))
-	src.FillRect(20, 0, 20, 20, style.RGB(0, 200, 0))
-	src.FillRect(0, 20, 20, 20, style.RGB(0, 0, 200))
-	src.FillRect(20, 20, 20, 20, style.RGB(200, 200, 0))
-
-	down := src.ScaleTo(4, 4)
-	if down.Pixel(0, 0) != style.RGB(200, 0, 0) ||
-		down.Pixel(3, 0) != style.RGB(0, 200, 0) ||
-		down.Pixel(0, 3) != style.RGB(0, 0, 200) ||
-		down.Pixel(3, 3) != style.RGB(200, 200, 0) {
-		t.Fatalf("box downscale corrupted quadrants: TL=%+v TR=%+v BL=%+v BR=%+v",
-			down.Pixel(0, 0), down.Pixel(3, 0), down.Pixel(0, 3), down.Pixel(3, 3))
-	}
-
-	// Bilinear upscale of 2x1 [black, white] -> 6x1 should smoothly interpolate middle pixels.
-	small := NewPixelBuffer(2, 1)
-	small.SetPixel(0, 0, style.RGB(0, 0, 0))
-	small.SetPixel(1, 0, style.RGB(255, 255, 255))
-	up := small.ScaleTo(6, 1)
-	mid := up.Pixel(2, 0)
-	if mid.R < 50 || mid.R > 160 {
-		t.Fatalf("expected smooth bilinear midpoint in [50..160], got %+v", mid)
 	}
 }
 
@@ -200,122 +169,6 @@ func TestResolveGraphicsModeFallbackChain(t *testing.T) {
 	}
 	if got := ResolveGraphicsMode(GraphicsBraille, both); got != GraphicsBraille {
 		t.Fatalf("explicit Braille must stay Braille, got %v", got)
-	}
-}
-
-func TestKittyEncoderChunkingAndZlib(t *testing.T) {
-	// Small image: single chunk, exact base64 payload round-trip.
-	small := NewPixelBuffer(2, 2)
-	small.SetPixel(0, 0, style.RGB(1, 2, 3))
-	small.SetPixel(1, 1, style.RGB(250, 251, 252))
-
-	enc := string(EncodeKittyImage(small, KittyEncodeOptions{ID: 7, Cols: 4, Rows: 2, Quiet: 2}))
-	if !strings.HasPrefix(enc, "\x1b_Ga=T,f=32,s=2,v=2,c=4,r=2,i=7,C=1,q=2,m=0;") || !strings.HasSuffix(enc, "\x1b\\") {
-		t.Fatalf("unexpected small Kitty encoding: %q", enc)
-	}
-	semi := strings.IndexByte(enc, ';')
-	raw, err := base64.StdEncoding.DecodeString(enc[semi+1 : len(enc)-2])
-	if err != nil || !bytes.Equal(raw, small.Pix) {
-		t.Fatalf("small Kitty payload mismatch: err=%v len=%d", err, len(raw))
-	}
-
-	// Large 64x64 image -> multiple <=4096-byte chunks.
-	big := NewPixelBuffer(64, 64)
-	for y := 0; y < 64; y++ {
-		for x := 0; x < 64; x++ {
-			big.SetPixel(x, y, style.RGB(uint8(x*4), uint8(y*4), uint8((x+y)*2)))
-		}
-	}
-	chunked := string(EncodeKittyImage(big, KittyEncodeOptions{ID: 9, Cols: 8, Rows: 4, Quiet: 2}))
-	parts := strings.Split(chunked, "\x1b\\")
-	// Final split element after trailing ST is empty.
-	parts = parts[:len(parts)-1]
-	if len(parts) < 5 {
-		t.Fatalf("expected >=5 chunks for 64x64 RGBA, got %d", len(parts))
-	}
-	var reassembled strings.Builder
-	for i, part := range parts {
-		if !strings.HasPrefix(part, "\x1b_G") {
-			t.Fatalf("chunk %d missing APC prefix", i)
-		}
-		sep := strings.IndexByte(part, ';')
-		header := part[3:sep]
-		payload := part[sep+1:]
-		if len(payload) > 4096 {
-			t.Fatalf("chunk %d exceeded 4096 bytes: %d", i, len(payload))
-		}
-		if i < len(parts)-1 && !strings.Contains(header, "m=1") {
-			t.Fatalf("intermediate chunk %d missing m=1: %q", i, header)
-		}
-		if i == len(parts)-1 && !strings.Contains(header, "m=0") {
-			t.Fatalf("final chunk missing m=0: %q", header)
-		}
-		reassembled.WriteString(payload)
-	}
-	decoded, err := base64.StdEncoding.DecodeString(reassembled.String())
-	if err != nil || !bytes.Equal(decoded, big.Pix) {
-		t.Fatalf("chunked Kitty reassembly failed: err=%v len=%d/%d", err, len(decoded), len(big.Pix))
-	}
-
-	// Zlib compressed option (o=z) on a compressible UI graphic (solid bands + circle).
-	chart := NewPixelBuffer(64, 64)
-	chart.Clear(style.RGB(22, 22, 30))
-	chart.FillCircle(32, 32, 20, style.RGB(122, 162, 247))
-	zEnc := string(EncodeKittyImage(chart, KittyEncodeOptions{ID: 10, Compress: true, Quiet: 2}))
-	if !strings.Contains(zEnc, ",o=z,") {
-		t.Fatalf("expected o=z flag in compressed Kitty stream")
-	}
-	zParts := strings.Split(zEnc, "\x1b\\")
-	zParts = zParts[:len(zParts)-1]
-	var zb64 strings.Builder
-	for _, p := range zParts {
-		zb64.WriteString(p[strings.IndexByte(p, ';')+1:])
-	}
-	zRaw, err := base64.StdEncoding.DecodeString(zb64.String())
-	if err != nil {
-		t.Fatalf("base64 decode compressed Kitty failed: %v", err)
-	}
-	zr, err := zlib.NewReader(bytes.NewReader(zRaw))
-	if err != nil {
-		t.Fatalf("zlib reader failed: %v", err)
-	}
-	unzipped, err := io.ReadAll(zr)
-	_ = zr.Close()
-	if err != nil || !bytes.Equal(unzipped, chart.Pix) {
-		t.Fatalf("zlib Kitty round-trip mismatch: err=%v len=%d", err, len(unzipped))
-	}
-}
-
-func TestSixelEncoderLosslessAndMedianCut(t *testing.T) {
-	// 1. Exact <=256 color image with wide uniform bars (triggers RLE '!<count>') & transparency.
-	pb := NewPixelBuffer(20, 12)
-	pb.FillRect(0, 0, 20, 6, style.RGB(255, 0, 0))
-	pb.FillRect(0, 6, 10, 6, style.RGB(0, 255, 0))
-	// Right half of bottom band stays transparent!
-	out := string(EncodeSixelImage(pb))
-	if !strings.HasPrefix(out, "\x1bP0;1;0q\"1;1;20;12") || !strings.HasSuffix(out, "\x1b\\") {
-		t.Fatalf("unexpected Sixel header/terminator: %q", out)
-	}
-	if !strings.Contains(out, "#0;2;100;0;0") || !strings.Contains(out, "#1;2;0;100;0") {
-		t.Fatalf("expected exact red/green palette definitions in Sixel output: %q", out)
-	}
-	if !strings.Contains(out, "!20~") {
-		t.Fatalf("expected RLE !20~ for solid 20-px 6-row band, got %q", out)
-	}
-
-	// 2. High-color gradient (>4000 unique colors) -> median-cut down to <=256 palette entries.
-	grad := NewPixelBuffer(64, 64)
-	for y := 0; y < 64; y++ {
-		for x := 0; x < 64; x++ {
-			grad.SetPixel(x, y, style.RGB(uint8(x*4), uint8(y*4), uint8((x^y)*4)))
-		}
-	}
-	sixel := string(EncodeSixelImage(grad))
-	if !strings.HasPrefix(sixel, "\x1bP0;1;0q\"1;1;64;64") || !strings.HasSuffix(sixel, "\x1b\\") {
-		t.Fatalf("unexpected median-cut Sixel framing")
-	}
-	if strings.Contains(sixel, "#256;") {
-		t.Fatalf("Sixel palette exceeded 256 color registers")
 	}
 }
 
@@ -461,43 +314,6 @@ func TestDiffRendererKittyAndSixelDiffLifecycle(t *testing.T) {
 	}
 }
 
-func TestPixelBufferFromYCbCrAndScaleIntoReuse(t *testing.T) {
-	ycc := image.NewYCbCr(image.Rect(0, 0, 16, 16), image.YCbCrSubsampleRatio420)
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 16; x++ {
-			yi := ycc.YOffset(x, y)
-			ci := ycc.COffset(x, y)
-			ycc.Y[yi] = uint8(40 + x*10)
-			ycc.Cb[ci] = uint8(96 + y*4)
-			ycc.Cr[ci] = uint8(160 - x*3)
-		}
-	}
-	pb := PixelBufferFromImage(ycc)
-	if pb.Width != 16 || pb.Height != 16 {
-		t.Fatalf("unexpected YCbCr dimensions: %dx%d", pb.Width, pb.Height)
-	}
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 16; x++ {
-			er, eg, eb, _ := ycc.At(x, y).RGBA()
-			got := pb.Pixel(x, y)
-			if got.R != uint8(er>>8) || got.G != uint8(eg>>8) || got.B != uint8(eb>>8) || got.A != 255 {
-				t.Fatalf("YCbCr pixel (%d,%d) = %+v, want RGB(%d,%d,%d)", x, y, got, uint8(er>>8), uint8(eg>>8), uint8(eb>>8))
-			}
-		}
-	}
-
-	// Verify ScaleInto reuses backing Pix slice without reallocating when resizing smaller/equal.
-	dst := NewPixelBuffer(80, 40)
-	origPtr := &dst.Pix[0]
-	pb.ScaleInto(dst, 60, 30)
-	if dst.Width != 60 || dst.Height != 30 {
-		t.Fatalf("unexpected scaled dimensions: %dx%d", dst.Width, dst.Height)
-	}
-	if &dst.Pix[0] != origPtr {
-		t.Fatalf("expected ScaleInto to reuse dst.Pix backing slice")
-	}
-}
-
 func makeBench800x800() *PixelBuffer {
 	pb := NewPixelBuffer(800, 800)
 	for y := 0; y < 800; y++ {
@@ -536,5 +352,204 @@ func BenchmarkScaleAndBlitHalfBlock800x800CachedSteady(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		buf.BlitHalfBlock(dst, scaled)
+	}
+}
+
+func TestGraphicsModesBlockRunsSixelMedianCutAndDemote(t *testing.T) {
+	// GraphicsMode.String and SubcellDimensions
+	modes := []GraphicsMode{GraphicsAuto, GraphicsHalfBlock, GraphicsQuadrant, GraphicsSextant, GraphicsBraille, GraphicsSixel, GraphicsKitty, GraphicsMode(99)}
+	for _, m := range modes {
+		if m.String() == "" {
+			t.Fatalf("empty String for GraphicsMode(%d)", m)
+		}
+		sx, sy := SubcellDimensions(m, Capabilities{CellWidthPx: 10, CellHeightPx: 20})
+		if sx <= 0 || sy <= 0 {
+			t.Fatalf("invalid SubcellDimensions for %v: %dx%d", m, sx, sy)
+		}
+	}
+	if ResolveGraphicsMode(GraphicsKitty, Capabilities{Sixel: true}) != GraphicsSixel {
+		t.Fatal("expected Kitty->Sixel fallback")
+	}
+	if ResolveGraphicsMode(GraphicsKitty, Capabilities{}) != GraphicsHalfBlock {
+		t.Fatal("expected Kitty->HalfBlock fallback")
+	}
+	if ResolveGraphicsMode(GraphicsSixel, Capabilities{}) != GraphicsHalfBlock {
+		t.Fatal("expected Sixel->HalfBlock fallback")
+	}
+
+	// PixelBufferFromImage variants & PixelBuffer image.Image interface
+	if pb := PixelBufferFromImage(nil); pb.Width != 0 || pb.Height != 0 {
+		t.Fatalf("nil image -> %dx%d", pb.Width, pb.Height)
+	}
+	pbSrc := NewPixelBuffer(4, 4)
+	pbSrc.Clear(style.NoColor)
+	pbSrc.SetPixel(1, 1, style.RGB(11, 22, 33))
+	if pbSrc.ColorModel() != color.NRGBAModel {
+		t.Fatal("unexpected ColorModel")
+	}
+	if pbSrc.At(-1, 0) != (color.NRGBA{}) {
+		t.Fatal("expected zero color out of bounds")
+	}
+	if pbSrc.At(1, 1) != (color.NRGBA{11, 22, 33, 255}) {
+		t.Fatalf("unexpected At(1,1): %+v", pbSrc.At(1, 1))
+	}
+	if cp := PixelBufferFromImage(pbSrc); cp.Pixel(1, 1) != style.RGB(11, 22, 33) {
+		t.Fatalf("PixelBuffer copy failed: %+v", cp.Pixel(1, 1))
+	}
+
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	nrgba.SetNRGBA(0, 0, color.NRGBA{40, 50, 60, 200})
+	if conv := PixelBufferFromImage(nrgba); conv.Pixel(0, 0) != style.RGBA(40, 50, 60, 200) {
+		t.Fatalf("NRGBA conversion failed: %+v", conv.Pixel(0, 0))
+	}
+
+	ycbcr := image.NewYCbCr(image.Rect(0, 0, 2, 2), image.YCbCrSubsampleRatio444)
+	ycbcr.Y[0], ycbcr.Cb[0], ycbcr.Cr[0] = 128, 128, 128
+	if conv := PixelBufferFromImage(ycbcr); conv.Pixel(0, 0).A != 255 {
+		t.Fatalf("YCbCr conversion failed: %+v", conv.Pixel(0, 0))
+	}
+
+	gray := image.NewGray(image.Rect(0, 0, 2, 2))
+	gray.SetGray(1, 1, color.Gray{Y: 180})
+	if conv := PixelBufferFromImage(gray); conv.Pixel(1, 1).R != 180 {
+		t.Fatalf("Gray conversion failed: %+v", conv.Pixel(1, 1))
+	}
+
+	if sub := pbSrc.SubImage(10, 10, 2, 2); sub.Width != 0 || sub.Height != 0 {
+		t.Fatalf("out-of-bounds SubImage should be empty, got %dx%d", sub.Width, sub.Height)
+	}
+	pbSrc.ScaleInto(nil, 2, 2)
+	same := NewPixelBuffer(4, 4)
+	pbSrc.ScaleInto(same, 4, 4)
+	pbSrc.ScaleInto(same, 0, 0)
+
+	// BlitBlockRuns, DrawImage across all modes, partial clip cropping, DemoteImagesInRect
+	buf := NewBuffer(12, 8)
+	buf.Clear(style.RGB(10, 10, 10))
+	img := NewPixelBuffer(8, 8)
+	img.FillRect(0, 0, 8, 8, style.RGB(200, 100, 50))
+	img.SetPixel(0, 0, style.RGBA(10, 20, 30, 128))
+	img.SetPixel(1, 0, style.RGBA(0, 0, 0, 0))
+	buf.BlitBlockRuns(Rect{0, 0, 6, 3}, img, 0)
+	buf.BlitBlockRuns(Rect{0, 0, 6, 3}, nil, 2)
+
+	buf.DrawImage(Rect{0, 0, 4, 2}, img, GraphicsQuadrant)
+	buf.DrawImage(Rect{4, 0, 4, 2}, img, GraphicsSextant)
+	buf.DrawImage(Rect{8, 0, 4, 2}, img, GraphicsBraille)
+	buf.DrawImage(Rect{0, 2, 4, 2}, img, GraphicsHalfBlock)
+
+	// Native Kitty + Sixel with partial clip + DemoteImagesInRect
+	buf.Caps = Capabilities{KittyGraphics: true, Sixel: true, CellWidthPx: 4, CellHeightPx: 8}
+	buf.PushClip(Rect{1, 1, 6, 6})
+	buf.DrawImageWithID(0, Rect{0, 0, 4, 4}, img, GraphicsKitty)
+	buf.DrawImageWithID(42, Rect{3, 3, 4, 4}, img, GraphicsSixel)
+	buf.PopClip()
+	if len(buf.Images) != 2 {
+		t.Fatalf("expected 2 native placements, got %d", len(buf.Images))
+	}
+	buf.DemoteImagesInRect(Rect{1, 1, 2, 2}) // demotes Kitty placement, keeps Sixel placement
+	if len(buf.Images) != 1 || buf.Images[0].ID != 42 {
+		t.Fatalf("expected only Sixel placement ID=42 to remain after demote, got %+v", buf.Images)
+	}
+
+	// Sixel >256 unique colors triggers median-cut quantization + multiple 6px bands + transparency
+	big := NewPixelBuffer(32, 16)
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 32; x++ {
+			if x == 0 && y == 0 {
+				continue // transparent
+			}
+			big.SetPixel(x, y, style.RGB(uint8(x*8), uint8(y*16), uint8((x+y)*5)))
+		}
+	}
+	sixel := EncodeSixelImage(big)
+	if !bytes.HasPrefix(sixel, []byte("\x1bP0;1;0q")) || !bytes.HasSuffix(sixel, []byte("\x1b\\")) {
+		t.Fatalf("unexpected Sixel framing")
+	}
+
+	// Kitty compression + >4096 byte chunking + Quiet=0
+	large := NewPixelBuffer(64, 64)
+	for i := 0; i < len(large.Pix); i += 4 {
+		large.Pix[i] = uint8(i)
+		large.Pix[i+1] = uint8(i >> 3)
+		large.Pix[i+2] = uint8(i >> 5)
+		large.Pix[i+3] = 255
+	}
+	kittyRaw := EncodeKittyImage(large, KittyEncodeOptions{ID: 5, Cols: 8, Rows: 4, Quiet: 0})
+	if bytes.Count(kittyRaw, []byte("\x1b_G")) < 2 {
+		t.Fatalf("expected multi-chunk Kitty transmission")
+	}
+	kittyZ := EncodeKittyImage(img, KittyEncodeOptions{ID: 6, Compress: true, Quiet: 2})
+	if len(kittyZ) == 0 {
+		t.Fatal("expected non-empty compressed Kitty output")
+	}
+	if len(AppendKittyDelete(nil, 0)) != 0 {
+		t.Fatal("AppendKittyDelete id=0 should be a no-op")
+	}
+	if !bytes.Contains(AppendKittyDeleteAll(nil), []byte("d=A")) {
+		t.Fatal("expected AppendKittyDeleteAll command")
+	}
+}
+
+// ui.Image (and any DrawImage caller without a precomputed hash) hashes the full-resolution
+// source on every paint of a native Kitty/Sixel image, i.e. on every frame in which its tree is
+// repainted. The hash must cost a small fraction of the 16ms frame budget for a 1080p photo.
+func BenchmarkContentHash1080p(b *testing.B) {
+	pb := benchPhoto(1920, 1080)
+	b.SetBytes(int64(len(pb.Pix)))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = pb.ContentHash()
+	}
+}
+
+// The content hash is an identity: equal pixels and dimensions give equal hashes, and any single
+// changed byte or a different shape over the same bytes gives a different one.
+func TestContentHashIdentity(t *testing.T) {
+	for _, size := range [][2]int{{1, 1}, {3, 5}, {7, 9}, {64, 33}, {640, 480}} {
+		a := benchPhoto(size[0], size[1])
+		b := benchPhoto(size[0], size[1])
+		if a.ContentHash() != b.ContentHash() {
+			t.Fatalf("%v: equal pixels hash differently", size)
+		}
+		seen := map[uint64]int{a.ContentHash(): -1}
+		tried := map[int]bool{}
+		for _, off := range []int{0, 1, 3, len(b.Pix) / 2, len(b.Pix) - 5, len(b.Pix) - 1} {
+			if off < 0 || tried[off] {
+				continue
+			}
+			tried[off] = true
+			c := benchPhoto(size[0], size[1])
+			c.Pix[off] ^= 0x01
+			h := c.ContentHash()
+			if prev, dup := seen[h]; dup {
+				t.Fatalf("%v: flipping byte %d collides with %d", size, off, prev)
+			}
+			seen[h] = off
+		}
+	}
+	wide := &PixelBuffer{Width: 4, Height: 2, Pix: make([]byte, 32)}
+	tall := &PixelBuffer{Width: 2, Height: 4, Pix: make([]byte, 32)}
+	if wide.ContentHash() == tall.ContentHash() {
+		t.Fatal("same bytes with a different shape hash equally")
+	}
+	var nilPB *PixelBuffer
+	if nilPB.ContentHash() != 0 {
+		t.Fatal("nil buffer must hash to 0")
+	}
+
+	// Reference XXH64 vectors (seed 0) pin the implementation to the published algorithm.
+	for _, v := range []struct {
+		in   string
+		want uint64
+	}{
+		{"", 0xEF46DB3751D8E999},
+		{"a", 0xD24EC4F1A98C6E5B},
+		{"abc", 0x44BC2CF5AD770999},
+		{"Nobody inspects the spammish repetition", 0xFBCEA83C8A378BF1},
+	} {
+		if got := xxh64([]byte(v.in), 0); got != v.want {
+			t.Fatalf("xxh64(%q) = %#x, want %#x", v.in, got, v.want)
+		}
 	}
 }

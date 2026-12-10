@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix/internal/layout"
-	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/internal/vdom"
+	"github.com/nickheyer/matrix/term"
 )
 
 var nextFiberID atomic.Uint64

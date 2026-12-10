@@ -114,7 +114,7 @@ func appendSixelRLE(dst []byte, masks []byte) []byte {
 		for i+run < n && masks[i+run] == m {
 			run++
 		}
-		ch := byte('?' + m)
+		ch := '?' + m
 		if run >= 4 {
 			dst = append(dst, '!')
 			dst = strconv.AppendInt(dst, int64(run), 10)

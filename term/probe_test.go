@@ -7,40 +7,6 @@ import (
 	"github.com/nickheyer/matrix/style"
 )
 
-func TestParseOSC11Color(t *testing.T) {
-	cases := []struct {
-		spec string
-		want style.Color
-		ok   bool
-	}{
-		{"rgb:1616/1616/1e1e", style.RGB(0x16, 0x16, 0x1e), true},
-		{"rgb:ffff/ffff/ffff", style.RGB(255, 255, 255), true},
-		{"rgb:f6f6/f8f8/fafa", style.RGB(0xf6, 0xf8, 0xfa), true},
-		{"rgb:1a/1b/26", style.RGB(0x1a, 0x1b, 0x26), true},
-		{"rgb:f/0/8", style.RGB(0xff, 0x00, 0x88), true},
-		{"rgb:fff/800/000", style.RGB(0xff, 0x80, 0x00), true},
-		{"rgba:1010/2020/3030/ffff", style.RGB(0x10, 0x20, 0x30), true},
-		{"#f6f8fa", style.RGB(0xf6, 0xf8, 0xfa), true},
-		{"#fff", style.RGB(255, 255, 255), true},
-		{"#1a1a1b1b2626", style.RGB(0x1a, 0x1b, 0x26), true},
-		{"", style.NoColor, false},
-		{"rgb:1234/5678", style.NoColor, false},
-		{"rgb:zzzz/0000/0000", style.NoColor, false},
-		{"not-a-color", style.NoColor, false},
-	}
-
-	for _, tc := range cases {
-		got, ok := ParseOSC11Color(tc.spec)
-		if ok != tc.ok {
-			t.Errorf("ParseOSC11Color(%q) ok=%v, want %v", tc.spec, ok, tc.ok)
-			continue
-		}
-		if ok && got != tc.want {
-			t.Errorf("ParseOSC11Color(%q) = %+v, want %+v", tc.spec, got, tc.want)
-		}
-	}
-}
-
 func TestInputParserTerminalResponses(t *testing.T) {
 	stream := strings.Join([]string{
 		"\x1b[?2026;2$y",                   // DECRPM sync output supported (reset)
@@ -144,46 +110,6 @@ func TestInputParserTwoByteAltDisambiguation(t *testing.T) {
 	}
 }
 
-func TestProbeSequenceSafety(t *testing.T) {
-	// Dumb terminal must not receive any escape sequences.
-	if seq := ProbeSequence(Capabilities{MouseSGR: false}); seq != "" {
-		t.Fatalf("expected empty probe sequence for dumb terminal, got %q", seq)
-	}
-
-	// Legacy terminal (Apple_Terminal / linux console: MouseSGR=true, OSC8=false) omits DCS/APC.
-	legacySeq := ProbeSequence(Capabilities{MouseSGR: true, OSC8: false})
-	if strings.Contains(legacySeq, SeqQueryKittyGraphics) || strings.Contains(legacySeq, SeqQueryXTVersion) {
-		t.Fatalf("legacy probe should omit APC/DCS, got %q", legacySeq)
-	}
-	if !strings.HasSuffix(legacySeq, SeqQueryDA1) {
-		t.Fatalf("probe must end with DA1 fence, got %q", legacySeq)
-	}
-
-	// tmux omits Kitty Graphics APC (avoids un-wrapped passthrough) but keeps XTVERSION + DA1.
-	tmuxSeq := ProbeSequence(Capabilities{MouseSGR: true, OSC8: true, InTmux: true})
-	if strings.Contains(tmuxSeq, SeqQueryKittyGraphics) {
-		t.Fatalf("tmux probe should omit APC KittyGraphics")
-	}
-	if !strings.Contains(tmuxSeq, SeqQueryXTVersion) || !strings.HasSuffix(tmuxSeq, SeqQueryDA1) {
-		t.Fatalf("tmux probe missing XTVERSION or DA1 fence: %q", tmuxSeq)
-	}
-
-	// Modern terminal gets full suite ending with DA1.
-	modernSeq := ProbeSequence(Capabilities{MouseSGR: true, OSC8: true})
-	for _, want := range []string{
-		SeqQuerySyncOutput, SeqQueryColorSchemeNotify, SeqQueryColorScheme,
-		SeqQueryOSC11Background, SeqQueryKittyKeyboard, SeqQueryCellSize,
-		SeqQueryXTVersion, SeqQueryKittyGraphics, SeqQueryDA1,
-	} {
-		if !strings.Contains(modernSeq, want) {
-			t.Errorf("modern probe missing %q", want)
-		}
-	}
-	if !strings.HasSuffix(modernSeq, SeqQueryDA1) {
-		t.Fatalf("modern probe must terminate with DA1")
-	}
-}
-
 func TestProbeStateResolutionAndNegativeEvidence(t *testing.T) {
 	// Case 1: SSH session where env vars only knew ANSI256 and guessed KittyKeyboard=false,
 	// but active probing discovers full Ghostty capabilities.
@@ -258,25 +184,61 @@ func TestProbeStateResolutionAndNegativeEvidence(t *testing.T) {
 	}
 }
 
-func TestDetectColorFGBGDark(t *testing.T) {
-	cases := []struct {
-		in   string
-		dark bool
-		ok   bool
-	}{
-		{"15;0", true, true},
-		{"0;15", false, true},
-		{"15;default;0", true, true},
-		{"0;7", false, true},
-		{"7;8", true, true},
-		{"", false, false},
-		{"15", false, false},
-		{"foo;bar", false, false},
+func envOf(kv ...string) func(string) string {
+	m := map[string]string{}
+	for i := 0; i+1 < len(kv); i += 2 {
+		m[kv[i]] = kv[i+1]
 	}
-	for _, tc := range cases {
-		d, ok := detectColorFGBGDark(tc.in)
-		if ok != tc.ok || (ok && d != tc.dark) {
-			t.Errorf("detectColorFGBGDark(%q) = (%v, %v), want (%v, %v)", tc.in, d, ok, tc.dark, tc.ok)
+	return func(k string) string { return m[k] }
+}
+
+// A terminal that answers the probe cannot switch a pinned protocol back on, or off: a session
+// recorded through VHS answers DA1 with Sixel, and the recording shows none of the images.
+func TestGraphicsOverrideSurvivesProbing(t *testing.T) {
+	t.Run("off stays off", func(t *testing.T) {
+		base := DetectCapabilitiesFromEnv(envOf("TERM", "xterm-kitty", "MATRIX_GRAPHICS", "off"))
+		if seq := ProbeSequence(base); strings.Contains(seq, SeqQueryKittyGraphics) {
+			t.Fatalf("the Kitty graphics query is sent although the protocol is pinned off: %q", seq)
 		}
-	}
+		ps := NewProbeState(base)
+		ps.ApplyEvent(KittyGraphicsEvent{ID: 31, OK: true})
+		ps.ApplyEvent(DA1Event{DeviceClass: 62, Params: []int{4, 22}})
+		caps := ps.Finalize()
+		if caps.KittyGraphics || caps.Sixel || !caps.GraphicsPinned {
+			t.Fatalf("after probing: kitty=%v sixel=%v pinned=%v, want false false true",
+				caps.KittyGraphics, caps.Sixel, caps.GraphicsPinned)
+		}
+		if !caps.Probed {
+			t.Fatal("the probe replies were not recorded")
+		}
+	})
+
+	t.Run("kitty stays on without a reply", func(t *testing.T) {
+		base := DetectCapabilitiesFromEnv(envOf("TERM", "xterm-256color", "MATRIX_GRAPHICS", "kitty"))
+		ps := NewProbeState(base)
+		ps.ApplyEvent(DA1Event{DeviceClass: 62, Params: []int{22}})
+		if caps := ps.Finalize(); !caps.KittyGraphics || caps.Sixel {
+			t.Fatalf("after probing: kitty=%v sixel=%v, want true false", caps.KittyGraphics, caps.Sixel)
+		}
+	})
+
+	t.Run("sixel stays on without the DA1 attribute", func(t *testing.T) {
+		base := DetectCapabilitiesFromEnv(envOf("TERM", "xterm-256color", "MATRIX_GRAPHICS", "sixel"))
+		ps := NewProbeState(base)
+		ps.ApplyEvent(DA1Event{DeviceClass: 62, Params: []int{22}})
+		if caps := ps.Finalize(); !caps.Sixel || caps.KittyGraphics {
+			t.Fatalf("after probing: kitty=%v sixel=%v, want false true", caps.KittyGraphics, caps.Sixel)
+		}
+	})
+
+	t.Run("unpinned still follows the terminal", func(t *testing.T) {
+		base := DetectCapabilitiesFromEnv(envOf("TERM", "xterm-256color"))
+		ps := NewProbeState(base)
+		ps.ApplyEvent(KittyGraphicsEvent{ID: 31, OK: true})
+		ps.ApplyEvent(DA1Event{DeviceClass: 62, Params: []int{4}})
+		if caps := ps.Finalize(); !caps.KittyGraphics || !caps.Sixel || caps.GraphicsPinned {
+			t.Fatalf("after probing: kitty=%v sixel=%v pinned=%v, want true true false",
+				caps.KittyGraphics, caps.Sixel, caps.GraphicsPinned)
+		}
+	})
 }

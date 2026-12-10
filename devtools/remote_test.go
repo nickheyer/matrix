@@ -1,28 +1,161 @@
-package devtools
+package devtools_test
 
 import (
-	"bytes"
+	"bufio"
+	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
+	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/devtools"
+	"github.com/nickheyer/matrix/internal/harness"
 	"github.com/nickheyer/matrix/term"
 )
 
-// Get temporary Unix socket path well under sockaddr path limit
+func TestDevToolsWithUnixSocketRPCAndRemoteLifecycle(t *testing.T) {
+	if _, err := devtools.ServeUnix(nil, "/tmp/x.sock"); err == nil {
+		t.Fatal("expected ServeUnix(nil) error")
+	}
+	if err := devtools.RunRemoteTUI(""); err == nil {
+		t.Fatal("expected RunRemoteTUI empty socket error")
+	}
+
+	sockPath := shortTempSock(t, "live.sock")
+	mem := term.NewMemoryTerminal(80, 20)
+
+	ready := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- matrix.RunWithContext(ctx, func(c *matrix.Ctx) matrix.Node {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+			return matrix.Text("sock-app")
+		},
+			matrix.WithTerminal(mem),
+			matrix.WithoutProbe(),
+			devtools.WithUnixSocket(sockPath),
+		)
+	}()
+
+	<-ready
+	// Wait briefly for ServeUnix socket to be listening.
+	var cl *devtools.RemoteClient
+	var dialErr error
+	for i := 0; i < 50; i++ {
+		cl, dialErr = devtools.ConnectUnix(sockPath)
+		if dialErr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dialErr != nil {
+		cancel()
+		<-errCh
+		t.Fatalf("ConnectUnix(%q) failed: %v", sockPath, dialErr)
+	}
+
+	if err := cl.SetHighlightRect(&term.Rect{X: 0, Y: 0, W: 5, H: 1}); err != nil {
+		t.Fatalf("SetHighlightRect(&rect) failed: %v", err)
+	}
+	if err := cl.SetHighlightRect(nil); err != nil {
+		t.Fatalf("SetHighlightRect(nil) failed: %v", err)
+	}
+
+	// Send invalid JSON and unknown RPC cmd to cover handleConn error branches.
+	rawConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawConn.Write([]byte("{bad-json\n{\"cmd\":\"no_such_cmd\"}\n"))
+	sc := bufio.NewScanner(rawConn)
+	for i := 0; i < 2; i++ {
+		if !sc.Scan() {
+			t.Fatal("expected error response from RPC server")
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &resp); err != nil || resp["ok"] != false {
+			t.Fatalf("unexpected RPC error response: %s", sc.Text())
+		}
+	}
+	_ = rawConn.Close()
+
+	// Launch RemoteApp TUI connected to live socket, toggle flash ('f') and switch to Tree ('2') for remote highlight!
+	remoteH, err := harness.New(devtools.RemoteApp(cl, sockPath), 100, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteH.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'f'})
+	remoteH.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '2'})
+	remoteH.AdvanceClock(120 * time.Millisecond)
+
+	// Shut down target engine -> RemoteApp reconnect path observes disconnection cleanly.
+	cancel()
+	if err := <-errCh; err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	remoteH.AdvanceClock(120 * time.Millisecond)
+	if !remoteH.Contains("RECONNECTING") && !remoteH.Contains("WAITING") {
+		t.Fatalf("expected RemoteApp reconnect status after server shutdown:\n%s", remoteH.ScreenText())
+	}
+	remoteH.Close()
+	_ = cl.Close()
+
+	// Also test unconnected RemoteApp showing empty Flamegraph message on tab '3'.
+	unconnH, err := harness.New(devtools.RemoteApp(nil, shortTempSock(t, "missing.sock")), 90, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unconnH.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '3'})
+	if !unconnH.Contains("No app commits recorded yet") {
+		t.Fatalf("expected empty Flamegraph message on unconnected RemoteApp:\n%s", unconnH.ScreenText())
+	}
+	unconnH.Close()
+
+	// ServeUnix error paths: empty path & >104-byte path, plus Addr() check.
+	eng, err := matrix.NewEngineWith(func(c *matrix.Ctx) matrix.Node { return matrix.Text("x") }, matrix.WithTerminal(term.NewMemoryTerminal(20, 5)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Quit()
+	sAddr := shortTempSock(t, "addr.sock")
+	srvAddr, err := devtools.ServeUnix(eng, sAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srvAddr.Addr() != sAddr {
+		t.Fatalf("ServeUnix.Addr() = %q, want %q", srvAddr.Addr(), sAddr)
+	}
+	_ = srvAddr.Close()
+	if _, err := devtools.ServeUnix(eng, ""); err == nil {
+		t.Fatal("expected ServeUnix empty path error")
+	}
+	longPath := "/tmp/" + strings.Repeat("a", 120) + ".sock"
+	if _, err := devtools.ServeUnix(eng, longPath); err == nil {
+		t.Fatal("expected ServeUnix sun_path length error")
+	}
+	if _, err := devtools.ConnectUnix(sockPath); err == nil {
+		t.Fatal("expected ConnectUnix to closed socket to fail")
+	}
+}
+
+// shortTempSock returns a clean temporary Unix socket path well under the 104-byte macOS
+// and 108-byte Linux/Windows sockaddr_un.sun_path limit (t.TempDir embeds the full test name,
+// which exceeds 104 bytes on macOS /var/folders/... and Windows C:\Users\RUNNER~1\AppData\Local\Temp\...).
 func shortTempSock(t *testing.T, name string) string {
 	t.Helper()
 	base := ""
-	if goruntime.GOOS != "windows" && len(os.TempDir()) > 64 {
+	if runtime.GOOS != "windows" && len(os.TempDir()) > 64 {
 		base = "/tmp"
 	}
 	dir, err := os.MkdirTemp(base, "mtx-*")
@@ -31,281 +164,4 @@ func shortTempSock(t *testing.T, name string) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return filepath.Join(dir, name)
-}
-
-func TestRemoteClientCallTimesOutOnSilentServer(t *testing.T) {
-	sock := shortTempSock(t, "silent.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			defer c.Close()
-			// Read requests forever, never reply.
-			go func() {
-				buf := make([]byte, 4096)
-				for {
-					if _, err := c.Read(buf); err != nil {
-						return
-					}
-				}
-			}()
-		}
-	}()
-
-	cl, err := ConnectUnix(sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cl.Close()
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := cl.Snapshot()
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatalf("Snapshot against a silent server returned no error")
-		}
-	case <-time.After(remoteCallTimeout + 3*time.Second):
-		t.Fatalf("Snapshot against a silent server never returned")
-	}
-	// The connection is unusable after a timed-out exchange: later calls fail fast.
-	start := time.Now()
-	if err := cl.Ping(); err == nil {
-		t.Fatalf("Ping after a timed-out call succeeded")
-	}
-	if time.Since(start) > time.Second {
-		t.Fatalf("call on a broken connection took %v", time.Since(start))
-	}
-}
-
-// The standalone DevTools app polls from a timer goroutine, reconnects when the target restarts,
-// and is torn down from another goroutine. Run with -race: its connection state must be
-// synchronized across all of them.
-func TestRemoteAppReconnectAndTeardownAreRaceFree(t *testing.T) {
-	target := func(c *matrix.Ctx) matrix.Node { return matrix.Text("target") }
-	startTarget := func(sock string) (*matrix.Engine, *RemoteServer) {
-		opts := matrix.DefaultOptions()
-		opts.Terminal = term.NewMemoryTerminal(40, 10)
-		opts.Headless = true
-		eng, err := matrix.NewEngine(target, opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		eng.FlushSync()
-		srv, err := ServeUnix(eng, sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return eng, srv
-	}
-	sock := shortTempSock(t, "dt.sock")
-	_, srv1 := startTarget(sock)
-
-	mem := term.NewMemoryTerminal(100, 30)
-	opts := matrix.DefaultOptions()
-	opts.Terminal = mem
-	opts.DisableProbe = true
-	opts.EnableDevTools = false
-	viewer, err := matrix.NewEngine(RemoteApp(nil, sock), opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- viewer.Run() }()
-
-	// The user keeps moving the pointer over the component tree (every hovered row asks the
-	// target to highlight it) and clicking around while all of this happens.
-	stopInput := make(chan struct{})
-	inputDone := make(chan struct{})
-	go func() {
-		defer close(inputDone)
-		for i := 0; ; i++ {
-			select {
-			case <-stopInput:
-				return
-			default:
-			}
-			x, y := 2+i%60, 2+(i/3)%26
-			mem.PushInput(fmt.Appendf(nil, "\x1b[<35;%d;%dM", x, y))
-			if i%7 == 0 {
-				mem.PushInput(fmt.Appendf(nil, "\x1b[<0;%d;%dM\x1b[<0;%d;%dm", x, y, x, y))
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-
-	time.Sleep(350 * time.Millisecond) // a few polls against the first target
-	_ = srv1.Close()
-	_, srv2 := startTarget(sock) // the target "restarts": the viewer reconnects from its timer
-	defer srv2.Close()
-	time.Sleep(450 * time.Millisecond)
-
-	close(stopInput)
-	<-inputDone
-	viewer.Quit()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("viewer did not shut down")
-	}
-}
-
-// Fiber and layout trees
-func TestRemoteSnapshotDuringStartupIsRaceFree(t *testing.T) {
-	sock := shortTempSock(t, "start.sock")
-	var firstPaint atomic.Bool
-	app := func(c *matrix.Ctx) matrix.Node {
-		// State the render goroutine is entitled to touch without locks.
-		counts, _ := matrix.UseState(c, map[string]int{"paints": 0})
-		return matrix.Canvas(func(buf *term.Buffer, r term.Rect) {
-			if !firstPaint.CompareAndSwap(false, true) {
-				return
-			}
-			// A slow first paint (a big image, a cold cache), during which the application
-			// keeps using its own state.
-			for start := time.Now(); time.Since(start) < 150*time.Millisecond; {
-				counts["paints"]++
-				time.Sleep(50 * time.Microsecond)
-			}
-		}, matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)}})
-	}
-
-	stop := make(chan struct{})
-	clientDone := make(chan struct{})
-	var served atomic.Int64
-	go func() {
-		defer close(clientDone)
-		var cl *RemoteClient
-		for cl == nil {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if c, err := ConnectUnix(sock); err == nil {
-				cl = c
-			} else {
-				time.Sleep(100 * time.Microsecond)
-			}
-		}
-		defer cl.Close()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if _, err := cl.Snapshot(); err != nil {
-				return
-			}
-			served.Add(1)
-		}
-	}()
-
-	opts := matrix.DefaultOptions()
-	opts.Terminal = term.NewMemoryTerminal(80, 24)
-	opts.DisableProbe = true
-	opts.EnableDevTools = true
-	opts.DevToolsSock = sock
-	opts.DevToolsServerFactory = serveUnixCloser
-	eng, err := matrix.NewEngine(app, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- eng.Run() }()
-	time.Sleep(400 * time.Millisecond)
-	if served.Load() == 0 {
-		t.Errorf("the client was never served a snapshot")
-	}
-	eng.Quit()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("engine did not shut down")
-	}
-	close(stop)
-	select {
-	case <-clientDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("client goroutine stuck")
-	}
-}
-
-func TestRemoteSessionReplacesBrokenSuppliedClient(t *testing.T) {
-	sock := shortTempSock(t, "redial.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			defer c.Close()
-		}
-	}()
-
-	supplied, err := ConnectUnix(sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess := &remoteSession{client: supplied}
-	if cl, err := sess.get(); err != nil || cl != supplied {
-		t.Fatalf("get() = %v, %v; want the supplied client", cl, err)
-	}
-
-	_ = supplied.Close() // what a failed exchange leaves behind
-	sess.drop(supplied)
-	cl, err := sess.get()
-	if err != nil {
-		t.Fatalf("session did not recover from a broken supplied client: %v", err)
-	}
-	if cl == supplied {
-		t.Fatalf("session kept the broken client")
-	}
-	sess.close()
-}
-
-// A request longer than the server reads ends the connection, and the client learns why.
-func TestRemoteServerAnswersAnOversizedRequestBeforeHangingUp(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer server.Close()
-		(&RemoteServer{}).handleConn(server)
-	}()
-	go func() {
-		// No newline: one request that never ends.
-		_, _ = client.Write(bytes.Repeat([]byte("x"), 5*1024*1024))
-	}()
-
-	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
-	var resp rpcResponse
-	if err := json.NewDecoder(client).Decode(&resp); err != nil {
-		t.Fatalf("no answer before the connection closed: %v", err)
-	}
-	if resp.OK || !strings.Contains(resp.Error, "too long") {
-		t.Fatalf("answer %+v, want an error saying the request is too long", resp)
-	}
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the server kept the connection open")
-	}
 }

@@ -5,8 +5,9 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix/internal/harness"
 	"github.com/nickheyer/matrix/style"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/ui"
 )
 
@@ -39,7 +40,7 @@ func TestSplitPaneDividerFollowsThePointer(t *testing.T) {
 					}),
 				)
 			}
-			h, err := matrixtest.New(app, 120, 44)
+			h, err := harness.New(app, 120, 44)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,5 +82,42 @@ func TestSplitPaneDividerFollowsThePointer(t *testing.T) {
 				t.Fatalf("divider did not land under the pointer for %d positions (pointer->divider): %v", len(bad), bad)
 			}
 		})
+	}
+}
+
+// Only the left button drags a SplitPane's divider.
+func TestSplitPaneDividerIgnoresNonLeftButtons(t *testing.T) {
+	h, err := harness.New(func(c *matrix.Ctx) matrix.Node {
+		return ui.SplitPane(ui.SplitPaneProps{
+			Direction: style.Row,
+			Style:     style.Style{Width: style.Cells(80), Height: style.Cells(20)},
+			First:     matrix.Text("first"), Second: matrix.Text("second"),
+		})
+	}, 80, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	divX := func() int { return h.FindByTestID("split-divider").Rect.X }
+	start := divX()
+	if start < 10 || start > 60 {
+		t.Fatalf("test setup: divider at x=%d", start)
+	}
+	eng := h.Engine()
+	for _, btn := range []term.MouseButton{term.MouseRight, term.MouseMiddle} {
+		eng.InjectEvent(term.MouseEvent{X: start, Y: 5, Button: btn, Action: term.MousePress})
+		h.Flush()
+		eng.InjectEvent(term.MouseEvent{X: start + 15, Y: 5, Button: btn, Action: term.MouseDrag})
+		h.Flush()
+		eng.InjectEvent(term.MouseEvent{X: start + 15, Y: 5, Button: btn, Action: term.MouseRelease})
+		h.Flush()
+		if got := divX(); got != start {
+			t.Fatalf("dragging with button %v moved the divider from x=%d to x=%d", btn, start, got)
+		}
+	}
+	h.Drag(start, 5, start+15, 5)
+	h.Flush()
+	if got := divX(); got != start+15 {
+		t.Fatalf("dragging with the left button moved the divider to x=%d, want %d", got, start+15)
 	}
 }

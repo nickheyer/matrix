@@ -5,13 +5,13 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/internal/harness"
 )
 
 func TestVDOMExampleHydrates1MRows(t *testing.T) {
-	var h *matrixtest.Harness
+	var h *harness.Harness
 	var err error
-	h, err = matrixtest.New(func(c *matrix.Ctx) matrix.Node {
+	h, err = harness.New(func(c *matrix.Ctx) matrix.Node {
 		return matrix.FC(DomApp, (*matrix.Engine)(nil))
 	}, 120, 35)
 	if err != nil {

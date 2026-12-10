@@ -1,4 +1,4 @@
-// Package matrix3d renders triangle meshes in Matrix terminal applications.
+// Package render3d renders triangle meshes in Matrix terminal applications.
 //
 // A [Mesh] is an indexed triangle mesh. [Decode] and [LoadFile] read Wavefront OBJ (with MTL
 // material colors), STL, PLY, OFF and glTF 2.0 files into one under resource [Limits], and

@@ -385,7 +385,6 @@ func (b *Buffer) DrawBorder(r Rect, kind style.BorderKind, sides style.BorderSid
 	}
 }
 
-
 // DrawImage renders img into rect using mode, resolving GraphicsAuto (and unsupported
 // native protocols) against b.Caps with automatic HalfBlock fallback.
 func (b *Buffer) DrawImage(rect Rect, img *PixelBuffer, mode GraphicsMode) {

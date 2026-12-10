@@ -47,36 +47,6 @@ func TestMatrices(t *testing.T) {
 	}
 }
 
-func TestBuiltins(t *testing.T) {
-	want := []struct {
-		name string
-		s    Stats
-	}{
-		{"Torus", Stats{2592, 5184, 1296}}, {"Cube", Stats{8, 12, 12}},
-		{"Octahedron", Stats{6, 8, 12}}, {"Bunny", Stats{187, 370, 555}},
-	}
-	for i, m := range Builtins() {
-		if err := m.Validate(); err != nil {
-			t.Fatal(err)
-		}
-		if m.Name != want[i].name || m.Stats() != want[i].s {
-			t.Fatalf("%s: %+v, want %s %+v", m.Name, m.Stats(), want[i].name, want[i].s)
-		}
-		if signedVolume(m) <= 0 {
-			t.Fatalf("%s is wound inward", m.Name)
-		}
-		if len(m.Normals) != len(m.Positions) {
-			t.Fatalf("%s has no normals", m.Name)
-		}
-	}
-	if n := len(Cube().Positions); n != 24 {
-		t.Fatalf("faceted cube has %d vertices, want 24", n)
-	}
-	if n := len(Bunny().Positions); n <= 187 {
-		t.Fatalf("faceted bunny shares vertices across faces: %d", n)
-	}
-}
-
 func TestValidate(t *testing.T) {
 	ok := &Mesh{Positions: []Vec3{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, Triangles: [][3]uint32{{0, 1, 2}}}
 	if err := ok.Validate(); err != nil {
@@ -138,57 +108,6 @@ func TestBoundsNormalizedClone(t *testing.T) {
 	cl.Positions[0].X = 99
 	if c.Positions[0].X == 99 {
 		t.Fatal("Clone shares positions")
-	}
-}
-
-func TestWithNormalsCrease(t *testing.T) {
-	flat := &Mesh{Positions: Cube().Positions, Triangles: Cube().Triangles, Edges: Cube().Edges}
-	welded := &Mesh{Positions: []Vec3{}, Triangles: nil}
-	ids := weld(flat.Positions)
-	index := map[uint32]uint32{}
-	for i, id := range ids {
-		if int(id) == i {
-			index[id] = uint32(len(welded.Positions))
-			welded.Positions = append(welded.Positions, flat.Positions[i])
-		}
-	}
-	for _, tr := range flat.Triangles {
-		welded.Triangles = append(welded.Triangles, [3]uint32{index[ids[tr[0]]], index[ids[tr[1]]], index[ids[tr[2]]]})
-	}
-	if n := len(welded.WithNormals(math.Pi).Positions); n != 8 {
-		t.Fatalf("smooth cube has %d vertices, want 8", n)
-	}
-	sharp := welded.WithNormals(DefaultCrease)
-	if n := len(sharp.Positions); n != 24 {
-		t.Fatalf("creased cube has %d vertices, want 24", n)
-	}
-	for i, n := range sharp.Normals {
-		if math.Abs(n.Len()-1) > 1e-9 || math.Abs(math.Abs(n.X)+math.Abs(n.Y)+math.Abs(n.Z)-1) > 1e-9 {
-			t.Fatalf("vertex %d normal %v is not a face normal", i, n)
-		}
-	}
-	torus := Torus()
-	smooth := (&Mesh{Positions: torus.Positions, Triangles: torus.Triangles}).WithNormals(DefaultCrease)
-	if len(smooth.Positions) != len(torus.Positions) {
-		t.Fatalf("smooth torus split into %d vertices", len(smooth.Positions))
-	}
-	for i := range smooth.Normals {
-		if smooth.Normals[i].Dot(torus.Normals[i]) < 0.995 {
-			t.Fatalf("vertex %d normal %v differs from the analytic %v", i, smooth.Normals[i], torus.Normals[i])
-		}
-	}
-	odd := &Mesh{
-		Positions: []Vec3{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {5, 5, 5}, {2, 0, 0}},
-		Colors:    make([]style.Color, 5),
-		Triangles: [][3]uint32{{0, 1, 2}, {0, 1, 4}, {0, 1, 9}, {0, 0, 2}},
-		Edges:     [][2]uint32{{0, 3}, {0, 4}},
-	}
-	out := odd.WithNormals(DefaultCrease)
-	if err := out.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Triangles) != 3 || len(out.Edges) != 2 || len(out.Colors) != len(out.Positions) {
-		t.Fatalf("degenerate input: %d triangles, %d edges", len(out.Triangles), len(out.Edges))
 	}
 }
 

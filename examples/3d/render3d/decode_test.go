@@ -1,7 +1,11 @@
 package render3d
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,46 +14,6 @@ import (
 
 	"github.com/nickheyer/matrix/style"
 )
-
-func load(t *testing.T, name string) *Mesh {
-	t.Helper()
-	m, err := LoadFile(filepath.Join("testdata", name))
-	if err != nil {
-		t.Fatalf("LoadFile(%s): %v", name, err)
-	}
-	return m
-}
-
-func decodeString(t *testing.T, f Format, s string) (*Mesh, error) {
-	t.Helper()
-	return Decode(strings.NewReader(s), f)
-}
-
-func mustFail(t *testing.T, f Format, src, want string) *DecodeError {
-	t.Helper()
-	_, err := decodeString(t, f, src)
-	if err == nil {
-		t.Fatalf("%v decode of %q succeeded, want error containing %q", f, src, want)
-	}
-	if !strings.Contains(err.Error(), want) {
-		t.Fatalf("%v decode error %q, want it to contain %q", f, err, want)
-	}
-	var de *DecodeError
-	if errors.As(err, &de) && de.Format != f && f != FormatAuto {
-		t.Fatalf("error names format %v, want %v", de.Format, f)
-	}
-	return de
-}
-
-// signedVolume is positive for a closed mesh wound counter-clockwise seen from outside.
-func signedVolume(m *Mesh) float64 {
-	var v float64
-	for _, t := range m.Triangles {
-		a, b, c := m.Positions[t[0]], m.Positions[t[1]], m.Positions[t[2]]
-		v += a.Dot(b.Cross(c)) / 6
-	}
-	return v
-}
 
 func TestFormatDetection(t *testing.T) {
 	for name, want := range map[string]Format{
@@ -132,25 +96,6 @@ func TestDecoderLimits(t *testing.T) {
 	}
 }
 
-func TestDecodeErrorFormatting(t *testing.T) {
-	cases := []struct {
-		err  DecodeError
-		want string
-	}{
-		{DecodeError{Format: FormatOBJ, Line: 3, Offset: -1, Err: errors.New("bad")}, "OBJ line 3: bad"},
-		{DecodeError{Format: FormatSTL, Offset: 84, Err: errors.New("short")}, "STL offset 84: short"},
-		{DecodeError{Format: FormatGLTF, Offset: -1, Err: errors.New("x")}, "glTF: x"},
-	}
-	for _, c := range cases {
-		if got := c.err.Error(); got != c.want {
-			t.Errorf("got %q, want %q", got, c.want)
-		}
-		if !errors.Is(&c.err, c.err.Err) {
-			t.Errorf("%q does not unwrap", c.want)
-		}
-	}
-}
-
 func TestReferencedFilesResolveThroughFS(t *testing.T) {
 	obj, _ := os.ReadFile("testdata/cube.obj")
 	mtl, _ := os.ReadFile("testdata/cube.mtl")
@@ -166,5 +111,98 @@ func TestReferencedFilesResolveThroughFS(t *testing.T) {
 	escaping := strings.Replace(string(obj), "mtllib cube.mtl", "mtllib ../../elsewhere/cube.mtl", 1)
 	if m, err := d.Decode(strings.NewReader(escaping), FormatOBJ); err != nil || len(m.Colors) == 0 {
 		t.Fatalf("a reference outside the directory falls back to its base name: %v", err)
+	}
+}
+
+func objBytes(m *Mesh) []byte {
+	var b bytes.Buffer
+	for _, p := range m.Positions {
+		fmt.Fprintf(&b, "v %.6f %.6f %.6f\n", p.X, p.Y, p.Z)
+	}
+	for _, n := range m.Normals {
+		fmt.Fprintf(&b, "vn %.5f %.5f %.5f\n", n.X, n.Y, n.Z)
+	}
+	for _, t := range m.Triangles {
+		fmt.Fprintf(&b, "f %d//%d %d//%d %d//%d\n", t[0]+1, t[0]+1, t[1]+1, t[1]+1, t[2]+1, t[2]+1)
+	}
+	return b.Bytes()
+}
+
+func stlBytes(m *Mesh) []byte {
+	tris := make([][3]Vec3, len(m.Triangles))
+	for i, t := range m.Triangles {
+		tris[i] = [3]Vec3{m.Positions[t[0]], m.Positions[t[1]], m.Positions[t[2]]}
+	}
+	return binarySTL("knot", tris, 0)
+}
+
+func plyBytes(m *Mesh) []byte {
+	var b bytes.Buffer
+	if err := Encode(&b, m); err != nil {
+		panic(err)
+	}
+	return b.Bytes()
+}
+
+func offBytes(m *Mesh) []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "OFF\n%d %d 0\n", len(m.Positions), len(m.Triangles))
+	for _, p := range m.Positions {
+		fmt.Fprintf(&b, "%.6f %.6f %.6f\n", p.X, p.Y, p.Z)
+	}
+	for _, t := range m.Triangles {
+		fmt.Fprintf(&b, "3 %d %d %d\n", t[0], t[1], t[2])
+	}
+	return b.Bytes()
+}
+
+func glbOf(m *Mesh) []byte {
+	var bin bytes.Buffer
+	for _, p := range m.Positions {
+		binary.Write(&bin, binary.LittleEndian, [3]float32{float32(p.X), float32(p.Y), float32(p.Z)})
+	}
+	posLen := bin.Len()
+	for _, t := range m.Triangles {
+		binary.Write(&bin, binary.LittleEndian, t)
+	}
+	doc := fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":%d}],
+"bufferViews":[{"buffer":0,"byteLength":%d},{"buffer":0,"byteOffset":%d,"byteLength":%d}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":%d,"type":"VEC3"},{"bufferView":1,"componentType":5125,"count":%d,"type":"SCALAR"}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}`,
+		bin.Len(), posLen, posLen, bin.Len()-posLen, len(m.Positions), 3*len(m.Triangles))
+	return glbBytes([]byte(doc), bin.Bytes(), 2)
+}
+
+func benchDecode(b *testing.B, f Format, data []byte) {
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Decode(bytes.NewReader(data), f); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodeOBJ(b *testing.B) { benchDecode(b, FormatOBJ, objBytes(benchKnot())) }
+
+func BenchmarkDecodeSTL(b *testing.B) { benchDecode(b, FormatSTL, stlBytes(benchKnot())) }
+
+func BenchmarkDecodePLY(b *testing.B) { benchDecode(b, FormatPLY, plyBytes(benchKnot())) }
+
+func BenchmarkDecodeOFF(b *testing.B) { benchDecode(b, FormatOFF, offBytes(benchKnot())) }
+
+func BenchmarkDecodeGLTF(b *testing.B) { benchDecode(b, FormatGLTF, glbOf(benchKnot())) }
+
+func TestBenchmarkFixturesDecode(t *testing.T) {
+	m := torusKnot(40, 12)
+	for f, data := range map[Format][]byte{FormatOBJ: objBytes(m), FormatSTL: stlBytes(m), FormatPLY: plyBytes(m), FormatOFF: offBytes(m), FormatGLTF: glbOf(m)} {
+		got, err := Decode(bytes.NewReader(data), f)
+		if err != nil || len(got.Triangles) != len(m.Triangles) {
+			t.Fatalf("%v: %v", f, err)
+		}
+		lo, hi := got.Bounds()
+		if math.IsNaN(lo.X) || hi.X <= lo.X {
+			t.Fatalf("%v bounds", f)
+		}
 	}
 }

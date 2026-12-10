@@ -10,5 +10,7 @@
 //   - ui/editor: piece-table CodeEditor with soft wrapping, search, and pluggable highlighting
 //   - keymap: declarative key bindings, chords, sequences, and help modal
 //   - devtools: live F12 / remote Unix-socket Fiber & performance inspector
-//   - matrixtest: deterministic in-memory test harness, Kitty/Sixel simulator, and golden snapshots
+//   - neo: morphonic OKLCH design system with directional lighting and 30+ components
+//   - dock: IDE-style tiling splits, tabs, and floating windows
+//   - router: declarative nested routing with params, guards, and history
 package matrix

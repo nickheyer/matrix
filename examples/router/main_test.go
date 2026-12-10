@@ -3,12 +3,12 @@ package main
 import (
 	"testing"
 
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/internal/harness"
 	"github.com/nickheyer/matrix/term"
 )
 
 func TestRouterExampleRoutesAndGuard(t *testing.T) {
-	h, err := matrixtest.New(App, 100, 30)
+	h, err := harness.New(App, 100, 30)
 	if err != nil {
 		t.Fatal(err)
 	}

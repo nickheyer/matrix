@@ -1,3 +1,5 @@
+// Command vdom mutates 1,000,000 live rows, filtering and sorting them off the UI thread, with the
+// Fiber DevTools attached.
 package main
 
 import (
@@ -378,28 +380,23 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 
 	slowCount := len(metrics.SlowRenders)
 
-	header := matrix.Row(
-		matrix.HostProps{
-			Style: style.Style{
-				Height:         style.Cells(1),
-				BG:             th.SurfaceElevated,
-				Padding:        style.PadXY(1, 0),
-				JustifyContent: style.JustifySpaceBetween,
-				NoShrink:       true,
-			},
+	header := ui.Toolbar(ui.ToolbarProps{
+		Left: []matrix.Node{
+			matrix.Text("◆ MATRIX VDOM", style.Style{
+				GradientFrom: th.GradientStart,
+				GradientTo:   th.GradientEnd,
+				Attrs:        style.AttrBold,
+				TextWrap:     style.WrapNone,
+				NoShrink:     true,
+			}),
 		},
-		matrix.Text("◆ MATRIX VDOM", style.Style{
-			GradientFrom: th.GradientStart,
-			GradientTo:   th.GradientEnd,
-			Attrs:        style.AttrBold,
-			TextWrap:     style.WrapNone,
-			NoShrink:     true,
-		}),
-		matrix.Text(
-			fmt.Sprintf("P50 %s • P99 %s", fmtMicros(metrics.P50FrameTime), fmtMicros(metrics.P99FrameTime)),
-			style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true},
-		),
-	)
+		Right: []matrix.Node{
+			matrix.Text(
+				fmt.Sprintf("P50 %s • P99 %s", fmtMicros(metrics.P50FrameTime), fmtMicros(metrics.P99FrameTime)),
+				style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true},
+			),
+		},
+	})
 
 	telemetryStrip := matrix.Row(
 		matrix.HostProps{
@@ -418,7 +415,7 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 				matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true, Overflow: style.OverflowHidden}},
 				telPill(th, "P50", fmtMicros(metrics.P50FrameTime), th.Success),
 				telPill(th, "P99", fmtMicros(metrics.P99FrameTime), th.Accent),
-				telPill(th, "DIFF", fmt.Sprintf("%.1f%% %s", diffPct, fmtByteSize(lf.BytesWritten)), th.Info),
+				telPill(th, "DIFF", fmt.Sprintf("%.1f%% %s", diffPct, ui.FormatBytes(int64(lf.BytesWritten))), th.Info),
 				telPill(th, "CACHE", fmt.Sprintf("%.0f%%", cachePct), th.Secondary),
 				telPill(th, "MUTS", fmtCompactU64(totalMuts), th.Warning),
 			),
@@ -476,10 +473,12 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 				Overflow: style.OverflowHidden,
 			},
 		},
-		sliderControl(sliderProps{
+		ui.Slider(ui.SliderProps{
 			Label:        "Mutation Rate",
 			Value:        rateNorm,
+			Step:         0.02,
 			ValueLabel:   rateLabel,
+			ValueWidth:   13,
 			GradientFrom: th.Success,
 			GradientTo:   th.Warning,
 			FocusID:      "dom-rate-slider",
@@ -490,23 +489,27 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 				setAutoRate(false)
 				setRateNorm(norm)
 			},
-			ChipLabel:  "Auto",
-			ChipActive: autoRate,
-			ChipTestID: "mutation-rate-auto",
-			OnChipClick: func() {
-				next := !autoRate
-				if next {
-					t := clamp01((rateNorm - rateSweepMin) / (rateSweepMax - rateSweepMin))
-					ratePhaseRef.Current = math.Acos(1 - 2*t)
-				}
-				autoRateRef.Current = next
-				setAutoRate(next)
-			},
+			Extra: ui.Chip(ui.ChipProps{
+				Label:  "Auto",
+				Active: autoRate,
+				TestID: "mutation-rate-auto",
+				OnClick: func() {
+					next := !autoRate
+					if next {
+						t := clamp01((rateNorm - rateSweepMin) / (rateSweepMax - rateSweepMin))
+						ratePhaseRef.Current = math.Acos(1 - 2*t)
+					}
+					autoRateRef.Current = next
+					setAutoRate(next)
+				},
+			}),
 		}),
-		sliderControl(sliderProps{
+		ui.Slider(ui.SliderProps{
 			Label:        "Mutate Rows",
 			Value:        rowsNorm,
+			Step:         0.02,
 			ValueLabel:   rowsLabel,
+			ValueWidth:   13,
 			GradientFrom: th.Info,
 			GradientTo:   th.Accent,
 			FocusID:      "dom-rows-slider",
@@ -517,16 +520,19 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 				setRowsManual(true)
 				setManualRows(n)
 			},
-			ChipLabel:  "Vis",
-			ChipActive: !rowsManual,
-			ChipTestID: "mutate-rows-vis",
-			OnChipClick: func() {
-				setRowsManual(false)
-			},
+			Extra: ui.Chip(ui.ChipProps{
+				Label:  "Vis",
+				Active: !rowsManual,
+				TestID: "mutate-rows-vis",
+				OnClick: func() {
+					setRowsManual(false)
+				},
+			}),
 		}),
-		choiceSliderControl(choiceSliderProps{
-			Label: "Target Rows",
-			Options: []choiceOption{
+		ui.Segmented(ui.SegmentedProps{
+			Label:    "Target Rows",
+			ShowDots: true,
+			Options: []ui.SegmentedOption{
 				{Label: "Random", TestID: "target-random"},
 				{Label: "Top", TestID: "target-top"},
 				{Label: "Bottom", TestID: "target-bottom"},
@@ -714,10 +720,9 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 		table,
 	)
 
-	return matrix.Col(
-		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
-		header,
-		matrix.Col(
+	return ui.AppShell(ui.AppShellProps{
+		Header: header,
+		Body: matrix.Col(
 			matrix.HostProps{
 				Style: style.Style{
 					FlexGrow: 1,
@@ -731,10 +736,10 @@ func DomApp(c *matrix.Ctx, eng *matrix.Engine) matrix.Node {
 			searchBar,
 			tableWrap,
 		),
-		ui.StatusBar(ui.StatusBarProps{
+		Footer: ui.StatusBar(ui.StatusBarProps{
 			Hints: km.Hints(7),
 		}),
-	)
+	})
 }
 
 func telPill(th *style.Theme, label, val string, col style.Color) matrix.Node {
@@ -753,19 +758,16 @@ func telPill(th *style.Theme, label, val string, col style.Color) matrix.Node {
 	)
 }
 
+func clamp01(v float64) float64 {
+	return min(1, max(0, v))
+}
+
 func fmtMicros(d time.Duration) string {
 	us := d.Microseconds()
 	if us < 1000 {
 		return fmt.Sprintf("%dµs", us)
 	}
 	return fmt.Sprintf("%.1fms", float64(us)/1000.0)
-}
-
-func fmtByteSize(b int) string {
-	if b >= 1024 {
-		return fmt.Sprintf("%.1fKB", float64(b)/1024.0)
-	}
-	return fmt.Sprintf("%dB", b)
 }
 
 func fmtCompactU64(v uint64) string {

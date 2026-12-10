@@ -3,11 +3,11 @@ package main
 import (
 	"testing"
 
-	"github.com/nickheyer/matrix/matrixtest"
+	"github.com/nickheyer/matrix/internal/harness"
 )
 
 func TestNeoExampleRendersMorphonicUI(t *testing.T) {
-	h, err := matrixtest.New(appRoot, 120, 40)
+	h, err := harness.New(appRoot, 120, 40)
 	if err != nil {
 		t.Fatal(err)
 	}

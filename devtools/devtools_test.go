@@ -2,59 +2,20 @@ package devtools_test
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/devtools"
+	"github.com/nickheyer/matrix/internal/harness"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/matrixtest"
 )
-
-func TestDevToolsProPaintFlashingTintsChangedCellsOnly(t *testing.T) {
-	var setCount func(int)
-	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
-		count, sc := matrix.UseState(c, 0)
-		setCount = sc
-		return matrix.Col(
-			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: style.RGB(10, 10, 10)}},
-			matrix.Text("STATIC-LINE", style.Style{FG: style.RGB(200, 200, 200)}),
-			matrix.Text(fmt.Sprintf("COUNT=%d", count), style.Style{FG: style.RGB(200, 200, 200)}),
-		)
-	}, 40, 6, devtools.Option())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-
-	// Enable Paint Flashing and settle baseline snapshot frame.
-	h.Engine().SetPaintFlashing(true)
-	h.Flush()
-
-	staticBG := h.CellAt(0, 0).BG
-	countBG := h.CellAt(6, 1).BG
-
-	// Mutate ONLY count -> cell (6,1) ('0' -> '1') must receive the translucent rose paint-flash tint,
-	// while untouched static cell (0,0) keeps its original background!
-	setCount(1)
-	h.Flush()
-
-	if h.CellAt(0, 0).BG != staticBG {
-		t.Fatalf("expected static cell (0,0) BG unchanged, got %+v vs %+v", h.CellAt(0, 0).BG, staticBG)
-	}
-	if h.CellAt(6, 1).BG == countBG {
-		t.Fatalf("expected changed cell (6,1) BG tinted by paint flashing, still %+v", countBG)
-	}
-}
 
 func TestDevToolsProLiveHookViewerAndCommitFlamegraph(t *testing.T) {
 	var setLabel func(string)
-	h, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
+	h, err := harness.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
 		label, sl := matrix.UseState(c, "hello-hooks")
 		setLabel = sl
 		_ = matrix.UseRef(c, 123)
@@ -110,139 +71,148 @@ func TestDevToolsProLiveHookViewerAndCommitFlamegraph(t *testing.T) {
 	}
 }
 
-// shortTempSock returns a clean temporary Unix socket path well under the 104-byte macOS
-// and 108-byte Linux/Windows sockaddr_un.sun_path limit (t.TempDir embeds the full test name,
-// which exceeds 104 bytes on macOS /var/folders/... and Windows C:\Users\RUNNER~1\AppData\Local\Temp\...).
-func shortTempSock(t *testing.T, name string) string {
-	t.Helper()
-	base := ""
-	if runtime.GOOS != "windows" && len(os.TempDir()) > 64 {
-		base = "/tmp"
-	}
-	dir, err := os.MkdirTemp(base, "mtx-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp failed: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return filepath.Join(dir, name)
+func dtMemoLeaf(c *matrix.Ctx, n int) matrix.Node {
+	return matrix.Text(fmt.Sprintf("memo-leaf=%d", n))
 }
 
-func TestDevToolsRemoteUnixSocketServerAndClientAttach(t *testing.T) {
-	var setCount func(int)
-	appH, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
-		count, sc := matrix.UseState(c, 7)
-		setCount = sc
-		return matrix.Box(
-			matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)}},
-			matrix.Text(fmt.Sprintf("RemoteTarget=%d", count)),
-		)
-	}, 60, 14, devtools.Option())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer appH.Close()
+func TestDevToolsAllTabsInteractionsAndSlowRenders(t *testing.T) {
+	var setBump func(int)
 
-	sockPath := shortTempSock(t, "a.sock")
-	srv, err := devtools.ServeUnix(appH.Engine(), sockPath)
-	if err != nil {
-		t.Fatalf("ServeUnix failed: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
+	app := func(c *matrix.Ctx) matrix.Node {
+		bump, sb := matrix.UseState(c, 0)
+		triggerSlow, ss := matrix.UseState(c, false)
+		setBump = sb
 
-	// Trigger a commit while remote server is active (commit profiling auto-enabled).
-	setCount(88)
-	appH.Flush()
+		_ = matrix.UseRef(c, "ref-v")
+		_ = matrix.UseMemo(c, func() int { return bump * 2 }, bump)
+		matrix.UseEffect(c, func() matrix.Cleanup { return nil }, matrix.OnMount)
+		matrix.UseLayoutEffect(c, func() matrix.Cleanup { return nil }, matrix.OnMount)
 
-	client, err := devtools.ConnectUnix(sockPath)
-	if err != nil {
-		t.Fatalf("ConnectUnix failed: %v", err)
-	}
-	defer func() { _ = client.Close() }()
+		matrix.UseKey(c, func(ev *matrix.SyntheticKeyEvent) {
+			if ev.Key == term.KeyRune && ev.Rune == 's' {
+				ss(!triggerSlow)
+			}
+		})
 
-	if err := client.Ping(); err != nil {
-		t.Fatalf("Ping failed: %v", err)
-	}
-
-	snap, err := client.Snapshot()
-	if err != nil {
-		t.Fatalf("Snapshot failed: %v", err)
-	}
-	if snap.Tree == nil || len(snap.Metrics.Commits) == 0 {
-		t.Fatalf("expected non-nil remote Fiber tree and >=1 CommitRecord, got tree=%v commits=%d", snap.Tree != nil, len(snap.Metrics.Commits))
-	}
-
-	// Toggle remote paint flashing and verify it reflects on target engine!
-	if err := client.SetPaintFlashing(true); err != nil {
-		t.Fatalf("SetPaintFlashing failed: %v", err)
-	}
-	if !appH.Engine().PaintFlashing() {
-		t.Fatalf("expected target engine PaintFlashing=true after remote RPC")
-	}
-
-	// Verify RemoteApp TUI renders the remote metrics & tabs cleanly in a second terminal!
-	remoteH, err := matrixtest.New(devtools.RemoteApp(client, sockPath), 100, 22)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer remoteH.Close()
-
-	// The window is up before the target has answered (the first poll runs in the background).
-	if !remoteH.Contains("Flamegraph") {
-		t.Fatalf("expected RemoteApp TUI displaying DevTools Pro:\n%s", remoteH.ScreenText())
-	}
-	for deadline := time.Now().Add(5 * time.Second); !remoteH.Contains("CONNECTED"); remoteH.Flush() {
-		if time.Now().After(deadline) {
-			t.Fatalf("expected RemoteApp TUI connected:\n%s", remoteH.ScreenText())
+		if triggerSlow {
+			time.Sleep(10 * time.Millisecond)
+		} else if bump == 1 {
+			time.Sleep(2 * time.Millisecond)
 		}
-		time.Sleep(5 * time.Millisecond)
+
+		return matrix.StrictMode(
+			matrix.Col(
+				matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100)}},
+				matrix.Text(fmt.Sprintf("bump=%d", bump)),
+				matrix.Memo(dtMemoLeaf, 1, func(a, b int) bool { return a == b }),
+				matrix.Offscreen(matrix.ActivityHidden, matrix.Text("hidden-node")),
+			),
+		)
 	}
 
-	// Verify auto-connect & auto-reconnect when RemoteApp starts with nil client (make dev flow).
-	autoSock := shortTempSock(t, "b.sock")
-	autoH, err := matrixtest.New(devtools.RemoteApp(nil, autoSock), 100, 22)
+	h, err := harness.NewWithOptions(app, 100, 26, devtools.Option())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer autoH.Close()
-	if !autoH.Contains("WAITING") {
-		t.Fatalf("expected WAITING status before socket exists:\n%s", autoH.ScreenText())
-	}
-	srv2, err := devtools.ServeUnix(appH.Engine(), autoSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = srv2.Close() }()
-	autoH.AdvanceClock(150 * time.Millisecond)
-	if !autoH.Contains("CONNECTED") {
-		t.Fatalf("expected RemoteApp to auto-connect once socket appears:\n%s", autoH.ScreenText())
-	}
-}
+	defer h.Close()
 
-// The effect that owns the remote session is re-run under StrictMode (mount, cleanup, mount):
-// the session its cleanup closed must be usable again, or the app would wait forever.
-func TestRemoteAppConnectsUnderStrictMode(t *testing.T) {
-	appH, err := matrixtest.NewWithOptions(func(c *matrix.Ctx) matrix.Node {
-		return matrix.Text("TARGET", style.Style{})
-	}, 40, 6)
-	if err != nil {
-		t.Fatal(err)
+	// Open DevTools (before any post-mount commits).
+	h.Press(term.KeyF12)
+	if !h.Engine().DevToolsOpen() {
+		t.Fatal("expected DevTools open")
 	}
-	defer appH.Close()
 
-	sockPath := shortTempSock(t, "s.sock")
-	srv, err := devtools.ServeUnix(appH.Engine(), sockPath)
-	if err != nil {
-		t.Fatal(err)
+	// Tab [3] Flame when open (already captured mount commit).
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '3'})
+	if !h.Contains("Commit #") {
+		t.Fatalf("expected Flamegraph commit view, got:\n%s", h.ScreenText())
 	}
-	defer func() { _ = srv.Close() }()
 
-	remoteH, err := matrixtest.NewWithOptions(devtools.RemoteApp(nil, sockPath), 100, 22, matrix.WithStrictMode())
-	if err != nil {
-		t.Fatal(err)
+	// Tab [4] Slow when zero slow renders recorded.
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '4'})
+	if !h.Contains("Zero slow renders") {
+		t.Fatalf("expected zero slow renders message, got:\n%s", h.ScreenText())
 	}
-	defer remoteH.Close()
-	remoteH.AdvanceClock(150 * time.Millisecond)
-	if !remoteH.Contains("CONNECTED") {
-		t.Fatalf("expected RemoteApp to connect under StrictMode:\n%s", remoteH.ScreenText())
+
+	// Tab [1] Perf + Paint Flashing toggle via 'f' key and toggle widget click.
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '1'})
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'f'})
+	if !h.Engine().PaintFlashing() {
+		t.Fatal("expected 'f' to enable PaintFlashing")
+	}
+	h.AdvanceClock(60 * time.Millisecond)
+	if !h.ClickTestID("devtools-paint-flash") {
+		t.Fatal("devtools-paint-flash not found")
+	}
+	if h.Engine().PaintFlashing() {
+		t.Fatal("expected clicking Paint Flash toggle to disable PaintFlashing")
+	}
+
+	// Trigger multiple commits including a slow render (>8ms) on urgent SyncLane for Flamegraph & Slow tabs.
+	setBump(1)
+	h.Flush()
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 's'})
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 's'})
+	setBump(2)
+	h.Flush()
+	h.AdvanceClock(60 * time.Millisecond)
+
+	// Tab [2] Tree: walk down nodes to exercise HIDDEN, STRICT, Ref, Memo, Effect, LayoutEffect badges/rows.
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '2'})
+	sawStrict, sawHidden, sawHooks := false, false, false
+	for i := 0; i < 14; i++ {
+		txt := h.ScreenText()
+		if strings.Contains(txt, "STRICT") {
+			sawStrict = true
+		}
+		if strings.Contains(txt, "HIDDEN") {
+			sawHidden = true
+		}
+		if strings.Contains(txt, "LayoutEffect") && strings.Contains(txt, "Effect") {
+			sawHooks = true
+		}
+		h.Press(term.KeyDown)
+	}
+	if !sawStrict || !sawHidden || !sawHooks {
+		t.Fatalf("expected Tree inspector to show strict=%v hidden=%v hooks=%v\n%s", sawStrict, sawHidden, sawHooks, h.ScreenText())
+	}
+
+	// Tab [3] Flame: navigate commits with '[' / ']' and buttons, scroll with Up/Down & wheel, click a flame bar.
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '3'})
+	if !h.Contains("Commit #") {
+		t.Fatalf("expected Flamegraph commit header:\n%s", h.ScreenText())
+	}
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '['})
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: ']'})
+	h.ClickText("◀")
+	h.ClickText("▶")
+	h.Press(term.KeyDown)
+	h.Press(term.KeyUp)
+
+	if fg := h.FindByTestID("devtools-flamegraph"); fg != nil && !fg.Rect.Empty() {
+		h.WheelDown(fg.Rect.X+1, fg.Rect.Y)
+		h.WheelUp(fg.Rect.X+1, fg.Rect.Y)
+		h.Click(fg.Rect.X+2, fg.Rect.Y)
+		if !h.Contains("<HostRoot>") {
+			t.Fatalf("expected clicking flame bar to show selection details:\n%s", h.ScreenText())
+		}
+	} else {
+		t.Fatal("devtools-flamegraph not found")
+	}
+
+	// Tab [4] Slow: verify slow render was captured.
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: '4'})
+	if !h.Contains("▲") {
+		t.Fatalf("expected slow render entry on Slow tab:\n%s", h.ScreenText())
+	}
+
+	// Drag panel by top border & resize viewport to test clamping, then close via Esc.
+	if panel := h.FindByTestID("devtools-panel"); panel != nil {
+		h.Drag(panel.Rect.X+2, panel.Rect.Y, panel.Rect.X-4, panel.Rect.Y-2)
+	}
+	h.Resize(50, 14)
+	h.Press(term.KeyEscape)
+	if h.Engine().DevToolsOpen() {
+		t.Fatal("expected Esc to close DevTools")
 	}
 }

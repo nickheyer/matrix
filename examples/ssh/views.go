@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	matrixssh "github.com/nickheyer/matrix/ext/ssh"
 	"github.com/nickheyer/matrix/keymap"
+	matrixssh "github.com/nickheyer/matrix/ssh"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
 	"github.com/nickheyer/matrix/ui"
@@ -25,7 +25,7 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 	app := matrix.UseApp(c)
 	sess := matrixssh.UseSession(c)
 	win := matrix.UseWindowSize(c)
-	snap := matrix.UseSyncExternalStoreWithEqual(c, h.subscribe, h.snapshot, func(a, b *snapshot) bool { return a == b })
+	snap := matrix.UseStore(c, h.store)
 
 	now, setNow := matrix.UseState(c, time.Now())
 	matrix.UseInterval(c, time.Second, func() { setNow(time.Now()) })
@@ -75,57 +75,51 @@ func lobby(c *matrix.Ctx, h *hub) matrix.Node {
 		}
 	}
 
-	// side by side 3:2, stacked on narrow terms
 	top, youShare, onlineShare := matrix.Row, 3, 2
 	if win.W < 72 {
 		top, youShare, onlineShare = matrix.Col, 0, 0
 	}
-	return matrix.Col(
-		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
-		header(th, sess, h, now),
-		top(
-			matrix.HostProps{Style: style.Style{Gap: 1, Padding: style.PadXY(1, 0), NoShrink: true}},
-			youPanel(th, sess, app.Capabilities().ColorProfile, win, now.Sub(since), youShare),
-			onlinePanel(th, sess, snap.peers, now, win.W >= 124, onlineShare),
+	return ui.AppShell(ui.AppShellProps{
+		Header: header(th, sess, h, now),
+		Body: matrix.Col(
+			matrix.HostProps{Style: style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}},
+			top(
+				matrix.HostProps{Style: style.Style{Gap: 1, Padding: style.PadXY(1, 0), NoShrink: true}},
+				youPanel(th, sess, app.Capabilities().ColorProfile, win, now.Sub(since), youShare),
+				onlinePanel(th, sess, snap.peers, now, win.W >= 124, onlineShare),
+			),
+			matrix.FC(feed, feedProps{
+				log:      snap.log,
+				chatting: chatting,
+				draft:    draft,
+				onDraft: func(v string) {
+					if r := []rune(v); len(r) > maxSay {
+						v = string(r[:maxSay])
+					}
+					setDraft(v)
+				},
+				onSend: send,
+			}),
 		),
-		matrix.FC(feed, feedProps{
-			log:      snap.log,
-			chatting: chatting,
-			draft:    draft,
-			onDraft: func(v string) {
-				if r := []rune(v); len(r) > maxSay {
-					v = string(r[:maxSay])
-				}
-				setDraft(v)
-			},
-			onSend: send,
-		}),
-		ui.StatusBar(ui.StatusBarProps{
+		Footer: ui.StatusBar(ui.StatusBarProps{
 			Left:  []matrix.Node{matrix.Text("● live", style.Style{FG: th.Success, NoShrink: true})},
 			Hints: km.Hints(0),
 			Right: []matrix.Node{matrix.Text(th.Name, style.Style{FG: th.TextMuted, NoShrink: true})},
 		}),
-	)
+	})
 }
 
 func header(th *style.Theme, s *matrixssh.Session, h *hub, now time.Time) matrix.Node {
 	stats := fmt.Sprintf("%d online · server up %s", h.srv.ActiveSessions(), ago(now.Sub(h.start)))
-	return matrix.Row(
-		matrix.HostProps{Style: style.Style{
-			Height:         style.Cells(1),
-			BG:             th.SurfaceElevated,
-			Padding:        style.PadXY(1, 0),
-			Gap:            2,
-			JustifyContent: style.JustifySpaceBetween,
-			NoShrink:       true,
-		}},
-		matrix.Row(
-			matrix.HostProps{Style: style.Style{Gap: 2, Overflow: style.OverflowHidden}},
+	return ui.Toolbar(ui.ToolbarProps{
+		Left: []matrix.Node{
 			matrix.Text("◆ matrix-ssh", style.Style{FG: th.Accent, Attrs: style.AttrBold, NoShrink: true, TextWrap: style.WrapNone}),
 			matrix.Text(clip(s.User, 20)+" @ "+s.LocalAddr.String(), style.Style{FG: th.TextSecondary, TextWrap: style.WrapTruncate}),
-		),
-		matrix.Text(stats, style.Style{FG: th.TextMuted, NoShrink: true, TextWrap: style.WrapNone}),
-	)
+		},
+		Right: []matrix.Node{
+			matrix.Text(stats, style.Style{FG: th.TextMuted, NoShrink: true, TextWrap: style.WrapNone}),
+		},
+	})
 }
 
 func panelStyle(share int) style.Style {
@@ -136,7 +130,7 @@ func panelStyle(share int) style.Style {
 	return st
 }
 
-func youPanel(th *style.Theme, s *matrixssh.Session, profile style.ColorProfile, win matrix.Rect, up time.Duration, share int) matrix.Node {
+func youPanel(_ *style.Theme, s *matrixssh.Session, profile style.ColorProfile, win matrix.Rect, up time.Duration, share int) matrix.Node {
 	termName := s.Term
 	if termName == "" {
 		termName = "no pty"
@@ -145,23 +139,21 @@ func youPanel(th *style.Theme, s *matrixssh.Session, profile style.ColorProfile,
 	if len(s.Command) > 0 {
 		mode = "exec " + strings.Join(s.Command, " ")
 	}
-	rows := [][2]string{
-		{"user", s.User},
-		{"from", s.RemoteAddr.String()},
-		{"auth", authLabel(s)},
-		{"term", termName + ", " + colorLabel(profile)},
-		{"size", fmt.Sprintf("%d×%d", win.W, win.H)},
-		{"session", mode + " · " + ago(up)},
-	}
-	kids := make([]matrix.Node, 0, len(rows))
-	for _, r := range rows {
-		kids = append(kids, matrix.Row(
-			matrix.HostProps{Style: style.Style{Height: style.Cells(1)}},
-			matrix.Text(r[0], style.Style{FG: th.TextMuted, Width: style.Cells(9), NoShrink: true}),
-			matrix.Text(r[1], style.Style{FG: th.TextPrimary, FlexGrow: 1, TextWrap: style.WrapTruncate}),
-		).WithKey(r[0]))
-	}
-	return ui.Panel(ui.PanelProps{Title: "You", Style: panelStyle(share)}, kids...)
+	return ui.Panel(
+		ui.PanelProps{Title: "You", Style: panelStyle(share)},
+		ui.KeyValueList(ui.KeyValueListProps{
+			KeyWidth: 9,
+			Gap:      0,
+			Items: []ui.KeyValueItem{
+				{Key: "user", Value: s.User},
+				{Key: "from", Value: s.RemoteAddr.String()},
+				{Key: "auth", Value: authLabel(s)},
+				{Key: "term", Value: termName + ", " + colorLabel(profile)},
+				{Key: "size", Value: fmt.Sprintf("%d×%d", win.W, win.H)},
+				{Key: "session", Value: mode + " · " + ago(up)},
+			},
+		}),
+	)
 }
 
 func onlinePanel(th *style.Theme, me *matrixssh.Session, peers []peer, now time.Time, wide bool, share int) matrix.Node {
@@ -208,39 +200,27 @@ type feedProps struct {
 
 func feed(c *matrix.Ctx, p feedProps) matrix.Node {
 	th := matrix.UseTheme(c)
-	onLayout, box := matrix.UseMeasure(c)
-
-	// newest last, fill the box from the bottom
-	msgW := max(1, box.W-6-(nameW+1))
-	var rows []matrix.Node
-	for i := len(p.log) - 1; i >= 0 && len(rows) < box.H; i-- {
-		e := p.log[i]
-		fg, who := th.TextPrimary, th.Accent
+	entries := make([]ui.LogEntry, len(p.log))
+	for i, e := range p.log {
+		variant := ui.VariantDefault
+		whoFG := th.Accent
 		switch e.kind {
 		case joined:
-			fg = th.Success
+			variant = ui.VariantSuccess
 		case left:
-			fg = th.TextMuted
+			variant = ui.VariantDefault
 		case notice:
-			fg, who = th.Warning, th.Warning
+			variant = ui.VariantWarning
+			whoFG = th.Warning
 		}
-		lines := wrap(e.text, msgW)
-		for j := len(lines) - 1; j >= 0 && len(rows) < box.H; j-- {
-			at, name := "", ""
-			if j == 0 {
-				at, name = e.at.Format("15:04"), clip(e.who, nameW)
-			}
-			rows = append(rows, matrix.Row(
-				matrix.HostProps{Style: style.Style{Height: style.Cells(1)}},
-				matrix.Text(at, style.Style{FG: th.TextMuted, Width: style.Cells(6), NoShrink: true}),
-				matrix.Text(name, style.Style{FG: who, Attrs: style.AttrBold, Width: style.Cells(nameW + 1), NoShrink: true, TextWrap: style.WrapNone}),
-				matrix.Text(lines[j], style.Style{FG: fg, FlexGrow: 1, TextWrap: style.WrapTruncate}),
-			))
+		entries[i] = ui.LogEntry{
+			Timestamp:   e.at.Format("15:04"),
+			Prefix:      clip(e.who, nameW),
+			PrefixWidth: nameW + 1,
+			PrefixFG:    whoFG,
+			Text:        e.text,
+			Variant:     variant,
 		}
-	}
-	slices.Reverse(rows)
-	if len(p.log) == 0 {
-		rows = append(rows, matrix.Text("nobody has said anything yet", style.Style{FG: th.TextMuted}))
 	}
 
 	var input matrix.Node = matrix.Text("press enter to say something", style.Style{FG: th.TextMuted, Height: style.Cells(1), NoShrink: true})
@@ -258,7 +238,11 @@ func feed(c *matrix.Ctx, p feedProps) matrix.Node {
 		matrix.HostProps{Style: style.Style{FlexGrow: 1, Padding: style.PadXY(1, 0)}},
 		ui.Panel(
 			ui.PanelProps{Title: "Activity", Style: style.Style{FlexGrow: 1, Padding: style.PadXY(1, 0)}},
-			matrix.Col(matrix.HostProps{OnLayout: onLayout, Style: style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}}, rows...),
+			ui.LogView(ui.LogViewProps{
+				Entries:   entries,
+				EmptyText: "nobody has said anything yet",
+				Style:     style.Style{FlexGrow: 1, Padding: style.PadXY(0, 0)},
+			}),
 			input,
 		),
 	)
@@ -290,38 +274,4 @@ func colorLabel(p style.ColorProfile) string {
 
 func clip(s string, w int) string {
 	return term.Truncate(s, w, "…")
-}
-
-// word wrap, hard break long words
-func wrap(s string, w int) []string {
-	var out []string
-	line := ""
-	for _, word := range strings.Fields(s) {
-		for term.StringWidth(word) > w {
-			if line != "" {
-				out = append(out, line)
-				line = ""
-			}
-			head := term.Truncate(word, w, "")
-			if head == "" {
-				head = string([]rune(word)[:1])
-			}
-			out = append(out, head)
-			word = word[len(head):]
-		}
-		switch {
-		case word == "":
-		case line == "":
-			line = word
-		case term.StringWidth(line)+1+term.StringWidth(word) <= w:
-			line += " " + word
-		default:
-			out = append(out, line)
-			line = word
-		}
-	}
-	if line != "" || len(out) == 0 {
-		out = append(out, line)
-	}
-	return out
 }

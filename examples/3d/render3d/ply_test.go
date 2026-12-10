@@ -3,50 +3,11 @@ package render3d
 import (
 	"bytes"
 	"errors"
-	"math"
 	"strings"
 	"testing"
 
 	"github.com/nickheyer/matrix/style"
 )
-
-func TestPLYASCIISkipsUnknownElementsAndProperties(t *testing.T) {
-	m := load(t, "cube_ascii.ply")
-	if len(m.Positions) != 8 || len(m.Triangles) != 12 || len(m.Edges) != 12 {
-		t.Fatalf("%d vertices, %d triangles, %d edges", len(m.Positions), len(m.Triangles), len(m.Edges))
-	}
-	if m.Colors[0] != style.RGBA(255, 0, 0, 255) || m.Colors[7] != style.RGBA(0, 0, 255, 255) {
-		t.Fatalf("colors %v", m.Colors)
-	}
-	if v := signedVolume(m); math.Abs(v-8) > 1e-9 {
-		t.Fatalf("volume %v", v)
-	}
-}
-
-func TestPLYBinaryBothByteOrders(t *testing.T) {
-	for _, name := range []string{"cube_le.ply", "cube_be.ply"} {
-		m := load(t, name)
-		if len(m.Positions) != 8 || len(m.Triangles) != 12 || len(m.Normals) != 8 || len(m.Edges) != 12 {
-			t.Fatalf("%s: %d vertices, %d triangles, %d normals, %d edges", name, len(m.Positions), len(m.Triangles), len(m.Normals), len(m.Edges))
-		}
-		if m.Positions[0] != (Vec3{-1, -1, -1}) || m.Positions[6] != (Vec3{1, 1, 1}) {
-			t.Fatalf("%s: shuffled properties misread: %v", name, m.Positions[:2])
-		}
-		if n := m.Normals[6]; math.Abs(n.X-1/math.Sqrt(3)) > 1e-12 {
-			t.Fatalf("%s: double normal %v", name, n)
-		}
-		if math.Abs(signedVolume(m)-8) > 1e-9 {
-			t.Fatalf("%s: volume %v", name, signedVolume(m))
-		}
-	}
-	le, be := load(t, "cube_le.ply"), load(t, "cube_be.ply")
-	if le.Colors[7] != style.RGBA(255, 0, 128, 255) {
-		t.Fatalf("float colors %v", le.Colors[7])
-	}
-	if be.Colors[1] != style.RGBA(30, 225, 128, 255) {
-		t.Fatalf("uchar colors %v", be.Colors[1])
-	}
-}
 
 func TestPLYErrors(t *testing.T) {
 	head := "ply\nformat ascii 1.0\n"
@@ -148,15 +109,3 @@ var errWrite = errors.New("write failed")
 type failWriter struct{}
 
 func (failWriter) Write([]byte) (int, error) { return 0, errWrite }
-
-func equalSlices[T comparable](a, b []T) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}

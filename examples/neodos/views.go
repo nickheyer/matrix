@@ -5,10 +5,9 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	"github.com/nickheyer/matrix/ext/neo"
+	"github.com/nickheyer/matrix/neo"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/ui"
 )
 
 const frame = 33 * time.Millisecond
@@ -106,27 +105,6 @@ func useStreams(c *matrix.Ctx, sim *rain, on bool) int {
 	return live
 }
 
-type hintProps struct {
-	hints []ui.KeyHint
-}
-
-func hintStrip(c *matrix.Ctx, p hintProps) matrix.Node {
-	th := neo.UseTheme(c)
-	keyFG := th.Palette.Success.ToStyleColor()
-	items := make([]matrix.Node, 0, len(p.hints))
-	for _, h := range p.hints {
-		items = append(items, matrix.Row(
-			matrix.HostProps{Style: style.Style{Gap: 1, NoShrink: true}},
-			matrix.Text(h.Key, style.Style{FG: keyFG, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
-			neo.Text(neo.TextProps{Content: h.Label, Secondary: true}),
-		).WithKey(h.Key))
-	}
-	return matrix.Row(
-		matrix.HostProps{Style: style.Style{JustifyContent: style.JustifyCenter, Padding: style.PadTRBL(0, 2, 1, 2), NoShrink: true, PointerEvents: style.PointerNone}},
-		neo.Card(neo.CardProps{Glass: true, Horizontal: true, Rounded: neo.RadiusPill, Gap: 3, Padding: style.PadXY(2, 0), TestID: "hints"}, items...),
-	)
-}
-
 type ttyProps struct {
 	running  bool
 	choosing bool
@@ -184,67 +162,20 @@ func tty(c *matrix.Ctx, p ttyProps) matrix.Node {
 		matrix.Row(
 			matrix.HostProps{Style: style.Style{Gap: 3, AlignItems: style.AlignStart}},
 			carrier,
-			matrix.FC(transcript, transcriptProps{lines: lines, linger: linger, onDone: done}),
+			neo.Typewriter(neo.TypewriterProps{
+				Lines:         lines,
+				Speed:         frame,
+				PauseDuration: 330 * time.Millisecond,
+				Linger:        linger,
+				KeepLines:     true,
+				LinePrefix:    ">",
+				CaretChar:     "█",
+				Color:         neo.ColorSuccess,
+				Style:         style.Style{Attrs: style.AttrBold},
+				OnComplete:    done,
+			}),
 		),
 	)
-}
-
-type transcriptProps struct {
-	lines  []string
-	linger time.Duration // rest after the last line
-	onDone func()
-}
-
-// transcript types lines one after another and keeps the finished ones
-func transcript(c *matrix.Ctx, p transcriptProps) matrix.Node {
-	at, setAt := matrix.UseState(c, 0)
-	resting, setResting := matrix.UseState(c, false)
-	rest := time.Duration(0)
-	switch {
-	case resting && at == len(p.lines)-1 && p.linger > 0:
-		rest = p.linger
-	case resting:
-		rest = 330 * time.Millisecond
-	}
-	matrix.UseInterval(c, rest, func() {
-		setResting(false)
-		setAt(at + 1)
-	})
-	finished := at >= len(p.lines)
-	matrix.UseEffect(c, func() matrix.Cleanup {
-		if finished && p.onDone != nil {
-			p.onDone()
-		}
-		return nil
-	}, finished, len(p.lines))
-
-	rows := make([]matrix.Node, 0, len(p.lines))
-	for i, line := range p.lines {
-		var body matrix.Node
-		switch {
-		case i < at:
-			body = neo.Text(neo.TextProps{Content: line, Bold: true, Color: neo.ColorSuccess})
-		case i == at && !resting:
-			body = neo.Typewriter(neo.TypewriterProps{
-				Lines:      []string{line},
-				Speed:      frame,
-				CaretChar:  "█",
-				Color:      neo.ColorSuccess,
-				Style:      style.Style{Attrs: style.AttrBold},
-				OnComplete: func() { setResting(true) },
-			})
-		case i == at:
-			body = neo.Text(neo.TextProps{Content: line + "█", Bold: true, Color: neo.ColorSuccess})
-		default:
-			body = matrix.Text(" ")
-		}
-		rows = append(rows, matrix.Row(
-			matrix.HostProps{Style: style.Style{Gap: 1, Height: style.Cells(1)}},
-			neo.Text(neo.TextProps{Content: ">", Secondary: true}),
-			body,
-		).WithKey(fmt.Sprint("line-", i)))
-	}
-	return matrix.Col(matrix.HostProps{Style: style.Style{FlexGrow: 1}}, rows...)
 }
 
 type operatorProps struct {

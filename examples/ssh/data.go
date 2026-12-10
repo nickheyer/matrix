@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -10,7 +9,7 @@ import (
 	"time"
 
 	"github.com/nickheyer/matrix"
-	matrixssh "github.com/nickheyer/matrix/ext/ssh"
+	matrixssh "github.com/nickheyer/matrix/ssh"
 )
 
 const (
@@ -53,42 +52,24 @@ type snapshot struct {
 type hub struct {
 	srv   *matrixssh.Server
 	start time.Time
+	store *matrix.Store[*snapshot]
 
-	mu      sync.Mutex
-	seq     int
-	peers   map[*matrixssh.Session]*peer
-	log     []entry
-	subs    map[int]func()
-	nextSub int
-	snap    *snapshot
+	mu    sync.Mutex
+	seq   int
+	peers map[*matrixssh.Session]*peer
+	log   []entry
 }
 
 func newHub() *hub {
 	return &hub{
 		start: time.Now(),
+		store: matrix.NewStore(&snapshot{}),
 		peers: map[*matrixssh.Session]*peer{},
-		subs:  map[int]func(){},
-		snap:  &snapshot{},
-	}
-}
-
-func (h *hub) subscribe(fn func()) matrix.Cleanup {
-	h.mu.Lock()
-	id := h.nextSub
-	h.nextSub++
-	h.subs[id] = fn
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		delete(h.subs, id)
-		h.mu.Unlock()
 	}
 }
 
 func (h *hub) snapshot() *snapshot {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.snap
+	return h.store.Get()
 }
 
 // mutate, publish a fresh snapshot, wake every session
@@ -100,12 +81,9 @@ func (h *hub) update(fn func()) {
 		peers = append(peers, *p)
 	}
 	slices.SortFunc(peers, func(a, b peer) int { return a.seq - b.seq })
-	h.snap = &snapshot{peers: peers, log: slices.Clone(h.log)}
-	subs := slices.Collect(maps.Values(h.subs))
+	snap := &snapshot{peers: peers, log: slices.Clone(h.log)}
 	h.mu.Unlock()
-	for _, wake := range subs {
-		wake()
-	}
+	h.store.Set(snap)
 }
 
 func (h *hub) addLocked(k kind, who, text string) {

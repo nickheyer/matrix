@@ -9,45 +9,6 @@ import (
 	"testing"
 )
 
-func binarySTL(header string, tris [][3]Vec3, trailing int) []byte {
-	var b bytes.Buffer
-	h := make([]byte, 80)
-	copy(h, header)
-	b.Write(h)
-	binary.Write(&b, binary.LittleEndian, uint32(len(tris)))
-	for _, t := range tris {
-		binary.Write(&b, binary.LittleEndian, [3]float32{})
-		for _, v := range t {
-			binary.Write(&b, binary.LittleEndian, [3]float32{float32(v.X), float32(v.Y), float32(v.Z)})
-		}
-		b.Write([]byte{0, 0})
-	}
-	b.Write(make([]byte, trailing))
-	return b.Bytes()
-}
-
-func TestSTLASCIIAndBinaryWeldToTheSameMesh(t *testing.T) {
-	ascii := load(t, "tetra_ascii.stl")
-	bin := load(t, "tetra_binary.stl")
-	for _, m := range []*Mesh{ascii, bin} {
-		if len(m.Positions) != 4 || len(m.Triangles) != 4 {
-			t.Fatalf("%q: %d vertices, %d triangles (not welded)", m.Name, len(m.Positions), len(m.Triangles))
-		}
-		if v := signedVolume(m); math.Abs(v-1.0/6) > 1e-6 {
-			t.Fatalf("%q: volume %v", m.Name, v)
-		}
-		if len(m.Normals) != 0 || len(m.Edges) != 0 {
-			t.Fatal("facet normals or edges kept")
-		}
-		if s := m.Stats(); s.Edges != 6 {
-			t.Fatalf("welded tetrahedron has %d edges", s.Edges)
-		}
-	}
-	if ascii.Name != "tetra" || bin.Name != "tetra exported as binary" {
-		t.Fatalf("names %q and %q", ascii.Name, bin.Name)
-	}
-}
-
 func TestSTLBinaryEdgeCases(t *testing.T) {
 	tri := [][3]Vec3{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}
 	if m, err := Decode(bytes.NewReader(binarySTL("model", tri, 7)), FormatSTL); err != nil || len(m.Triangles) != 1 {

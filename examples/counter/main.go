@@ -1,3 +1,4 @@
+// Command counter is the minimal Matrix application: a themed panel with a button that counts clicks.
 package main
 
 import (

@@ -1,3 +1,5 @@
+// Command kanban is a drag-and-drop board: pointer capture moves cards between columns and keymap
+// chords do the same from the keyboard.
 package main
 
 import (
@@ -130,7 +132,6 @@ func App(c *matrix.Ctx) matrix.Node {
 	ctxMenu, setCtxMenu := matrix.UseState(c, cardCtxMenu{})
 	paletteOpen, setPaletteOpen := matrix.UseState(c, false)
 	helpOpen, setHelpOpen := matrix.UseState(c, false)
-	toasts, setToasts := matrix.UseState(c, []ui.Toast{})
 
 	onBoardMeasure, boardRect := matrix.UseMeasure(c)
 
@@ -209,34 +210,9 @@ func App(c *matrix.Ctx) matrix.Node {
 		})
 	}
 
-	toastTimerRef := matrix.UseRef(c, (matrix.Cleanup)(nil))
-	matrix.UseEffect(c, func() matrix.Cleanup {
-		return func() {
-			if stop := toastTimerRef.Current; stop != nil {
-				stop()
-			}
-		}
-	}, matrix.OnMount)
-
+	toastMgr := ui.UseToasts(c, 2500*time.Millisecond)
 	pushToast := func(title, msg string, v ui.Variant) {
-		if stop := toastTimerRef.Current; stop != nil {
-			stop()
-		}
-		id := fmt.Sprintf("t-%d-%s", nextID, title)
-		setToasts([]ui.Toast{{
-			ID:      id,
-			Title:   title,
-			Message: msg,
-			Variant: v,
-			OnDismiss: func() {
-				setToasts(nil)
-			},
-		}})
-		if s := c.Services(); s != nil && s.Clock() != nil {
-			toastTimerRef.Current = s.Clock().AfterFunc(2500*time.Millisecond, func() {
-				setToasts(nil)
-			})
-		}
+		toastMgr.Push(v, title, msg)
 	}
 
 	cloneCols := func() []column {
@@ -597,17 +573,7 @@ func App(c *matrix.Ctx) matrix.Node {
 	km := keymap.UseKeymap(c, reg, keymap.WithEnabled(!overlayOpen))
 
 	dropIndicator := func(key string) matrix.Node {
-		return matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					Height:         style.Cells(1),
-					BG:             th.AccentSubtle,
-					JustifyContent: style.JustifyCenter,
-					NoShrink:       true,
-				},
-			},
-			matrix.Text("━━ Drop here ━━", style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
-		).WithKey(key)
+		return matrix.Keyed(key, ui.DropIndicator(""))
 	}
 
 	renderColumn := func(ci int, col column) matrix.Node {
@@ -875,63 +841,24 @@ func App(c *matrix.Ctx) matrix.Node {
 		)
 	}
 
-	// Floating drag ghost Portal matching the picked-up card's exact dimensions so the pointer
-	// stays locked 1:1 to the grab point with zero visual jump or detachment.
-	var dragGhost matrix.Node
-	if drag.active && drag.moved {
-		ghostW := drag.cardW
-		if ghostW <= 0 {
-			ghostW = 32
-		}
-		if win.W > 4 && ghostW > win.W-2 {
-			ghostW = win.W - 2
-		}
-		ghostH := drag.cardH
-		if ghostH <= 0 {
-			ghostH = 4
-		}
-		if win.H > 2 && ghostH > win.H-1 {
-			ghostH = win.H - 1
-		}
-		grabX := drag.grabX
-		if drag.cardW > 0 && ghostW != drag.cardW {
-			grabX = (drag.grabX * ghostW) / drag.cardW
-		}
-		grabX = max(0, min(ghostW-1, grabX))
-		grabY := max(0, min(ghostH-1, drag.grabY))
-
-		gx := max(0, min(max(0, win.W-ghostW), drag.curX-grabX))
-		gy := max(0, min(max(0, win.H-ghostH), drag.curY-grabY))
-		dragGhost = matrix.Portal(
-			matrix.PortalProps{ZIndex: 600},
-			matrix.Box(
-				matrix.HostProps{
-					TestID: "drag-ghost",
-					Style: style.Style{
-						Position:      style.PositionAbsolute,
-						Left:          style.IntPtr(gx),
-						Top:           style.IntPtr(gy),
-						Width:         style.Cells(ghostW),
-						Height:        style.Cells(ghostH),
-						BG:            th.SurfaceOverlay,
-						Border:        style.BorderRounded,
-						BorderColor:   th.Accent,
-						Shadow:        true,
-						ShadowColor:   th.Shadow,
-						Padding:       style.PadXY(1, 0),
-						PointerEvents: style.PointerNone,
-						Layer:         true,
-					},
-				},
-				matrix.Text("⠿ "+drag.card.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
-				matrix.Row(
-					matrix.HostProps{Style: style.Style{JustifyContent: style.JustifySpaceBetween}},
-					ui.Badge(ui.BadgeProps{Label: drag.card.Tag, Variant: drag.card.Priority}),
-					matrix.Text(fmt.Sprintf("→ %s", cols[max(0, hoverCol)].Title), style.Style{FG: th.Success, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
-				),
-			),
-		)
-	}
+	dragGhost := ui.DragGhost(
+		ui.DragGhostProps{
+			Active: drag.active && drag.moved,
+			X:      drag.curX,
+			Y:      drag.curY,
+			GrabX:  drag.grabX,
+			GrabY:  drag.grabY,
+			Width:  drag.cardW,
+			Height: drag.cardH,
+			TestID: "drag-ghost",
+		},
+		matrix.Text("⠿ "+drag.card.Title, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapTruncate}),
+		matrix.Row(
+			matrix.HostProps{Style: style.Style{JustifyContent: style.JustifySpaceBetween}},
+			ui.Badge(ui.BadgeProps{Label: drag.card.Tag, Variant: drag.card.Priority}),
+			matrix.Text(fmt.Sprintf("→ %s", cols[max(0, hoverCol)].Title), style.Style{FG: th.Success, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
+		),
+	)
 
 	var statusLeft []matrix.Node
 	if drag.active && drag.moved {
@@ -1042,77 +969,74 @@ func App(c *matrix.Ctx) matrix.Node {
 		{Value: "testutil", Label: "testutil", Description: "testing"},
 	}
 
-	return matrix.Col(
-		matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
-		matrix.Row(
-			matrix.HostProps{
-				Style: style.Style{
-					Height:         style.Cells(1),
-					BG:             th.SurfaceElevated,
-					Padding:        style.PadXY(1, 0),
-					JustifyContent: style.JustifySpaceBetween,
-					NoShrink:       true,
-				},
+	return ui.AppShell(ui.AppShellProps{
+		Header: ui.Toolbar(ui.ToolbarProps{
+			Left: []matrix.Node{
+				matrix.Text("◆ MATRIX KANBAN", style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
 			},
-			matrix.Text("◆ MATRIX KANBAN", style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapNone}),
+		}),
+		Body: matrix.Box(
+			matrix.HostProps{Style: style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}},
+			matrix.Activity(boardMode, board).WithKey("view-board"),
+			matrix.Activity(tableMode, tableView).WithKey("view-table"),
 		),
-		matrix.Activity(boardMode, board).WithKey("view-board"),
-		matrix.Activity(tableMode, tableView).WithKey("view-table"),
-		ui.StatusBar(ui.StatusBarProps{
+		Footer: ui.StatusBar(ui.StatusBarProps{
 			Left:  statusLeft,
 			Hints: km.Hints(6),
 		}),
-		dragGhost,
-		ui.ContextMenu(ui.ContextMenuProps{
-			Open:    ctxMenu.open,
-			X:       ctxMenu.x,
-			Y:       ctxMenu.y,
-			Items:   ctxItems,
-			TestID:  "kanban-ctx-menu",
-			OnClose: func() { setCtxMenu(cardCtxMenu{}) },
-		}),
-		ui.Modal(
-			ui.ModalProps{
-				Open:    newModalOpen,
-				Title:   "Add Card to " + cols[activeCol].Title,
-				Width:   style.Cells(52),
-				OnClose: func() { setNewModalOpen(false) },
-				Footer: matrix.Row(
-					matrix.HostProps{Style: style.Style{Gap: 1}},
-					ui.Button(ui.ButtonProps{Label: "Cancel", Variant: ui.VariantGhost, OnClick: func() { setNewModalOpen(false) }}),
-					ui.Button(ui.ButtonProps{Label: "Add Card", TestID: "add-card-btn", Variant: ui.VariantPrimary, OnClick: createCard}),
-				),
-			},
-			ui.TextInput(ui.TextInputProps{
-				Value:       newTitle,
-				Placeholder: "Card title...",
-				FocusID:     "new-card-input",
-				AutoFocus:   true,
-				OnChange:    setNewTitle,
-				OnSubmit:    func(_ string) { createCard() },
+		Overlays: []matrix.Node{
+			dragGhost,
+			ui.ContextMenu(ui.ContextMenuProps{
+				Open:    ctxMenu.open,
+				X:       ctxMenu.x,
+				Y:       ctxMenu.y,
+				Items:   ctxItems,
+				TestID:  "kanban-ctx-menu",
+				OnClose: func() { setCtxMenu(cardCtxMenu{}) },
 			}),
-			ui.Combobox(ui.ComboboxProps{
-				Options:     tagOptions,
-				Value:       newTag,
-				AllowCustom: true,
-				Placeholder: "Tag...",
-				FocusID:     "new-card-tag",
-				TestID:      "new-card-tag",
-				OnChange:    setNewTag,
+			ui.Modal(
+				ui.ModalProps{
+					Open:    newModalOpen,
+					Title:   "Add Card to " + cols[activeCol].Title,
+					Width:   style.Cells(52),
+					OnClose: func() { setNewModalOpen(false) },
+					Footer: matrix.Row(
+						matrix.HostProps{Style: style.Style{Gap: 1}},
+						ui.Button(ui.ButtonProps{Label: "Cancel", Variant: ui.VariantGhost, OnClick: func() { setNewModalOpen(false) }}),
+						ui.Button(ui.ButtonProps{Label: "Add Card", TestID: "add-card-btn", Variant: ui.VariantPrimary, OnClick: createCard}),
+					),
+				},
+				ui.TextInput(ui.TextInputProps{
+					Value:       newTitle,
+					Placeholder: "Card title...",
+					FocusID:     "new-card-input",
+					AutoFocus:   true,
+					OnChange:    setNewTitle,
+					OnSubmit:    func(_ string) { createCard() },
+				}),
+				ui.Combobox(ui.ComboboxProps{
+					Options:     tagOptions,
+					Value:       newTag,
+					AllowCustom: true,
+					Placeholder: "Tag...",
+					FocusID:     "new-card-tag",
+					TestID:      "new-card-tag",
+					OnChange:    setNewTag,
+				}),
+			),
+			ui.CommandPalette(ui.CommandPaletteProps{
+				Open:     paletteOpen,
+				Commands: km.Commands(),
+				OnClose:  func() { setPaletteOpen(false) },
 			}),
-		),
-		ui.CommandPalette(ui.CommandPaletteProps{
-			Open:     paletteOpen,
-			Commands: km.Commands(),
-			OnClose:  func() { setPaletteOpen(false) },
-		}),
-		keymap.HelpModal(keymap.HelpModalProps{
-			Open:    helpOpen,
-			Handle:  km,
-			OnClose: func() { setHelpOpen(false) },
-		}),
-		ui.ToastStack(toasts),
-	)
+			keymap.HelpModal(keymap.HelpModalProps{
+				Open:    helpOpen,
+				Handle:  km,
+				OnClose: func() { setHelpOpen(false) },
+			}),
+		},
+		Toasts: toastMgr.Items,
+	})
 }
 
 func absInt(v int) int {

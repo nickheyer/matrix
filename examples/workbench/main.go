@@ -1,4 +1,4 @@
-// Command dock-demo is an IDE workbench on ext/dock over a real directory.
+// Command workbench is an IDE workbench on the dock package over a real directory.
 package main
 
 import (
@@ -12,11 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/devtools"
-	"github.com/nickheyer/matrix/ext/dock"
+	"github.com/nickheyer/matrix/dock"
 	"github.com/nickheyer/matrix/keymap"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
@@ -28,13 +27,13 @@ func main() {
 	strict := flag.Bool("strict", false, "StrictMode: double renders and effect remounts")
 	sock := flag.String("devtools-sock", "", "serve remote DevTools on this Unix socket")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: dock-demo [flags] [dir|file]")
+		fmt.Fprintln(os.Stderr, "usage: workbench [flags] [dir|file]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	mode, err := parseGraphics(*gfx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "dock-demo: %v\n", err)
+		fmt.Fprintf(os.Stderr, "workbench: %v\n", err)
 		os.Exit(2)
 	}
 	target := "."
@@ -43,7 +42,7 @@ func main() {
 	}
 	props, err := resolveTarget(target)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "dock-demo: %v\n", err)
+		fmt.Fprintf(os.Stderr, "workbench: %v\n", err)
 		os.Exit(2)
 	}
 	props.mode = mode
@@ -59,7 +58,7 @@ func main() {
 		opts = append(opts, devtools.WithUnixSocket(*sock))
 	}
 	if err := matrix.RunWith(func(*matrix.Ctx) matrix.Node { return matrix.FC(App, props) }, opts...); err != nil {
-		fmt.Fprintf(os.Stderr, "dock-demo: %v\n", err)
+		fmt.Fprintf(os.Stderr, "workbench: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -185,84 +184,11 @@ func logChange(ws *workspace, prev, next dock.Layout) {
 			ws.logf(logInfo, "max    off")
 		}
 	}
-	if a, b := groupCount(prev.Root), groupCount(next.Root); a != b {
+	a, _, _ := prev.Counts()
+	b, _, _ := next.Counts()
+	if a != b {
 		ws.logf(logInfo, "split  %d → %d groups", a, b)
 	}
-}
-
-func groupCount(n *dock.Node) int {
-	if n == nil {
-		return 0
-	}
-	if n.Kind == dock.KindTabs {
-		return 1
-	}
-	return groupCount(n.First) + groupCount(n.Second)
-}
-
-// as many hints as fit
-func fitHints(hints []ui.KeyHint, avail int) []ui.KeyHint {
-	used := 0
-	for i, h := range hints {
-		w := utf8.RuneCountInString(h.Key) + utf8.RuneCountInString(h.Label) + 3
-		if i > 0 {
-			w += 2
-		}
-		if used+w > avail {
-			return hints[:i]
-		}
-		used += w
-	}
-	return hints
-}
-
-type chipProps struct {
-	label  string
-	keys   string
-	testID string
-	tip    string
-	run    func()
-}
-
-// header action, clickable but no focus stop
-func chip(c *matrix.Ctx, p chipProps) matrix.Node {
-	th := matrix.UseTheme(c)
-	hover, setHover := matrix.UseState(c, false)
-	bg := style.NoColor
-	if hover {
-		bg = th.SurfaceHover
-	}
-	var keys matrix.Node
-	if p.keys != "" {
-		keys = matrix.Text(p.keys, style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true})
-	}
-	return ui.Tooltip(ui.TooltipProps{Text: p.tip, Placement: ui.PlacementBottomStart}, matrix.Row(
-		matrix.HostProps{
-			TestID: p.testID,
-			Style:  style.Style{Height: style.Cells(1), Padding: style.PadXY(1, 0), Gap: 1, BG: bg, NoShrink: true},
-			Handlers: matrix.EventHandlers{
-				OnClick: func(ev *matrix.SyntheticMouseEvent) {
-					ev.StopPropagation()
-					p.run()
-				},
-				OnMouseEnter: func(*matrix.SyntheticMouseEvent) { setHover(true) },
-				OnMouseLeave: func(*matrix.SyntheticMouseEvent) { setHover(false) },
-			},
-		},
-		matrix.Text(p.label, style.Style{FG: th.TextPrimary, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
-		keys,
-	))
-}
-
-func countLayout(l dock.Layout) (groups, floating, tray int) {
-	for _, fw := range l.Floating {
-		if fw.Minimized {
-			tray++
-		} else {
-			floating++
-		}
-	}
-	return groupCount(l.Root), floating, tray
 }
 
 func App(c *matrix.Ctx, p appProps) matrix.Node {
@@ -294,8 +220,8 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 
 	saved, setSaved := matrix.UseState(c, "") // json last saved or loaded
 	mark, setMark := matrix.UseState(c, "")
-	toasts, setToasts := matrix.UseState(c, []ui.Toast(nil))
-	toastSeq, setToastSeq := matrix.UseStateFunc(c, 0)
+	toasts := ui.UseToasts(c, 2500*time.Millisecond)
+	toast := toasts.Push
 	helpOpen, setHelpOpen := matrix.UseState(c, false)
 	paletteOpen, setPaletteOpen := matrix.UseState(c, false)
 	quickOpen, setQuickOpen := matrix.UseState(c, false)
@@ -304,17 +230,6 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	pending, setPending := matrix.UseState(c, (*pendingClose)(nil))
 	useRev(c, ws, revBufs)
 
-	// state setters only: safe from save goroutines
-	toast := func(v ui.Variant, title, msg string) {
-		setToasts([]ui.Toast{{ID: title, Title: title, Message: msg, Variant: v, OnDismiss: func() { setToasts(nil) }}})
-		setToastSeq(func(n int) int { return n + 1 })
-	}
-	matrix.UseEffect(c, func() matrix.Cleanup {
-		if toastSeq == 0 || svc == nil || svc.Clock() == nil {
-			return nil
-		}
-		return svc.Clock().AfterFunc(2500*time.Millisecond, func() { setToasts(nil) })
-	}, toastSeq)
 	matrix.UseEffect(c, func() matrix.Cleanup {
 		ws.indexFiles()
 		return nil
@@ -407,8 +322,8 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 		ws.buffer(rel) // start reading now
 		var next dock.Layout
 		if _, ok := l.Panes[id]; ok {
-			fid := floatOf(l, id)
-			switch g := groupOf(l.Root, id); {
+			fid := l.FloatOf(id)
+			switch g := l.GroupOf(id); {
 			case fid != "":
 				next = l.RestoreFloating(fid)
 			case how == openFloat:
@@ -421,10 +336,12 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 		} else {
 			spec := fileSpec(rel)
 			side := l.ActivePaneID
-			if !strings.HasPrefix(side, filePrefix) || floatOf(l, side) != "" {
+			if !strings.HasPrefix(side, filePrefix) || l.FloatOf(side) != "" {
 				side = ""
-				if g := editorGroup(l); g != "" {
-					side = groupByID(l.Root, g).Tabs[groupByID(l.Root, g).ActiveTab]
+				if gid := editorGroup(l); gid != "" {
+					if g := l.GroupByID(gid); g != nil {
+						side = g.Tabs[g.ActiveTab]
+					}
 				}
 			}
 			switch {
@@ -504,7 +421,7 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	toggleFloat := func() {
 		l := ref.Current
 		id := l.ActivePaneID
-		if fid := floatOf(l, id); fid != "" {
+		if fid := l.FloatOf(id); fid != "" {
 			emit(l.RedockFloating(fid))
 			return
 		}
@@ -563,7 +480,7 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 
 	shown := decorate(layout, dirty)
 	live := prettyLayout(layout)
-	groups, floating, tray := countLayout(layout)
+	groups, floating, tray := layout.Counts()
 	saveState, saveFG := "layout not saved", th.TextMuted
 	switch {
 	case saved == live:
@@ -576,27 +493,26 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	if compact {
 		title = "◆"
 	}
-	chips := []chipProps{
-		{label: "Save", keys: "ctrl+s", testID: "btn-save", tip: "Write the active file to disk", run: func() { saveFile(activeRel) }},
-		{label: "Open", keys: "ctrl+p", testID: "btn-open", tip: "Quick open any file in the workspace", run: func() { setQuickOpen(true) }},
-		{label: "Layout", keys: "^w s", testID: "btn-layout-save", tip: "Save this layout, open files included", run: saveLayout},
-		{label: "Load", keys: "^w o", testID: "btn-layout-load", tip: "Load the saved layout", run: loadLayout},
-		{label: "Reset", keys: "^w r", testID: "btn-layout-reset", tip: "Back to the default layout", run: resetLayout},
-		{label: "Help", keys: "F1", testID: "btn-help", tip: "Every shortcut and mouse gesture", run: func() { setHelpOpen(true) }},
+	actions := []ui.ChipProps{
+		{Label: "Save", Keys: "ctrl+s", TestID: "btn-save", Tooltip: "Write the active file to disk", OnClick: func() { saveFile(activeRel) }},
+		{Label: "Open", Keys: "ctrl+p", TestID: "btn-open", Tooltip: "Quick open any file in the workspace", OnClick: func() { setQuickOpen(true) }},
+		{Label: "Layout", Keys: "^w s", TestID: "btn-layout-save", Tooltip: "Save this layout, open files included", OnClick: saveLayout},
+		{Label: "Load", Keys: "^w o", TestID: "btn-layout-load", Tooltip: "Load the saved layout", OnClick: loadLayout},
+		{Label: "Reset", Keys: "^w r", TestID: "btn-layout-reset", Tooltip: "Back to the default layout", OnClick: resetLayout},
+		{Label: "Help", Keys: "F1", TestID: "btn-help", Tooltip: "Every shortcut and mouse gesture", OnClick: func() { setHelpOpen(true) }},
 	}
-	chipNodes := make([]matrix.Node, 0, len(chips))
-	for _, cp := range chips {
+	leftHeader := make([]matrix.Node, 0, 1+len(actions))
+	leftHeader = append(leftHeader, matrix.Text(title, style.Style{GradientFrom: th.GradientStart, GradientTo: th.GradientEnd, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}))
+	for _, cp := range actions {
 		if compact {
-			cp.keys = "" // no room for keys
+			cp.Keys = "" // no room for keys
 		}
-		chipNodes = append(chipNodes, matrix.FC(chip, cp).WithKey(cp.testID))
+		leftHeader = append(leftHeader, matrix.Keyed(cp.TestID, ui.Chip(cp)))
 	}
-	header := matrix.Row(
-		matrix.HostProps{Style: style.Style{Height: style.Cells(1), BG: th.SurfaceElevated, Padding: style.PadXY(1, 0), Gap: 1, NoShrink: true, Overflow: style.OverflowHidden}},
-		matrix.Text(title, style.Style{GradientFrom: th.GradientStart, GradientTo: th.GradientEnd, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}),
-		matrix.Row(matrix.HostProps{Style: style.Style{FlexGrow: 1, Overflow: style.OverflowHidden}}, chipNodes...),
-		matrix.Text(saveState, style.Style{FG: saveFG, TextWrap: style.WrapNone, NoShrink: true}),
-	)
+	header := ui.Toolbar(ui.ToolbarProps{
+		Left:  leftHeader,
+		Right: []matrix.Node{matrix.Text(saveState, style.Style{FG: saveFG, TextWrap: style.WrapNone, NoShrink: true})},
+	})
 
 	activeLabel := "▸ no pane"
 	if pm, ok := shown.Panes[activeID]; ok {
@@ -609,21 +525,28 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	if n := len(dirtyList); n > 0 {
 		right = append(right, matrix.TextProps(fmt.Sprintf("● %d unsaved", n), matrix.HostProps{TestID: "unsaved", Style: style.Style{FG: th.Warning, Attrs: style.AttrBold, TextWrap: style.WrapNone, NoShrink: true}}))
 	}
-	summary := ""
 	if !compact {
-		summary = fmt.Sprintf("%d groups · %d floating · %d in tray", groups, floating, tray)
+		summary := fmt.Sprintf("%d groups · %d floating · %d in tray", groups, floating, tray)
 		right = append(right, matrix.Text(summary, style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true}))
 	}
 	status := ui.StatusBar(ui.StatusBarProps{
 		TestID: "status-bar",
 		Left:   []matrix.Node{matrix.Text(activeLabel, style.Style{FG: th.Accent, Attrs: style.AttrBold, TextWrap: style.WrapTruncate, MaxWidth: max(16, win.W/4)})},
-		Hints:  fitHints(km.Hints(0), win.W-8-min(max(16, win.W/4), utf8.RuneCountInString(activeLabel))-utf8.RuneCountInString(summary)-14*min(1, len(dirtyList))),
+		Hints:  km.Hints(0),
 		Right:  right,
 	})
 
 	var overlays []matrix.Node
 	if helpOpen {
-		overlays = append(overlays, helpModal(th, km, !compact, func() { setHelpOpen(false) }))
+		overlays = append(overlays, keymap.HelpModal(keymap.HelpModalProps{
+			Open:          true,
+			Title:         "Workbench Shortcuts",
+			Handle:        km,
+			CategoryOrder: []string{"File", "Window", "Layout", "App"},
+			ExtraGroups:   []keymap.HelpGroup{mouseHelpGroup},
+			TestID:        "help-modal",
+			OnClose:       func() { setHelpOpen(false) },
+		}))
 	}
 	if menu.open {
 		rel := menu.rel
@@ -698,42 +621,24 @@ func App(c *matrix.Ctx, p appProps) matrix.Node {
 	}
 	overlays = append(overlays,
 		ui.CommandPalette(ui.CommandPaletteProps{Open: paletteOpen, Commands: km.Commands(), OnClose: func() { setPaletteOpen(false) }}),
-		ui.ToastStack(toasts),
 	)
 
 	return matrix.Provider(benchCtx, bn,
 		matrix.Provider(viewCtx, view{live: live, saved: saved, path: tildePath(path), active: activeRel, dirty: dirty, open: openFiles},
-			matrix.Col(
-				matrix.HostProps{Style: style.Style{Width: style.Pct(100), Height: style.Pct(100), BG: th.Canvas}},
-				append([]matrix.Node{
-					header,
-					matrix.Box(
-						matrix.HostProps{Style: style.Style{FlexGrow: 1, FlexBasis: style.Cells(0), Overflow: style.OverflowHidden}},
-						dock.Workspace(dock.WorkspaceProps{
-							Layout:     shown,
-							OnChange:   emit,
-							RenderPane: renderPane,
-							ShowMinBar: true,
-						}),
-					),
-					status,
-				}, overlays...)...,
-			),
+			ui.AppShell(ui.AppShellProps{
+				Header: header,
+				Body: dock.Workspace(dock.WorkspaceProps{
+					Layout:     shown,
+					OnChange:   emit,
+					RenderPane: renderPane,
+					ShowMinBar: true,
+				}),
+				Footer:   status,
+				Overlays: overlays,
+				Toasts:   toasts.Items,
+			}),
 		),
 	)
-}
-
-func groupByID(n *dock.Node, id string) *dock.Node {
-	if n == nil {
-		return nil
-	}
-	if n.ID == id {
-		return n
-	}
-	if g := groupByID(n.First, id); g != nil {
-		return g
-	}
-	return groupByID(n.Second, id)
 }
 
 type quickProps struct {

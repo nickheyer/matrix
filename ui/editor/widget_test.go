@@ -2,14 +2,14 @@ package editor_test
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix/internal/harness"
 	"github.com/nickheyer/matrix/style"
 	"github.com/nickheyer/matrix/term"
-	"github.com/nickheyer/matrix/matrixtest"
 	"github.com/nickheyer/matrix/ui/editor"
 )
 
@@ -35,9 +35,9 @@ func TestCodeEditorWidgetDiagnosticsFindReplaceAndMouse(t *testing.T) {
 		})
 	}
 
-	h, err := matrixtest.New(app, 60, 12)
+	h, err := harness.New(app, 60, 12)
 	if err != nil {
-		t.Fatalf("matrixtest.New failed: %v", err)
+		t.Fatalf("harness.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -121,9 +121,9 @@ func TestCodeEditorHorizontalScrollbarAndShiftWheel(t *testing.T) {
 		})
 	}
 
-	h, err := matrixtest.New(app, 50, 8)
+	h, err := harness.New(app, 50, 8)
 	if err != nil {
-		t.Fatalf("matrixtest.New failed: %v", err)
+		t.Fatalf("harness.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -201,9 +201,9 @@ func TestCodeEditorResetsScrollOnDocumentSwap(t *testing.T) {
 		})
 	}
 
-	h, err := matrixtest.New(app, 50, 12)
+	h, err := harness.New(app, 50, 12)
 	if err != nil {
-		t.Fatalf("matrixtest.New failed: %v", err)
+		t.Fatalf("harness.New failed: %v", err)
 	}
 	defer h.Close()
 
@@ -250,39 +250,6 @@ func TestCodeEditorFindBarOwnsDeleteCutAndPaste(t *testing.T) {
 	}
 	if !h.Contains("Find: bar foo") || !h.Contains("1/1") {
 		t.Fatalf("Ctrl+V did not paste into the query:\n%s", h.ScreenText())
-	}
-}
-
-// Searching a read-only document is allowed, so a bracketed paste into its Find bar must land.
-func TestCodeEditorReadOnlyAcceptsPasteIntoFindBar(t *testing.T) {
-	doc := editor.NewDocument("foo bar foo")
-	h := mountEditor(t, doc, 40, 8, func(p *editor.Props) { p.ReadOnly = true })
-	defer h.Close()
-	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'f', Mod: term.ModCtrl})
-	h.Paste("foo")
-	if !h.Contains("Find: foo") || !h.Contains("1/2") {
-		t.Fatalf("paste into the Find bar of a read-only editor was dropped:\n%s", h.ScreenText())
-	}
-	if got := doc.Text(); got != "foo bar foo" {
-		t.Fatalf("read-only document changed: %q", got)
-	}
-}
-
-// Double-click detection follows the runtime Clock, so headless tests are deterministic: two
-// clicks on one cell two (fake) seconds apart are two single clicks.
-func TestCodeEditorMultiClickUsesRuntimeClock(t *testing.T) {
-	doc := editor.NewDocument("hello world")
-	h := mountEditor(t, doc, 30, 6, nil)
-	defer h.Close()
-	h.Click(3, 1)
-	h.AdvanceClock(2 * time.Second)
-	h.Click(3, 1)
-	if sel := doc.SelectedText(); sel != "" {
-		t.Fatalf("clicks 2s apart on the runtime clock were taken as a double-click (selected %q)", sel)
-	}
-	h.Click(3, 1) // no time passes: this one completes a double-click
-	if sel := doc.SelectedText(); sel != "hello" {
-		t.Fatalf("double-click selected %q, want %q", sel, "hello")
 	}
 }
 
@@ -401,46 +368,6 @@ func TestCodeEditorPaintCostIndependentOfCursorCount(t *testing.T) {
 	}
 }
 
-// Painting and scrolling at the end of a long soft-wrapped line with 60,000 earlier matches
-// highlights visible matches accurately across scroll steps.
-func TestCodeEditorPaintCostIndependentOfEarlierMatches(t *testing.T) {
-	doc := editor.NewDocument(strings.Repeat("ab ", 60_000+2000))
-	doc.SetCursor(doc.Len())
-	h := mountEditor(t, doc, 100, 42, func(p *editor.Props) { p.SoftWrap = true })
-	defer h.Close()
-
-	h.SendKey(term.KeyEvent{Key: term.KeyEnd, Mod: term.ModCtrl}) // reveal the end of the line
-	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'f', Mod: term.ModCtrl})
-	h.Type("ab")
-
-	if !h.Contains("/62000") {
-		t.Fatalf("expected 62000 matches in Find bar:\n%s", h.ScreenText())
-	}
-	th := &style.TokyoNight
-	foundHighlight := false
-	for y := 2; y < 40; y++ {
-		for x := 1; x < 99; x++ {
-			c := h.CellAt(x, y)
-			if c.Rune == 'a' && (c.BG == th.WarningSubtle || c.BG == th.Warning) {
-				foundHighlight = true
-				break
-			}
-		}
-		if foundHighlight {
-			break
-		}
-	}
-	if !foundHighlight {
-		t.Fatalf("expected visible match highlights near end of line:\n%s", h.ScreenText())
-	}
-
-	h.WheelUp(10, 10)
-	h.WheelDown(10, 10)
-	if !h.Contains("ab ab") {
-		t.Fatalf("expected wrapped matches after scroll:\n%s", h.ScreenText())
-	}
-}
-
 func BenchmarkCodeEditorPaintCursorScaling(b *testing.B) {
 	line := strings.Repeat("abcdefghij ", 8) + "\n"
 	text := strings.Repeat(line, 20_000)
@@ -511,21 +438,6 @@ func TestCodeEditorTabBeforeNonASCIIReachesTabStop(t *testing.T) {
 	}
 }
 
-// Typing is grouped into one undo step only while keys arrive within the coalescing window of the
-// runtime Clock, so a pause measured on that clock (a FakeClock here) starts a new step.
-func TestCodeEditorTypingUndoGroupsFollowRuntimeClock(t *testing.T) {
-	doc := editor.NewDocument("")
-	h := mountEditor(t, doc, 30, 6, nil)
-	defer h.Close()
-	h.Type("ab")
-	h.AdvanceClock(2 * time.Second)
-	h.Type("cd")
-	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'z', Mod: term.ModCtrl})
-	if got := doc.Text(); got != "ab" {
-		t.Fatalf("Ctrl+Z after a 2s pause between \"ab\" and \"cd\" left %q, want %q", got, "ab")
-	}
-}
-
 type wrapHighlightStub struct {
 	spans []editor.TokenSpan
 }
@@ -567,5 +479,275 @@ func TestCodeEditorSoftWrapSyntaxHighlightMultiSegment(t *testing.T) {
 		if cell.Rune != want.ch || cell.FG != want.fg {
 			t.Fatalf("wrapped row %d: got rune=%q fg=%+v, want rune=%q fg=%+v", row, cell.Rune, cell.FG, want.ch, want.fg)
 		}
+	}
+}
+
+// screenRow returns the text-area row y (0-based inside the 1-cell border) as plain text.
+func screenRow(h *harness.Harness, y int) string {
+	lines := strings.Split(h.ScreenText(), "\n")
+	if y+1 >= len(lines) {
+		return ""
+	}
+	return lines[y+1]
+}
+
+// Two "replace" presses handled in the same batch must not reuse match offsets computed before the
+// first replacement (that overwrote unrelated text).
+func TestEditorReplaceBurstDoesNotCorrupt(t *testing.T) {
+	doc := editor.NewDocument("foo foo foo")
+	h := mountEditor(t, doc, 50, 8, nil)
+	defer h.Close()
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'h', Mod: term.ModCtrl})
+	h.Type("foo")
+	h.Press(term.KeyTab)
+	h.Type("barbaz")
+	h.Engine().InjectEvent(term.KeyEvent{Key: term.KeyEnter})
+	h.Engine().InjectEvent(term.KeyEvent{Key: term.KeyEnter})
+	h.Flush()
+	if got := doc.Text(); got != "barbaz barbaz foo" {
+		t.Fatalf("two replace presses in one batch produced %q, want %q", got, "barbaz barbaz foo")
+	}
+}
+
+func softWrapProps(p *editor.Props) { p.SoftWrap = true }
+
+// With soft wrap on, moving the caret down through wrapped lines must keep it on screen.
+func TestEditorSoftWrapScrollFollowsCaret(t *testing.T) {
+	long := strings.Repeat("a", 30)
+	doc := editor.NewDocument(strings.TrimSuffix(strings.Repeat(long+"\n", 6), "\n"))
+	h := mountEditor(t, doc, 14, 6, softWrapProps) // 4 rows; each line wraps into 3 rows
+	defer h.Close()
+	for i := 0; i < 12; i++ {
+		h.Press(term.KeyDown)
+		if cur := editorCursor(t, h); !cur.Active {
+			ln, col := doc.PrimaryLineCol()
+			t.Fatalf("Down #%d: caret (%d,%d) scrolled off screen:\n%s", i+1, ln, col, h.ScreenText())
+		}
+	}
+	h.SendKey(term.KeyEvent{Key: term.KeyEnd, Mod: term.ModCtrl})
+	if cur := editorCursor(t, h); !cur.Active {
+		t.Fatalf("Ctrl+End: caret off screen:\n%s", h.ScreenText())
+	}
+	h.SendKey(term.KeyEvent{Key: term.KeyHome, Mod: term.ModCtrl})
+	if cur := editorCursor(t, h); !cur.Active || cur.Y != 0 {
+		t.Fatalf("Ctrl+Home: caret %+v:\n%s", editorCursor(t, h), h.ScreenText())
+	}
+}
+
+// With soft wrap, Up/Down move between visual rows of a wrapped line (keeping the visual column).
+func TestEditorSoftWrapUpDownByVisualRow(t *testing.T) {
+	doc := editor.NewDocument(strings.Repeat("a", 30) + "\nend")
+	h := mountEditor(t, doc, 14, 8, softWrapProps) // 12 cols, no scrollbar (3+1 rows < 6)
+	defer h.Close()
+	h.Press(term.KeyRight)
+	h.Press(term.KeyRight)
+	h.Press(term.KeyDown)
+	if l, c := doc.PrimaryLineCol(); l != 0 || c != 14 {
+		t.Fatalf("Down from (0,2) -> (%d,%d), want (0,14) on the 2nd visual row", l, c)
+	}
+	h.Press(term.KeyDown)
+	if l, c := doc.PrimaryLineCol(); l != 0 || c != 26 {
+		t.Fatalf("Down -> (%d,%d), want (0,26)", l, c)
+	}
+	h.Press(term.KeyDown)
+	if l, c := doc.PrimaryLineCol(); l != 1 || c != 2 {
+		t.Fatalf("Down -> (%d,%d), want (1,2)", l, c)
+	}
+	h.Press(term.KeyUp)
+	if l, c := doc.PrimaryLineCol(); l != 0 || c != 26 {
+		t.Fatalf("Up -> (%d,%d), want (0,26)", l, c)
+	}
+}
+
+// Control characters in document text must never reach the terminal raw (escape injection), and must
+// be shown as visible placeholders.
+func TestEditorControlCharactersAreNotEmittedRaw(t *testing.T) {
+	doc := editor.NewDocument("a\x1b]52;c;cHduZWQ=\x07b\x1b]0;pwned\x07\x00\x7f\u0085c")
+	h := mountEditor(t, doc, 60, 6, nil)
+	defer h.Close()
+	out := h.Terminal().Output()
+	for _, bad := range []string{"\x1b]52;c;cHduZWQ=", "\x1b]0;pwned", "\x07", "\x00", "\x7f", "\u0085"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("raw control sequence %q from document text was written to the terminal", bad)
+		}
+	}
+	if !h.Contains("a␛]52;c;cHduZWQ=␇b") {
+		t.Fatalf("control characters not rendered as visible placeholders:\n%s", h.ScreenText())
+	}
+}
+
+// Moving the caret while the Find bar is open must not rescan the whole document every keystroke.
+func BenchmarkEditorCaretMoveWithFindOpen(b *testing.B) {
+	line := "func processEvent(id int, payload string) error { return nil }\n"
+	doc := editor.NewDocument(strings.Repeat(line, 80_000)) // ~5MB
+	h := mountEditor(b, doc, 100, 30, nil)
+	defer h.Close()
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'f', Mod: term.ModCtrl})
+	h.Type("payload")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		if i%2 == 0 {
+			h.Press(term.KeyDown)
+		} else {
+			h.Press(term.KeyUp)
+		}
+	}
+}
+
+// Clicking to the right of a soft-wrapped (non-final) row must put the caret on that row, not at the
+// start of the next one.
+func TestEditorSoftWrapClickPastRowEnd(t *testing.T) {
+	doc := editor.NewDocument("alpha beta gamma delta epsilon")
+	h := mountEditor(t, doc, 14, 8, softWrapProps) // 12 text columns
+	defer h.Close()
+	h.Click(12, 1) // right of the first row "alpha beta "
+	cur := editorCursor(t, h)
+	if !cur.Active || cur.Y != 0 {
+		ln, col := doc.PrimaryLineCol()
+		t.Fatalf("click past the end of row 0 put the caret at (%d,%d), drawn at %+v", ln, col, cur)
+	}
+}
+
+// Revealing the caret horizontally can make the horizontal scrollbar appear, which steals a row, which
+// in turn makes the vertical scrollbar appear and steal a column. The caret must still end up visible.
+func TestRevealCaretSurvivesScrollbarsAppearing(t *testing.T) {
+	// 12 text columns x 4 rows; 4 lines, the last exactly 12 cells wide: no scrollbar of either kind.
+	doc := editor.NewDocument("a\nb\nc\n" + strings.Repeat("d", 12))
+	h := mountEditor(t, doc, 14, 6, nil)
+	defer h.Close()
+	h.SendKey(term.KeyEvent{Key: term.KeyEnd, Mod: term.ModCtrl}) // caret after the 12th 'd'
+	if !editorCursor(t, h).Active {
+		t.Fatalf("caret at the end of the document is off screen after Ctrl+End:\n%s", h.ScreenText())
+	}
+	h.Type("e")
+	if !editorCursor(t, h).Active || !h.Contains("de") {
+		t.Fatalf("typed text / caret not visible:\n%s", h.ScreenText())
+	}
+}
+
+// Scrolling with the wheel near the top of a soft-wrapped document must cost O(viewport), not
+// O(length of the document's last line): the bottom clamp is only relevant near the end.
+func TestSoftWrapWheelCostIndependentOfTail(t *testing.T) {
+	head := strings.Repeat("short line\n", 1000)
+	measure := func(tail int) uint64 {
+		doc := editor.NewDocument(head + strings.Repeat("x", tail))
+		h := mountEditor(t, doc, 100, 30, func(p *editor.Props) { p.SoftWrap = true })
+		defer h.Close()
+		h.WheelDown(10, 10) // warm up
+		h.WheelUp(10, 10)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < 10; i++ {
+			h.WheelDown(10, 10)
+			h.WheelUp(10, 10)
+		}
+		runtime.ReadMemStats(&after)
+		return (after.TotalAlloc - before.TotalAlloc) / 20
+	}
+	small, big := measure(100), measure(2_000_000)
+	if big > 4*small+64<<10 {
+		t.Fatalf("a wheel tick at the top allocates %d B with a 2MB last line vs %d B with a short one: per-event work scales with the document tail", big, small)
+	}
+}
+
+// thumbRows returns the text-area rows (0-based) on which the vertical scrollbar's thumb is
+// drawn, and whether a scrollbar track is drawn at all.
+func thumbRows(h *harness.Harness, w, rows int) (thumb []int, hasBar bool) {
+	x := w - 2 // inside the right border
+	for y := 0; y < rows; y++ {
+		switch h.CellAt(x, y+1).Rune {
+		case '┃':
+			thumb = append(thumb, y)
+			hasBar = true
+		case '│':
+			hasBar = true
+		}
+	}
+	return thumb, hasBar
+}
+
+// With soft wrap the document is as tall as the rows its lines wrap into. Three paragraphs
+// that fill thirty rows overflow an eight-row editor although they are only three lines, and
+// the scrollbar says so: it is there, its thumb covers the visible share of the rows, and it
+// travels with the rows scrolled.
+func TestSoftWrapScrollbarFollowsVisualRows(t *testing.T) {
+	const w, hgt = 24, 10                                                         // text area: 8 rows, 21 columns with the scrollbar
+	para := func(ch string) string { return strings.Repeat(ch+ch+ch+ch+" ", 42) } // 210 cells: 10 rows
+	doc := editor.NewDocument(para("a") + "\n" + para("b") + "\n" + para("c"))
+	h := mountEditor(t, doc, w, hgt, func(p *editor.Props) { p.SoftWrap = true })
+	defer h.Close()
+	const rows = hgt - 2
+
+	thumb, hasBar := thumbRows(h, w, rows)
+	if !hasBar {
+		t.Fatalf("no scrollbar on a soft-wrapped document of 3 lines that wrap into about 30 rows:\n%s", h.ScreenText())
+	}
+	if len(thumb) < 1 || len(thumb) > 3 || thumb[0] != 0 {
+		t.Fatalf("thumb at rows %v; want it at the top, covering about 8/30 of the track:\n%s", thumb, h.ScreenText())
+	}
+
+	// Scrolling down within the first (long) line moves the thumb, though the top logical
+	// line stays the same.
+	for i := 0; i < 5; i++ {
+		h.WheelDown(5, 3)
+	}
+	moved, _ := thumbRows(h, w, rows)
+	if len(moved) == 0 || moved[0] <= thumb[0] {
+		t.Fatalf("thumb did not move while scrolling through one wrapped line: %v -> %v\n%s", thumb, moved, h.ScreenText())
+	}
+
+	// At the end of the document the thumb is at the end of the track.
+	for i := 0; i < 40; i++ {
+		h.WheelDown(5, 3)
+	}
+	end, _ := thumbRows(h, w, rows)
+	if len(end) == 0 || end[len(end)-1] != rows-1 {
+		t.Fatalf("thumb at rows %v with the document scrolled to its end; want it to reach row %d:\n%s", end, rows-1, h.ScreenText())
+	}
+	if !h.Contains("cccc") || h.Contains("aaaa") {
+		t.Fatalf("expected the end of the document on screen:\n%s", h.ScreenText())
+	}
+
+	// A press in the middle of the track goes to the middle of the rows: the second paragraph.
+	barX := w - 2
+	h.Engine().InjectEvent(term.MouseEvent{X: barX, Y: 1 + rows/2, Button: term.MouseLeft, Action: term.MousePress})
+	h.Flush()
+	h.Engine().InjectEvent(term.MouseEvent{X: barX, Y: 1 + rows/2, Button: term.MouseLeft, Action: term.MouseRelease})
+	h.Flush()
+	if !h.Contains("bbbb") {
+		t.Fatalf("a press in the middle of the scrollbar did not show the middle of the document:\n%s", h.ScreenText())
+	}
+	// And at the top of the track, back to the start.
+	h.Engine().InjectEvent(term.MouseEvent{X: barX, Y: 1, Button: term.MouseLeft, Action: term.MousePress})
+	h.Flush()
+	h.Engine().InjectEvent(term.MouseEvent{X: barX, Y: 1, Button: term.MouseLeft, Action: term.MouseRelease})
+	h.Flush()
+	if !strings.Contains(screenRow(h, 0), "aaaa") {
+		t.Fatalf("a press at the top of the scrollbar did not return to the start:\n%s", h.ScreenText())
+	}
+}
+
+// Lines that fit need no scrollbar, wrapped or not; the scrollbar appears when typing makes
+// the wrapped rows outgrow the viewport and goes again when they fit.
+func TestSoftWrapScrollbarAppearsWithWrappedOverflowOnly(t *testing.T) {
+	const w, hgt = 24, 8 // 6 text rows
+	doc := editor.NewDocument("one\ntwo\nthree")
+	h := mountEditor(t, doc, w, hgt, func(p *editor.Props) { p.SoftWrap = true })
+	defer h.Close()
+	if _, hasBar := thumbRows(h, w, hgt-2); hasBar {
+		t.Fatalf("scrollbar on three short lines in six rows:\n%s", h.ScreenText())
+	}
+	h.Type(strings.Repeat("word ", 30)) // 150 cells into the first line: 7+ rows
+	if _, hasBar := thumbRows(h, w, hgt-2); !hasBar {
+		t.Fatalf("no scrollbar after the first line grew to wrap past the viewport:\n%s", h.ScreenText())
+	}
+	h.SendKey(term.KeyEvent{Key: term.KeyRune, Rune: 'a', Mod: term.ModCtrl}) // select all
+	h.Type("short again")
+	if doc.Text() != "short again" {
+		t.Fatalf("test setup: document is %q", doc.Text())
+	}
+	if _, hasBar := thumbRows(h, w, hgt-2); hasBar {
+		t.Fatalf("scrollbar still shown after the text was removed again:\n%s", h.ScreenText())
 	}
 }

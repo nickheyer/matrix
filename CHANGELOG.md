@@ -1,9 +1,18 @@
 # Changelog
 
 All notable changes to `github.com/nickheyer/matrix` are documented in this file.
-This project adheres to [Semantic Versioning 2.0.0](docs/STABILITY.md).
+This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Repository layout
+
+- **`ext/` is gone.** `neo`, `dock` and `router` add no dependency, so they are ordinary packages of the core module: `github.com/nickheyer/matrix/neo`, `.../dock`, `.../router`. `ssh`, `syntax` and `web` stay separate modules because each brings a dependency of its own, at `github.com/nickheyer/matrix/ssh`, `.../syntax` and `.../web`. Import paths lose the `ext/` segment.
+- **No `go.work`.** Each nested module and `examples` carries `replace github.com/nickheyer/matrix => ../`, so every module builds on its own from a checkout.
+- **`matrixtest` is removed** from the public API, with its Kitty/Sixel simulator and golden-snapshot assertions. The module's own tests mount applications through `internal/harness`.
+- **One file per widget** in `ui` and `neo` (`ui/button.go`, `ui/modal.go`, `neo/dialog.go`, ...); `ui/virtual_list.go`, `ui/virtual_table.go`, `ui/virtual_scroll.go`, `ui/height_tree.go` and `ui/graphics.go` are now `virtuallist.go`, `virtualtable.go`, `scrollbar.go`, `heighttree.go` and `image.go`. No declaration changed.
+- **Tests live in `<source>_test.go`.** Tests that added no statement coverage to the rest of the suite were removed, except concurrency tests and tests that assert a bound (limits, allocations, complexity, security defaults); the rest moved next to the source file they exercise, with `example_test.go` and `fuzz_test.go` per package.
+- **Tooling:** `.golangci.yml` (which now enforces the doc-comment rule the `doccheck` tests did), Dependabot, and separate `build`, `lint` and `release` workflows. `make lint` runs the linter over every module.
 
 ### The demos are the showcase; `examples/` is gone
 

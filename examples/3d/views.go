@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"sync/atomic"
-	"unicode/utf8"
 
 	"github.com/nickheyer/matrix"
 	"github.com/nickheyer/matrix/examples/3d/render3d"
@@ -39,78 +37,18 @@ func header(c *matrix.Ctx, p headerProps) matrix.Node {
 	if p.compare {
 		compareLabel = "Single"
 	}
-	return matrix.Row(
-		matrix.HostProps{Style: style.Style{Height: style.Cells(1), BG: th.SurfaceElevated, Padding: style.PadXY(1, 0), Gap: 2, NoShrink: true}},
-		matrix.Text("◆ MATRIX 3D", style.Style{GradientFrom: th.GradientStart, GradientTo: th.GradientEnd, Attrs: style.AttrBold, NoShrink: true}),
-		matrix.Text(p.model.Name, style.Style{FG: th.TextPrimary, TextWrap: style.WrapTruncate}),
-		busy,
-		matrix.Spacer(),
-		matrix.FC(chip, chipProps{label: "Open model", keys: "o", testID: "open", run: p.onOpen}),
-		matrix.FC(chip, chipProps{label: compareLabel, keys: "c", testID: "compare", active: p.compare, run: p.onCompare}),
-		matrix.FC(chip, chipProps{label: "Help", keys: "?", testID: "help", run: p.onHelp}),
-	)
-}
-
-type chipProps struct {
-	label    string
-	keys     string
-	testID   string
-	active   bool
-	compact  bool
-	disabled string
-	run      func()
-}
-
-// clickable label, no focus stop
-func chip(c *matrix.Ctx, p chipProps) matrix.Node {
-	th := matrix.UseTheme(c)
-	hover, setHover := matrix.UseState(c, false)
-	st := style.Style{Height: style.Cells(1), Padding: style.PadXY(1, 0), Gap: 1, NoShrink: true, MouseShape: style.MouseShapePointer}
-	if p.compact {
-		st.Padding = style.PadXY(0, 0)
-	}
-	fg := th.TextSecondary
-	switch {
-	case p.disabled != "":
-		fg, st.MouseShape = th.TextMuted, style.MouseShapeNotAllowed
-	case p.active:
-		fg, st.BG = th.Accent, th.AccentSubtle
-	case hover:
-		st.BG = th.SurfaceHover
-	}
-	var keys matrix.Node
-	if p.keys != "" {
-		keys = matrix.Text(p.keys, style.Style{FG: th.TextMuted, TextWrap: style.WrapNone, NoShrink: true})
-	}
-	attrs := style.AttrNone
-	if p.active {
-		attrs = style.AttrBold
-	}
-	if p.disabled != "" {
-		attrs = style.AttrStrikethrough
-	}
-	node := matrix.Row(
-		matrix.HostProps{
-			TestID: p.testID,
-			Style:  st,
-			Handlers: matrix.EventHandlers{
-				OnClick: func(ev *matrix.SyntheticMouseEvent) {
-					ev.StopPropagation()
-					if p.disabled == "" && p.run != nil {
-						p.run()
-					}
-				},
-				OnMouseEnter: func(*matrix.SyntheticMouseEvent) { setHover(true) },
-				OnMouseLeave: func(*matrix.SyntheticMouseEvent) { setHover(false) },
-			},
+	return ui.Toolbar(ui.ToolbarProps{
+		Left: []matrix.Node{
+			matrix.Text("◆ MATRIX 3D", style.Style{GradientFrom: th.GradientStart, GradientTo: th.GradientEnd, Attrs: style.AttrBold, NoShrink: true}),
+			matrix.Text(p.model.Name, style.Style{FG: th.TextPrimary, TextWrap: style.WrapTruncate}),
+			busy,
 		},
-		matrix.Text(p.label, style.Style{FG: fg, Attrs: attrs, TextWrap: style.WrapNone, NoShrink: true}),
-		keys,
-	)
-	if p.disabled == "" {
-		return node
-	}
-	return ui.Tooltip(ui.TooltipProps{Text: p.disabled, Placement: ui.PlacementTopCenter}, node)
+		Right: []matrix.Node{
+			ui.Chip(ui.ChipProps{Label: "Open model", Keys: "o", TestID: "open", OnClick: p.onOpen}),
+			ui.Chip(ui.ChipProps{Label: compareLabel, Keys: "c", TestID: "compare", Active: p.compare, OnClick: p.onCompare}),
+			ui.Chip(ui.ChipProps{Label: "Help", Keys: "?", TestID: "help", OnClick: p.onHelp}),
+		},
+	})
 }
 
 type pickerProps struct {
@@ -168,9 +106,9 @@ func picker(c *matrix.Ctx, p pickerProps) matrix.Node {
 		}),
 		matrix.Row(
 			matrix.HostProps{Style: style.Style{Height: style.Cells(1), BG: th.SurfaceElevated, NoShrink: true}},
-			matrix.FC(chip, chipProps{label: "+ Open", testID: "picker-open", run: p.onOpen}),
-			matrix.FC(chip, chipProps{label: "Rename", testID: "picker-rename", disabled: editable, run: p.onRename}),
-			matrix.FC(chip, chipProps{label: "Remove", testID: "picker-remove", disabled: editable, run: p.onRemove}),
+			ui.Chip(ui.ChipProps{Label: "+ Open", TestID: "picker-open", OnClick: p.onOpen}),
+			ui.Chip(ui.ChipProps{Label: "Rename", TestID: "picker-rename", Disabled: editable, OnClick: p.onRename}),
+			ui.Chip(ui.ChipProps{Label: "Remove", TestID: "picker-remove", Disabled: editable, OnClick: p.onRemove}),
 		),
 	)
 }
@@ -315,9 +253,9 @@ func controls(c *matrix.Ctx, v viewState) matrix.Node {
 		if v.narrow {
 			name = shortMethod(m)
 		}
-		methods = append(methods, matrix.FC(chip, chipProps{
-			label: name, testID: "method-" + strings.ToLower(shortMethod(m)), active: m == v.method && !v.compare, compact: v.narrow,
-			disabled: reason, run: func() { v.setMethod(m) },
+		methods = append(methods, ui.Chip(ui.ChipProps{
+			Label: name, TestID: "method-" + strings.ToLower(shortMethod(m)), Active: m == v.method && !v.compare, Compact: v.narrow,
+			Disabled: reason, OnClick: func() { v.setMethod(m) },
 		}))
 	}
 	shadings := []matrix.Node{label("Shading")}
@@ -326,9 +264,9 @@ func controls(c *matrix.Ctx, v viewState) matrix.Node {
 		if v.narrow && s == render3d.Wireframe {
 			name = "Wire"
 		}
-		shadings = append(shadings, matrix.FC(chip, chipProps{
-			label: name, testID: "shading-" + strings.ToLower(strings.ReplaceAll(shortShading(s), "+", "-")),
-			active: s == v.shading, compact: v.narrow, run: func() { v.setShading(s) },
+		shadings = append(shadings, ui.Chip(ui.ChipProps{
+			Label: name, TestID: "shading-" + strings.ToLower(strings.ReplaceAll(shortShading(s), "+", "-")),
+			Active: s == v.shading, Compact: v.narrow, OnClick: func() { v.setShading(s) },
 		}))
 	}
 	spinLabel := "Spin"
@@ -336,9 +274,9 @@ func controls(c *matrix.Ctx, v viewState) matrix.Node {
 		spinLabel = "Spin off"
 	}
 	shadings = append(shadings, matrix.Spacer(),
-		matrix.FC(chip, chipProps{label: spinLabel, testID: "spin", active: v.spin, compact: v.narrow, run: func() { v.setSpinning(!v.spin) }}),
-		matrix.FC(chip, chipProps{label: v.up.String() + "-up", testID: "up", compact: v.narrow, run: v.flipUp}),
-		matrix.FC(chip, chipProps{label: "Reset", testID: "reset", compact: v.narrow, run: v.reset}),
+		ui.Chip(ui.ChipProps{Label: spinLabel, TestID: "spin", Active: v.spin, Compact: v.narrow, OnClick: func() { v.setSpinning(!v.spin) }}),
+		ui.Chip(ui.ChipProps{Label: v.up.String() + "-up", TestID: "up", Compact: v.narrow, OnClick: v.flipUp}),
+		ui.Chip(ui.ChipProps{Label: "Reset", TestID: "reset", Compact: v.narrow, OnClick: v.reset}),
 	)
 	gap := 0
 	if v.narrow {
@@ -348,129 +286,4 @@ func controls(c *matrix.Ctx, v viewState) matrix.Node {
 		return matrix.Row(matrix.HostProps{Style: style.Style{Height: style.Cells(1), Gap: gap, NoShrink: true, Overflow: style.OverflowHidden}}, ns...)
 	}
 	return matrix.Col(matrix.HostProps{TestID: "controls", Style: style.Style{NoShrink: true}}, row(methods...), row(shadings...))
-}
-
-type openProps struct {
-	open     bool
-	onClose  func()
-	onImport func([]string)
-}
-
-func openDialog(c *matrix.Ctx, p openProps) matrix.Node {
-	path, setPath := matrix.UseState(c, "")
-	picked, setPicked := matrix.UseState(c, "")
-	cwd := matrix.UseMemo(c, func() string {
-		dir, err := os.Getwd()
-		if err != nil {
-			return "."
-		}
-		return dir
-	}, matrix.OnMount)
-	submit := func() {
-		target := strings.TrimSpace(path)
-		if target == "" {
-			target = picked
-		}
-		if target == "" {
-			return
-		}
-		setPath("")
-		paths := droppedPaths(target)
-		if len(paths) == 0 {
-			paths = []string{expandHome(target)}
-		}
-		p.onImport(paths)
-	}
-	return ui.Modal(ui.ModalProps{
-		Open: p.open, Title: "Open model  " + strings.Join(render3d.Extensions(), " "), Width: style.Pct(80), Height: style.Pct(90),
-		OnClose: p.onClose, TestID: "open-dialog",
-	},
-		ui.FileBrowser(ui.FileBrowserProps{
-			RootDir: cwd, Extensions: render3d.Extensions(), AutoFocus: true, FocusID: "open-files", TestID: "open-files",
-			Style:    style.Style{FlexGrow: 1, MinHeight: 4},
-			OnSelect: func(e ui.FileEntry) { setPicked(fileOnly(e)) },
-			OnOpen: func(e ui.FileEntry) {
-				if !e.IsDir {
-					p.onImport([]string{e.Path})
-				}
-			},
-		}),
-		matrix.Row(matrix.HostProps{Style: style.Style{Gap: 1, AlignItems: style.AlignCenter, NoShrink: true}},
-			ui.TextInput(ui.TextInputProps{
-				Value: path, Placeholder: "or type, paste or drop a path", FocusID: "open-path", TestID: "open-path",
-				Style: style.Style{FlexGrow: 1}, OnChange: setPath, OnSubmit: func(string) { submit() },
-			}),
-			ui.Button(ui.ButtonProps{Label: "Import", Variant: ui.VariantPrimary, TestID: "open-import", Style: style.Style{AlignSelf: style.AlignCenter, HasAlignSelf: true}, OnClick: submit}),
-		),
-	)
-}
-
-func fileOnly(e ui.FileEntry) string {
-	if e.IsDir {
-		return ""
-	}
-	return e.Path
-}
-
-type renameProps struct {
-	open     bool
-	model    render3d.Model
-	onClose  func()
-	onRename func(string)
-}
-
-func renameDialog(c *matrix.Ctx, p renameProps) matrix.Node {
-	name, setName := matrix.UseState(c, "")
-	matrix.UseEffect(c, func() matrix.Cleanup {
-		if p.open {
-			setName(p.model.Name)
-		}
-		return nil
-	}, p.open, p.model.ID)
-	return ui.Modal(ui.ModalProps{
-		Open: p.open, Title: "Rename " + p.model.Name, Width: style.Cells(50), OnClose: p.onClose, TestID: "rename-dialog",
-		Footer: matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2, JustifyContent: style.JustifyEnd}},
-			ui.Button(ui.ButtonProps{Label: "Cancel", Variant: ui.VariantGhost, OnClick: p.onClose}),
-			ui.Button(ui.ButtonProps{Label: "Rename", Variant: ui.VariantPrimary, TestID: "rename-ok", OnClick: func() { p.onRename(name) }}),
-		),
-	},
-		ui.TextInput(ui.TextInputProps{Value: name, AutoFocus: true, FocusID: "rename-name", TestID: "rename-name", OnChange: setName, OnSubmit: p.onRename}),
-	)
-}
-
-type removeProps struct {
-	open     bool
-	model    render3d.Model
-	onClose  func()
-	onRemove func()
-}
-
-func removeDialog(c *matrix.Ctx, p removeProps) matrix.Node {
-	th := matrix.UseTheme(c)
-	return ui.Modal(ui.ModalProps{
-		Open: p.open, Title: "Remove model", Width: style.Cells(52), OnClose: p.onClose, TestID: "remove-dialog",
-		Footer: matrix.Row(matrix.HostProps{Style: style.Style{Gap: 2, JustifyContent: style.JustifyEnd}},
-			ui.Button(ui.ButtonProps{Label: "Cancel", Variant: ui.VariantGhost, FocusID: "remove-cancel", OnClick: p.onClose}),
-			ui.Button(ui.ButtonProps{Label: "Remove", Variant: ui.VariantDanger, TestID: "remove-ok", OnClick: p.onRemove}),
-		),
-	},
-		matrix.Text(fmt.Sprintf("Remove %q from the library? Its stored copy is deleted; the original file stays.", p.model.Name),
-			style.Style{FG: th.TextPrimary}),
-	)
-}
-
-// as many hints as fit
-func fitHints(hints []ui.KeyHint, avail int) []ui.KeyHint {
-	used := 0
-	for i, h := range hints {
-		w := utf8.RuneCountInString(h.Key) + utf8.RuneCountInString(h.Label) + 3
-		if i > 0 {
-			w += 2 // gap between hints
-		}
-		if used+w > avail {
-			return hints[:i]
-		}
-		used += w
-	}
-	return hints
 }
