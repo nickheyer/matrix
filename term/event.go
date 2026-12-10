@@ -70,8 +70,6 @@ type KeyEvent struct {
 func (KeyEvent) isEvent() {}
 
 // String formats the key event in canonical shortcut notation, e.g. "ctrl+k", "shift+tab", "shift+g", "f12".
-// Uppercase ASCII letters ('A'-'Z') normalize to "shift+<lower>" so terminals sending either
-// ('G', ModNone), ('G', ModShift), or Kitty ('g', ModShift) all match identically.
 func (k KeyEvent) String() string {
 	var parts []string
 	if k.Mod.Has(ModCtrl) {
@@ -168,8 +166,6 @@ func (k KeyEvent) String() string {
 }
 
 // Matches checks whether the key event matches a canonical shortcut string.
-// Single uppercase ASCII letters like "G" match "shift+g" (distinguishing "G" from "g"),
-// while multi-token patterns like "Ctrl+K" or "Shift+Tab" match case-insensitively.
 func (k KeyEvent) Matches(pattern string) bool {
 	p := strings.TrimSpace(pattern)
 	if len(p) == 1 && p[0] >= 'A' && p[0] <= 'Z' {
@@ -181,9 +177,7 @@ func (k KeyEvent) Matches(pattern string) bool {
 // MouseButton identifies which mouse button was pressed or released.
 type MouseButton uint8
 
-// MouseButton constants identify physical mouse buttons in [MouseEvent]. Wheel rotation is
-// reported as a [MouseAction], not as a button: MouseButton4 and MouseButton5 are the side
-// "back" and "forward" buttons (xterm buttons 8 and 9).
+// MouseButton constants identify physical mouse buttons in [MouseEvent].
 const (
 	MouseNone MouseButton = iota
 	MouseLeft
@@ -218,8 +212,7 @@ type MouseEvent struct {
 
 func (MouseEvent) isEvent() {}
 
-// PasteEvent carries text delivered via terminal bracketed paste mode. A very large paste (more
-// than 1 MiB) arrives as several consecutive PasteEvents whose texts join to the pasted text.
+// PasteEvent carries text delivered via terminal bracketed paste mode.
 type PasteEvent struct {
 	Text string
 }
@@ -229,9 +222,7 @@ func (PasteEvent) isEvent() {}
 // ResizeEvent is emitted whenever the terminal viewport dimensions change.
 type ResizeEvent struct {
 	Width, Height int
-	// Resumed reports that the program just got the terminal back after being suspended
-	// (SIGCONT): whatever it had drawn may be gone and the cursor is wherever the shell left it.
-	Resumed bool
+	Resumed       bool
 }
 
 func (ResizeEvent) isEvent() {}

@@ -63,7 +63,6 @@ func Fr(weight float64) GridTrack {
 }
 
 // MinMax creates a CSS Grid minmax(minTrack, maxTrack) track definition.
-// minTrack and maxTrack should be non-nested tracks (TrackAuto, TrackCells, TrackPct, or Fr).
 func MinMax(minTrack, maxTrack GridTrack) GridTrack {
 	return GridTrack{
 		Kind:    TrackKindMinMax,
@@ -80,7 +79,7 @@ func Repeat(count int, tracks ...GridTrack) []GridTrack {
 		return nil
 	}
 	out := make([]GridTrack, 0, count*len(tracks))
-	for i := 0; i < count; i++ {
+	for range count {
 		out = append(out, tracks...)
 	}
 	return out

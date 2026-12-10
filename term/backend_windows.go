@@ -18,21 +18,17 @@ import (
 // WindowsTerminal enables Virtual Terminal Processing on Windows consoles
 // and monitors console viewport resize changes.
 type WindowsTerminal struct {
-	in                 *os.File
-	out                *os.File
-	origIn             uint32
-	origOut            uint32
-	mu                 sync.Mutex
-	raw                bool
-	altScreen          bool
-	mouseEnabled       bool
-	kittyPushed        bool
-	schemeNotifyPushed bool
-	caps               Capabilities
-	resizeCh           chan ResizeEvent
-	stopCh             chan struct{}
-	watchOnce          sync.Once
-	closed             bool
+	in        *os.File
+	out       *os.File
+	origIn    uint32
+	origOut   uint32
+	mu        sync.Mutex
+	modes     ModeTracker
+	caps      Capabilities
+	resizeCh  chan ResizeEvent
+	stopCh    chan struct{}
+	watchOnce sync.Once
+	closed    bool
 	// reading is set while Read is inside the blocking console read (see Close).
 	reading atomic.Bool
 	// outMu serializes frame writes with control sequences (see writeControl).
@@ -42,19 +38,19 @@ type WindowsTerminal struct {
 // OpenDefault opens the Windows console handles.
 func OpenDefault() (Terminal, error) {
 	return &WindowsTerminal{
-		in:        os.Stdin,
-		out:       os.Stdout,
-		altScreen: true,
-		caps:      DetectCapabilities(),
-		resizeCh:  make(chan ResizeEvent, 8),
-		stopCh:    make(chan struct{}),
+		in:       os.Stdin,
+		out:      os.Stdout,
+		modes:    ModeTracker{AltScreen: true},
+		caps:     DetectCapabilities(),
+		resizeCh: make(chan ResizeEvent, 8),
+		stopCh:   make(chan struct{}),
 	}, nil
 }
 
 // SetAltScreen toggles alternate screen buffer usage.
 func (t *WindowsTerminal) SetAltScreen(enabled bool) {
 	t.mu.Lock()
-	t.altScreen = enabled
+	t.modes.AltScreen = enabled
 	t.mu.Unlock()
 }
 
@@ -76,25 +72,7 @@ func (t *WindowsTerminal) ApplyCapabilities(caps Capabilities) {
 		caps.CellHeightPx = t.caps.CellHeightPx
 	}
 	t.caps = caps
-	if !t.raw {
-		return
-	}
-	var seq string
-	if caps.KittyKeyboard && !t.kittyPushed {
-		seq += SeqPushKittyKeyboard
-		t.kittyPushed = true
-	} else if !caps.KittyKeyboard && t.kittyPushed {
-		seq += SeqPopKittyKeyboard
-		t.kittyPushed = false
-	}
-	if caps.ColorSchemeNotify && !t.schemeNotifyPushed {
-		seq += SeqEnableColorSchemeNotify
-		t.schemeNotifyPushed = true
-	} else if !caps.ColorSchemeNotify && t.schemeNotifyPushed {
-		seq += SeqDisableColorSchemeNotify
-		t.schemeNotifyPushed = false
-	}
-	if seq != "" {
+	if seq := t.modes.SyncCapabilities(caps); seq != "" {
 		_, _ = t.writeControl(seq)
 	}
 }
@@ -111,7 +89,7 @@ func (t *WindowsTerminal) writeControl(seq string) (int, error) {
 // EnterRaw switches the Windows console into Virtual Terminal raw mode and starts resize watching.
 func (t *WindowsTerminal) EnterRaw() error {
 	t.mu.Lock()
-	if t.raw {
+	if t.modes.Raw {
 		t.mu.Unlock()
 		return nil
 	}
@@ -145,27 +123,7 @@ func (t *WindowsTerminal) EnterRaw() error {
 		t.mu.Unlock()
 		return fmt.Errorf("matrix: enabling virtual terminal output: %w", err)
 	}
-	t.raw = true
-
-	var seq string
-	if t.altScreen {
-		seq += SeqEnterAltScreen
-	}
-	seq += SeqHideCursor + SeqEnableBracketPaste + SeqEnableFocus
-	// Mouse reporting belongs to the alternate screen, and to terminals that report it in
-	// SGR form (see UnixTerminal.enterRawLocked).
-	if t.caps.MouseSGR && t.altScreen {
-		seq += SeqEnableMouse
-		t.mouseEnabled = true
-	}
-	if t.caps.KittyKeyboard {
-		seq += SeqPushKittyKeyboard
-		t.kittyPushed = true
-	}
-	if t.caps.ColorSchemeNotify {
-		seq += SeqEnableColorSchemeNotify
-		t.schemeNotifyPushed = true
-	}
+	seq := t.modes.BeginEnter(t.caps)
 	_, _ = t.writeControl(seq)
 	t.mu.Unlock()
 
@@ -197,32 +155,9 @@ func (t *WindowsTerminal) watchResize() {
 func (t *WindowsTerminal) Restore() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.raw {
+	seq := t.modes.EndRestore(t.caps.SyncHold)
+	if seq == "" {
 		return nil
-	}
-	t.raw = false
-	var seq string
-	if t.caps.SyncHold {
-		// The renderer may have left a synchronized update open ([DiffRenderer.SyncHold]); the
-		// shell must not inherit it.
-		seq += SeqEndSyncOutput
-	}
-	if t.schemeNotifyPushed {
-		seq += SeqDisableColorSchemeNotify
-		t.schemeNotifyPushed = false
-	}
-	if t.kittyPushed {
-		seq += SeqPopKittyKeyboard
-		t.kittyPushed = false
-	}
-	seq += SeqDisableFocus + SeqDisableBracketPaste
-	if t.mouseEnabled {
-		seq += SeqDisableMouse
-		t.mouseEnabled = false
-	}
-	seq += SeqResetSGR + SeqShowCursor
-	if t.altScreen {
-		seq += SeqExitAltScreen
 	}
 	_, _ = t.writeControl(seq)
 	errIn := windows.SetConsoleMode(windows.Handle(t.in.Fd()), t.origIn)

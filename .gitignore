@@ -1,19 +1,9 @@
-# Local development area: notes, fixtures and tools that are not part of the module.
-dev/
-.scratch/
-
-# Build and test output
 *.test
 *.out
 *.prof
 /bin/
 /dist/
-
-# Workspaces are per developer; each nested module carries its own replace directive.
-go.work
-go.work.sum
-
-# Environment and editors
+.scratch/
 *.env
 *.log
 .idea/

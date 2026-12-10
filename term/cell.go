@@ -9,32 +9,10 @@ import (
 	"github.com/rivo/uniseg"
 )
 
-// Rect defines an axis-aligned rectangle in terminal cell coordinates.
-type Rect struct {
-	X, Y, W, H int
-}
+// Rect aliases [style.Rect] in terminal cell coordinates.
+type Rect = style.Rect
 
-// Empty reports whether the rectangle has zero area.
-func (r Rect) Empty() bool { return r.W <= 0 || r.H <= 0 }
-
-// Contains reports whether cell coordinate (x, y) lies within r.
-func (r Rect) Contains(x, y int) bool {
-	return x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
-}
-
-// Intersect returns the overlapping rectangle of r and o.
-func (r Rect) Intersect(o Rect) Rect {
-	x1 := max(r.X, o.X)
-	y1 := max(r.Y, o.Y)
-	x2 := min(r.X+r.W, o.X+o.W)
-	y2 := min(r.Y+r.H, o.Y+o.H)
-	if x2 <= x1 || y2 <= y1 {
-		return Rect{}
-	}
-	return Rect{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
-}
-
-// Cell is a single terminal character cell. Kept compact for L1/L2 cache locality.
+// Cell is a single terminal character cell, kept compact for L1/L2 cache locality.
 type Cell struct {
 	Rune           rune
 	Grapheme       string // Empty in 99.9% of cells (single-rune fast path)
@@ -46,7 +24,7 @@ type Cell struct {
 	LinkID         uint32
 }
 
-// BlankCell returns an empty space cell with default colors.
+// BlankCell returns an empty space cell with default foreground and bg background.
 func BlankCell(bg style.Color) Cell {
 	return Cell{
 		Rune:  ' ',
@@ -57,7 +35,7 @@ func BlankCell(bg style.Color) Cell {
 }
 
 // TransparentCell returns a sentinel empty cell used by offscreen layer surfaces
-// so untouched pixels remain transparent when composited onto a destination Buffer.
+// so untouched cells remain transparent when composited onto a destination Buffer.
 func TransparentCell() Cell {
 	return Cell{
 		Rune:  0,
@@ -67,22 +45,28 @@ func TransparentCell() Cell {
 	}
 }
 
+// WideContinuation returns the trailing continuation cell paired with a width-2 glyph.
+func WideContinuation(fg, bg, underline style.Color, attrs style.TextAttr, linkID uint32) Cell {
+	return Cell{
+		Rune:           0,
+		Width:          0,
+		FG:             fg,
+		BG:             bg,
+		UnderlineColor: underline,
+		Attrs:          attrs,
+		LinkID:         linkID,
+	}
+}
+
 // IsTransparent reports whether c is an untouched offscreen-layer sentinel cell.
 func (c Cell) IsTransparent() bool {
 	return c.Rune == 0 && c.Width == 0 && c.Grapheme == "" && !c.FG.IsSet() && !c.BG.IsSet()
 }
 
-// isTint reports whether c carries only a translucent background and no glyph: what a
-// translucent fill leaves on a transparent layer cell. Blitting it tints whatever is underneath
-// and keeps that cell's glyph, exactly as the fill would have done on the destination itself.
 func (c Cell) isTint() bool {
 	return c.Rune == 0 && c.Width == 1 && c.Grapheme == "" && c.BG.IsSet() && !c.BG.IsOpaque()
 }
 
-// compositeOver alpha-composites src over dst for a cell color. A dst that is not set stays
-// out of it: inside an offscreen layer it means "nothing here yet", and src is kept as it is
-// (translucent) until the layer is blitted over its backdrop. Everything else is
-// style.Color.BlendOverBackdrop, with backdrop standing for the terminal's default background.
 func compositeOver(src, dst, backdrop style.Color) style.Color {
 	if !src.IsSet() || (src.Kind == style.ColorRGB && src.A == 0) {
 		return dst
@@ -96,9 +80,8 @@ func compositeOver(src, dst, backdrop style.Color) style.Color {
 	return src.BlendOverBackdrop(dst, backdrop)
 }
 
-// DefaultBackdrop is the color translucent colors are blended with where they lie over the
-// terminal's default background: the background the terminal reported (OSC 11), or failing
-// that a typical light or dark one, by what is known of it - dark when nothing is.
+// DefaultBackdrop is the color translucent colors blend against over the terminal's
+// default background.
 func (c Capabilities) DefaultBackdrop() style.Color {
 	if c.BackgroundColor.Kind == style.ColorRGB {
 		return c.BackgroundColor.WithAlpha(255)
@@ -121,94 +104,6 @@ func (c Cell) Equal(o Cell) bool {
 		c.Grapheme == o.Grapheme
 }
 
-// PixelRect is an axis-aligned rectangle in image pixel coordinates.
-type PixelRect struct {
-	X, Y, W, H int
-}
-
-// Empty reports whether the pixel rectangle has zero area.
-func (p PixelRect) Empty() bool { return p.W <= 0 || p.H <= 0 }
-
-// ImagePlacement records a native pixel-graphics placement (Kitty or Sixel) to be emitted
-// by DiffRenderer after cell diffing.
-//
-// Pixels is shared and immutable: clipping, overlay occlusion, and layer compositing never copy
-// it, they only narrow Src. Identical Pixels (same Hash and dimensions) are uploaded to a Kitty
-// terminal once and displayed by any number of placements.
-type ImagePlacement struct {
-	ID       uint32
-	Rect     Rect         // Visible cell rect (already intersected with Buffer.Clip)
-	Protocol GraphicsMode // GraphicsKitty or GraphicsSixel
-	Pixels   *PixelBuffer // Shared source pixels (never mutated once placed)
-	Hash     uint64       // Identity of the entire Pixels buffer for upload de-duplication and diffing
-	ZIndex   int32        // Kitty z-index stacking order (>= 0; incremented when placements overlap)
-	Src      PixelRect    // Source crop within Pixels shown in Rect (zero value = entire buffer)
-}
-
-// SourceRect returns the effective source crop of the placement in Pixels coordinates.
-func (p ImagePlacement) SourceRect() PixelRect {
-	if p.Src.W > 0 && p.Src.H > 0 {
-		return p.Src
-	}
-	if p.Pixels == nil {
-		return PixelRect{}
-	}
-	return PixelRect{W: p.Pixels.Width, H: p.Pixels.Height}
-}
-
-// ResolvePixels returns the placement's visible pixels as a standalone buffer: the Src crop of
-// Pixels, scaled to targetW x targetH when both are positive and differ from the crop size.
-// It returns Pixels itself when neither cropping nor scaling is required. Kitty terminals crop
-// and scale server-side, so only Sixel emission and text fallbacks need resolved pixels.
-func (p ImagePlacement) ResolvePixels(targetW, targetH int) *PixelBuffer {
-	pb := p.Pixels
-	if pb == nil {
-		return nil
-	}
-	src := p.SourceRect()
-	if src.X != 0 || src.Y != 0 || src.W != pb.Width || src.H != pb.Height {
-		pb = pb.SubImage(src.X, src.Y, src.W, src.H)
-	}
-	if targetW > 0 && targetH > 0 && pb.Width > 0 && pb.Height > 0 && (pb.Width != targetW || pb.Height != targetH) {
-		pb = pb.ScaleTo(targetW, targetH)
-	}
-	return pb
-}
-
-// subSourceRect maps sub, a cell sub-rectangle of full, onto the pixel crop src displayed across
-// full. Adjacent cell sub-rectangles map to adjacent, non-overlapping pixel crops.
-func subSourceRect(src PixelRect, full, sub Rect) PixelRect {
-	if full.W <= 0 || full.H <= 0 || src.W <= 0 || src.H <= 0 {
-		return src
-	}
-	x0 := clampInt(src.X+(sub.X-full.X)*src.W/full.W, src.X, src.X+src.W)
-	x1 := clampInt(src.X+(sub.X+sub.W-full.X)*src.W/full.W, x0, src.X+src.W)
-	y0 := clampInt(src.Y+(sub.Y-full.Y)*src.H/full.H, src.Y, src.Y+src.H)
-	y1 := clampInt(src.Y+(sub.Y+sub.H-full.Y)*src.H/full.H, y0, src.Y+src.H)
-	if x1 <= x0 {
-		if x0 >= src.X+src.W {
-			x0 = src.X + src.W - 1
-		}
-		x1 = x0 + 1
-	}
-	if y1 <= y0 {
-		if y0 >= src.Y+src.H {
-			y0 = src.Y + src.H - 1
-		}
-		y1 = y0 + 1
-	}
-	return PixelRect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
-}
-
-// normalizeSourceRect collapses a crop covering the entire buffer to the zero value so equal
-// placements always compare equal.
-func normalizeSourceRect(pb *PixelBuffer, src PixelRect) PixelRect {
-	if pb == nil || src.Empty() || (src.X == 0 && src.Y == 0 && src.W == pb.Width && src.H == pb.Height) {
-		return PixelRect{}
-	}
-	return src
-}
-
 func isNarrowRune(r rune) bool {
 	switch {
 	case r < 0x7f:
@@ -216,39 +111,33 @@ func isNarrowRune(r rune) bool {
 	case r < 0xa1:
 		return false
 	case r < 0x300:
-		return r != 0xad // soft hyphen is a format control
+		return r != 0xad
 	case r < 0x370:
-		return false // combining diacritical marks
+		return false
 	case r < 0x530:
-		return r < 0x483 || r > 0x489 // Greek and Cyrillic, minus the Cyrillic combining marks
+		return r < 0x483 || r > 0x489
 	case r < 0x2010:
 		return false
 	case r < 0x2190:
-		// General punctuation, minus line/paragraph separators, bidi and invisible format
-		// controls; super- and subscripts, currency, letterlike symbols and number forms follow.
 		return r < 0x2028 || (r >= 0x2030 && r < 0x205f) || (r >= 0x2070 && r < 0x20d0) || r >= 0x2100
 	case r < 0x2300:
-		return true // arrows, mathematical operators
+		return true
 	case r < 0x2500:
-		return false // miscellaneous technical and enclosed characters hold wide emoji
+		return false
 	case r < 0x2600:
-		return r != 0x25fd && r != 0x25fe // box drawing, blocks, shapes (two are wide emoji)
+		return r != 0x25fd && r != 0x25fe
 	case r < 0x2800:
-		return false // symbols and dingbats: emoji of both widths
+		return false
 	case r < 0x2900:
-		return true // Braille patterns
+		return true
 	case r < 0xe000:
 		return false
 	case r < 0xf900:
-		return true // private use area (icon fonts)
+		return true
 	}
 	return false
 }
 
-// narrowRunePrefix returns the first rune of s and its encoded size when that rune can be drawn
-// as a single narrow cell without consulting the grapheme cluster rules: it is a narrow rune and
-// so is the rune after it (which rules out a following combining mark, joiner or variation
-// selector attaching to it). size is 0 otherwise.
 func narrowRunePrefix(s string) (r rune, size int) {
 	if c := s[0]; c < utf8.RuneSelf {
 		if c < 0x20 || c == 0x7f {
@@ -276,7 +165,6 @@ func narrowRunePrefix(s string) (r rune, size int) {
 	return r, size
 }
 
-// narrowWidth returns the display width of s when it consists of narrow runes only.
 func narrowWidth(s string) (width int, ok bool) {
 	for i := 0; i < len(s); {
 		if c := s[i]; c < utf8.RuneSelf {
@@ -364,7 +252,6 @@ func WrapText(s string, maxW int, mode style.TextWrap) []string {
 			out = append(out, wrapChars(raw, maxW)...)
 			continue
 		}
-		// WrapWord: break only at breaking white space (no-break spaces glue their neighbours).
 		words := strings.FieldsFunc(raw, isBreakingSpace)
 		if len(words) == 0 {
 			out = append(out, "")
@@ -409,9 +296,7 @@ func WrapText(s string, maxW int, mode style.TextWrap) []string {
 	return out
 }
 
-// ExpandTabs replaces every tab in s with the spaces that reach the next tab stop: the next
-// multiple of tabWidth cells counted from the start of the tab's line. Text without tabs is
-// returned unchanged, without allocating.
+// ExpandTabs replaces every tab in s with spaces reaching the next tabWidth multiple.
 func ExpandTabs(s string, tabWidth int) string {
 	if strings.IndexByte(s, '\t') < 0 {
 		return s
@@ -435,7 +320,7 @@ func ExpandTabs(s string, tabWidth int) string {
 			col = 0
 		} else {
 			pad := tabWidth - col%tabWidth
-			for j := 0; j < pad; j++ {
+			for range pad {
 				sb.WriteByte(' ')
 			}
 			col += pad
@@ -445,8 +330,6 @@ func ExpandTabs(s string, tabWidth int) string {
 	return sb.String()
 }
 
-// isBreakingSpace reports whether r is white space that allows a line break: every Unicode
-// white space character except the no-break spaces U+00A0, U+2007, and U+202F.
 func isBreakingSpace(r rune) bool {
 	return unicode.IsSpace(r) && r != '\u00a0' && r != '\u2007' && r != '\u202f'
 }
@@ -473,7 +356,7 @@ func wrapChars(s string, maxW int) []string {
 }
 
 func isPurePrintableASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		if c < 0x20 || c > 0x7E {
 			return false

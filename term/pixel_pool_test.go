@@ -4,50 +4,51 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/nickheyer/matrix/graphics"
 	"github.com/nickheyer/matrix/style"
 )
 
-// A Buffer that was thrown away (a layer surface that is gone) no longer holds anything.
+func kittyBufferForPool(w, h int) *Buffer {
+	b := NewBuffer(w, h)
+	b.Caps = Capabilities{ColorProfile: style.ProfileTrueColor, KittyGraphics: true, CellWidthPx: 4, CellHeightPx: 8}
+	return b
+}
+
 func TestPixelPoolForgetsCollectedBuffers(t *testing.T) {
-	surface := kittyBuffer(20, 6)
+	surface := kittyBufferForPool(20, 6)
 	rect := Rect{X: 1, Y: 1, W: 8, H: 4}
 	a := surface.AcquirePixels(64, 64)
-	surface.DrawImageWithID(7, rect, a, GraphicsKitty)
+	surface.DrawImageWithID(7, rect, a, graphics.ModeKitty)
 	surface.ReleasePixels(a)
 	func() {
-		gone := kittyBuffer(40, 12)
+		gone := kittyBufferForPool(40, 12)
 		gone.Blit(surface, 0, 0)
 	}()
 	surface.Clear(style.NoColor)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		runtime.GC()
 	}
 	if got := surface.AcquirePixels(64, 64); got != a {
-		t.Fatalf("pixels last shown by a collected Buffer were not reused")
+		t.Fatal("pixels last shown by a collected Buffer were not reused")
 	}
 }
 
-// A pool keeps track of a bounded number of buffers and lets go of sizes nobody asks for.
 func TestPixelPoolIsBounded(t *testing.T) {
-	b := kittyBuffer(60, 20)
-	for i := 0; i < 200; i++ {
-		// Every paint stays placed (never cleared): none of these can be reused.
+	b := kittyBufferForPool(60, 20)
+	for i := range 200 {
 		pb := b.AcquirePixels(16, 16)
-		b.DrawImageWithID(uint32(i+1), Rect{X: i % 50, Y: i % 10, W: 2, H: 1}, pb, GraphicsKitty)
+		b.DrawImageWithID(uint32(i+1), Rect{X: i % 50, Y: i % 10, W: 2, H: 1}, pb, graphics.ModeKitty)
 		b.ReleasePixels(pb)
 	}
-	if n := len(b.pixels.leases); n > pixelPoolMaxLeases {
-		t.Fatalf("pool tracks %d buffers, limit %d", n, pixelPoolMaxLeases)
+	if n := b.pixels.LeaseCount(); n > graphics.MaxPoolLeases {
+		t.Fatalf("pool tracks %d buffers, limit %d", n, graphics.MaxPoolLeases)
 	}
 	b.Clear(style.NoColor)
-	// Sizes left behind by a resize are dropped after enough acquisitions of other sizes.
-	for i := 0; i < pixelPoolIdleAcquires+pixelPoolMaxLeases+8; i++ {
+	for range graphics.IdlePoolAcquires + graphics.MaxPoolLeases + 8 {
 		pb := b.AcquirePixels(8, 8)
 		b.ReleasePixels(pb)
 	}
-	for _, l := range b.pixels.leases {
-		if l.pb.Width == 16 {
-			t.Fatalf("an idle buffer of an abandoned size is still pooled")
-		}
+	if b.pixels.HasWidth(16) {
+		t.Fatal("an idle buffer of an abandoned size is still pooled")
 	}
 }

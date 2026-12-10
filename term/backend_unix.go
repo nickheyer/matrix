@@ -28,27 +28,23 @@ import (
 // process ends the way it would have without one. A signal the process was started ignoring
 // (nohup) stays ignored, and Restore gives the signals their default effect back.
 type UnixTerminal struct {
-	in                 *os.File
-	out                *os.File
-	orig               *unix.Termios
-	mu                 sync.Mutex
-	raw                bool
-	altScreen          bool
-	mouseEnabled       bool
-	kittyPushed        bool
-	schemeNotifyPushed bool
-	caps               Capabilities
-	resizeCh           chan ResizeEvent
-	sigCh              chan os.Signal
-	endCh              chan os.Signal // SIGTERM, SIGHUP, SIGINT (see signalLoop)
-	endGrace           time.Duration  // how long the application has to close the terminal after one
-	ended              atomic.Bool    // handed back to the shell by handBack: no output, no raw mode
-	stopCh             chan struct{}
-	sigOnce            sync.Once
-	wakeR              *os.File
-	wakeW              *os.File
-	readWG             sync.WaitGroup
-	closed             bool
+	in       *os.File
+	out      *os.File
+	orig     *unix.Termios
+	mu       sync.Mutex
+	modes    ModeTracker
+	caps     Capabilities
+	resizeCh chan ResizeEvent
+	sigCh    chan os.Signal
+	endCh    chan os.Signal // SIGTERM, SIGHUP, SIGINT (see signalLoop)
+	endGrace time.Duration  // how long the application has to close the terminal after one
+	ended    atomic.Bool    // handed back to the shell by handBack: no output, no raw mode
+	stopCh   chan struct{}
+	sigOnce  sync.Once
+	wakeR    *os.File
+	wakeW    *os.File
+	readWG   sync.WaitGroup
+	closed   bool
 
 	// Output gate (see GateOutputOnSuspend). outMu serializes frame writes with the gate.
 	outMu sync.Mutex
@@ -94,24 +90,24 @@ func NewUnixTerminal(in, out *os.File) (*UnixTerminal, error) {
 		wakeR, wakeW = nil, nil
 	}
 	return &UnixTerminal{
-		in:        in,
-		out:       out,
-		altScreen: true,
-		caps:      DetectCapabilities(),
-		resizeCh:  make(chan ResizeEvent, 8),
-		sigCh:     make(chan os.Signal, 8),
-		endCh:     make(chan os.Signal, 4),
-		endGrace:  defaultEndGrace,
-		stopCh:    make(chan struct{}),
-		wakeR:     wakeR,
-		wakeW:     wakeW,
+		in:       in,
+		out:      out,
+		modes:    ModeTracker{AltScreen: true},
+		caps:     DetectCapabilities(),
+		resizeCh: make(chan ResizeEvent, 8),
+		sigCh:    make(chan os.Signal, 8),
+		endCh:    make(chan os.Signal, 4),
+		endGrace: defaultEndGrace,
+		stopCh:   make(chan struct{}),
+		wakeR:    wakeR,
+		wakeW:    wakeW,
 	}, nil
 }
 
 // SetAltScreen toggles alternate screen buffer usage (set false for inline CLI mode).
 func (t *UnixTerminal) SetAltScreen(enabled bool) {
 	t.mu.Lock()
-	t.altScreen = enabled
+	t.modes.AltScreen = enabled
 	t.inline.Store(!enabled)
 	t.mu.Unlock()
 }
@@ -135,25 +131,7 @@ func (t *UnixTerminal) ApplyCapabilities(caps Capabilities) {
 		caps.CellHeightPx = t.caps.CellHeightPx
 	}
 	t.caps = caps
-	if !t.raw {
-		return
-	}
-	var seq string
-	if caps.KittyKeyboard && !t.kittyPushed {
-		seq += SeqPushKittyKeyboard
-		t.kittyPushed = true
-	} else if !caps.KittyKeyboard && t.kittyPushed {
-		seq += SeqPopKittyKeyboard
-		t.kittyPushed = false
-	}
-	if caps.ColorSchemeNotify && !t.schemeNotifyPushed {
-		seq += SeqEnableColorSchemeNotify
-		t.schemeNotifyPushed = true
-	} else if !caps.ColorSchemeNotify && t.schemeNotifyPushed {
-		seq += SeqDisableColorSchemeNotify
-		t.schemeNotifyPushed = false
-	}
-	if seq != "" {
+	if seq := t.modes.SyncCapabilities(caps); seq != "" {
 		_, _ = t.writeControl(seq)
 	}
 }
@@ -210,7 +188,7 @@ func (t *UnixTerminal) EnterRaw() error {
 }
 
 func (t *UnixTerminal) enterRawLocked() error {
-	if t.raw {
+	if t.modes.Raw {
 		return nil
 	}
 	if t.ended.Load() {
@@ -238,60 +216,15 @@ func (t *UnixTerminal) enterRawLocked() error {
 	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, &raw); err != nil {
 		return err
 	}
-	t.raw = true
-
-	var seq string
-	if t.altScreen {
-		seq += SeqEnterAltScreen
-	}
-	seq += SeqHideCursor + SeqEnableBracketPaste + SeqEnableFocus
-	// Mouse reporting belongs to the alternate screen. An inline program does not know where
-	// on the screen its block is, so it could not map the reports to its cells - and capturing
-	// the mouse would take text selection and scrollback away from the terminal for nothing.
-	if t.caps.MouseSGR && t.altScreen {
-		seq += SeqEnableMouse
-		t.mouseEnabled = true
-	}
-	if t.caps.KittyKeyboard {
-		seq += SeqPushKittyKeyboard
-		t.kittyPushed = true
-	}
-	if t.caps.ColorSchemeNotify {
-		seq += SeqEnableColorSchemeNotify
-		t.schemeNotifyPushed = true
-	}
+	seq := t.modes.BeginEnter(t.caps)
 	_, _ = t.writeControl(seq)
 	return nil
 }
 
 func (t *UnixTerminal) restoreLocked() error {
-	if !t.raw {
+	seq := t.modes.EndRestore(t.caps.SyncHold)
+	if seq == "" {
 		return nil
-	}
-	t.raw = false
-
-	var seq string
-	if t.caps.SyncHold {
-		// The renderer may have left a synchronized update open ([DiffRenderer.SyncHold]); the
-		// shell must not inherit it on exit or suspend.
-		seq += SeqEndSyncOutput
-	}
-	if t.schemeNotifyPushed {
-		seq += SeqDisableColorSchemeNotify
-		t.schemeNotifyPushed = false
-	}
-	if t.kittyPushed {
-		seq += SeqPopKittyKeyboard
-		t.kittyPushed = false
-	}
-	seq += SeqDisableFocus + SeqDisableBracketPaste
-	if t.mouseEnabled {
-		seq += SeqDisableMouse
-		t.mouseEnabled = false
-	}
-	seq += SeqResetSGR + SeqShowCursor
-	if t.altScreen {
-		seq += SeqExitAltScreen
 	}
 	_, _ = t.writeControl(seq)
 
@@ -364,7 +297,7 @@ func (t *UnixTerminal) handBack(sig os.Signal) {
 	t.outMu.Unlock()
 
 	t.mu.Lock()
-	if !t.altScreen && t.raw {
+	if !t.modes.AltScreen && t.modes.Raw {
 		// An inline block stays on the screen. What the shell prints next starts below it:
 		// from the block's last row, which every inline frame saves, where a frame left the
 		// cursor inside the block.
@@ -402,7 +335,7 @@ func (t *UnixTerminal) suspend() {
 	t.outMu.Unlock()
 	// Cleanly restore shell state before suspending process (Ctrl+Z).
 	t.mu.Lock()
-	if parked && !t.altScreen && t.raw {
+	if parked && !t.modes.AltScreen && t.modes.Raw {
 		// An inline frame may have left the cursor inside its block (a focused input shows it
 		// there). Every inline frame saves the block's last row; going back to it makes the
 		// shell's "Stopped" message start below the block instead of inside it.

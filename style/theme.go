@@ -2,7 +2,44 @@ package style
 
 import "strings"
 
-// Theme defines a complete semantic design token system so apps look crisp and modern by default.
+// Variant selects unified semantic visual styling across widgets, badges, alerts, and surfaces.
+type Variant uint8
+
+// Variant constants select semantic visual emphasis.
+const (
+	VariantDefault Variant = iota
+	VariantPrimary
+	VariantSecondary
+	VariantGhost
+	VariantSuccess
+	VariantWarning
+	VariantDanger
+	VariantInfo
+)
+
+// SurfaceKind selects the visual elevation style of a container surface.
+type SurfaceKind uint8
+
+// SurfaceKind constants select flat, raised, inset, pressed, convex, or glass surfaces.
+const (
+	SurfaceFlat SurfaceKind = iota
+	SurfaceRaised
+	SurfaceInset
+	SurfacePressed
+	SurfaceConvex
+	SurfaceGlass
+)
+
+// SurfaceSpec describes semantic elevation and material options for pluggable surface renderers.
+type SurfaceSpec struct {
+	Kind      SurfaceKind
+	Elevation int // -5..+5 relative depth
+	Variant   Variant
+	Glass     bool
+	Pill      bool
+}
+
+// Theme defines a complete semantic design token system.
 type Theme struct {
 	Name         string
 	IsDark       bool
@@ -48,6 +85,31 @@ type Theme struct {
 	Backdrop      Color
 	GradientStart Color
 	GradientEnd   Color
+}
+
+// VariantColor returns the primary semantic foreground/accent color associated with v.
+func (t *Theme) VariantColor(v Variant) Color {
+	if t == nil {
+		return NoColor
+	}
+	switch v {
+	case VariantPrimary:
+		return t.Accent
+	case VariantSecondary:
+		return t.Secondary
+	case VariantSuccess:
+		return t.Success
+	case VariantWarning:
+		return t.Warning
+	case VariantDanger:
+		return t.Danger
+	case VariantInfo:
+		return t.Info
+	case VariantGhost:
+		return t.TextSecondary
+	default:
+		return t.TextPrimary
+	}
 }
 
 // TokyoNight is the default signature dark theme: crisp slate-navy surfaces with electric sapphire & violet accents.
@@ -240,11 +302,6 @@ var MatrixNeon = Theme{
 	GradientEnd:     Hex("#00d9f5"),
 }
 
-// BorderSharpOrRounded returns BorderRounded.
-//
-// Deprecated: it never chose between anything; use BorderRounded.
-func BorderSharpOrRounded() BorderKind { return BorderRounded }
-
 // GitHubLight is a clean, high-contrast light theme for bright terminals.
 var GitHubLight = Theme{
 	Name:            "GitHub Light",
@@ -299,13 +356,38 @@ func AllThemes() []*Theme {
 	return out
 }
 
-// ThemeByName finds a built-in theme by case-insensitive name, defaulting to TokyoNight.
+func normalizeThemeName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if r == ' ' || r == '-' || r == '_' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// ThemeByName finds a built-in theme ignoring case, spaces, dashes, and underscores,
+// defaulting to [TokyoNight] if unmatched.
 func ThemeByName(name string) *Theme {
-	needle := strings.ToLower(strings.TrimSpace(name))
+	needle := normalizeThemeName(name)
 	for _, t := range builtinThemes {
-		if strings.ToLower(t.Name) == needle {
+		if normalizeThemeName(t.Name) == needle {
 			return t
 		}
 	}
 	return &TokyoNight
+}
+
+// NextTheme returns the built-in theme following cur (wrapping around to [TokyoNight]).
+func NextTheme(cur *Theme) *Theme {
+	if len(builtinThemes) == 0 {
+		return &TokyoNight
+	}
+	for i, t := range builtinThemes {
+		if cur != nil && (t == cur || normalizeThemeName(t.Name) == normalizeThemeName(cur.Name)) {
+			return builtinThemes[(i+1)%len(builtinThemes)]
+		}
+	}
+	return builtinThemes[0]
 }

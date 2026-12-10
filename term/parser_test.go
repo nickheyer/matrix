@@ -3,11 +3,28 @@ package term
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
+
+func feedAll(data string) []Event {
+	var p InputParser
+	evs := p.Feed([]byte(data), false)
+	return append(evs, p.Feed(nil, true)...)
+}
+
+func feedBytewise(data string) []Event {
+	var p InputParser
+	var evs []Event
+	for i := range len(data) {
+		evs = append(evs, p.Feed([]byte{data[i]}, false)...)
+	}
+	return append(evs, p.Feed(nil, true)...)
+}
 
 func requireEvents(t *testing.T, input string, want ...Event) {
 	t.Helper()
@@ -390,5 +407,23 @@ func TestSplitPastePiecesAreSeamless(t *testing.T) {
 				t.Fatalf("round %d: CR LF split between pieces %d and %d", round, i, i+1)
 			}
 		}
+	}
+}
+
+func TestParseDroppedPaths(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "model one.stl")
+	f2 := filepath.Join(dir, "mesh.obj")
+	if err := os.WriteFile(f1, []byte("solid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte("v 0 0 0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	escaped := strings.ReplaceAll(f1, " ", `\ `)
+	input := escaped + " 'file://" + f2 + "' " + dir + " /nonexistent/file.glb"
+	got := ParseDroppedPaths(input)
+	if len(got) != 2 || got[0] != f1 || got[1] != f2 {
+		t.Fatalf("ParseDroppedPaths = %v, want [%q, %q]", got, f1, f2)
 	}
 }

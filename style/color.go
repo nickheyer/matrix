@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// ColorKind identifies how a Color value is represented.
+// ColorKind identifies how a [Color] value is represented.
 type ColorKind uint8
 
 // ColorKind constants identify the storage and encoding form of a [Color].
@@ -18,7 +18,7 @@ const (
 	ColorANSI16
 )
 
-// Color represents a terminal color with optional alpha channel for compositing.
+// Color represents a terminal color with an optional alpha channel for compositing.
 type Color struct {
 	R, G, B, A uint8
 	Index      uint8
@@ -52,8 +52,7 @@ func ANSI16(idx uint8) Color {
 }
 
 // Hex parses #RGB, #RRGGBB, or #RRGGBBAA hex strings (with or without leading '#').
-// Anything else - a wrong length, a character that is not a hex digit - is NoColor: a typo
-// in a color must not quietly turn into opaque black.
+// Invalid inputs return [NoColor].
 func Hex(s string) Color {
 	s = strings.TrimPrefix(strings.TrimSpace(s), "#")
 	switch len(s) {
@@ -68,7 +67,7 @@ func Hex(s string) Color {
 	case 6, 8:
 		var ch [4]uint8
 		ch[3] = 255
-		for i := 0; i < len(s)/2; i++ {
+		for i := range len(s) / 2 {
 			v, ok := hexByte(s[2*i], s[2*i+1])
 			if !ok {
 				return NoColor
@@ -81,7 +80,6 @@ func Hex(s string) Color {
 	}
 }
 
-// hexDigit returns the value of one hex digit; ok is false for any other character.
 func hexDigit(c byte) (v uint8, ok bool) {
 	switch {
 	case c >= '0' && c <= '9':
@@ -95,19 +93,18 @@ func hexDigit(c byte) (v uint8, ok bool) {
 	}
 }
 
-// hexByte returns the value of two hex digits; ok is false unless both are hex digits.
 func hexByte(hi, lo byte) (v uint8, ok bool) {
 	h, ok1 := hexDigit(hi)
 	l, ok2 := hexDigit(lo)
 	return h<<4 | l, ok1 && ok2
 }
 
-// IsSet returns true if the color is anything other than ColorNone.
+// IsSet reports whether the color is anything other than [ColorNone].
 func (c Color) IsSet() bool {
 	return c.Kind != ColorNone
 }
 
-// IsOpaque returns true if the color completely covers any underlying color.
+// IsOpaque reports whether the color completely covers any underlying color.
 func (c Color) IsOpaque() bool {
 	if c.Kind == ColorNone {
 		return false
@@ -127,7 +124,7 @@ func (c Color) WithAlpha(a uint8) Color {
 	return RGBA(r, g, b, a)
 }
 
-// ResolveRGB returns the approximate RGB triple for any Color kind.
+// ResolveRGB returns the approximate RGB triple for any [ColorKind].
 func (c Color) ResolveRGB() (uint8, uint8, uint8) {
 	switch c.Kind {
 	case ColorRGB:
@@ -141,33 +138,21 @@ func (c Color) ResolveRGB() (uint8, uint8, uint8) {
 	}
 }
 
-// The colors BlendOver assumes lie beneath everything when it is not told: a typical dark and
-// a typical light terminal background. The style package cannot know what the terminal's
-// default background really is; whoever does (the renderer, from the terminal's answer to an
-// OSC 11 query) passes it to BlendOverBackdrop instead.
+// AssumedDarkBackdrop and AssumedLightBackdrop are used by [Color.BlendOver] when the
+// underlying cell has no explicit background color.
 var (
 	AssumedDarkBackdrop  = RGB(18, 20, 28)
 	AssumedLightBackdrop = RGB(250, 250, 250)
 )
 
-// BlendOver performs Porter-Duff source-over compositing of c over dst, taking
-// AssumedDarkBackdrop for what lies beneath when dst names no color of its own (see
-// BlendOverBackdrop).
+// BlendOver performs Porter-Duff source-over compositing of c over dst using
+// [AssumedDarkBackdrop] when dst has no explicit background.
 func (c Color) BlendOver(dst Color) Color {
 	return c.BlendOverBackdrop(dst, AssumedDarkBackdrop)
 }
 
-// BlendOverBackdrop performs Porter-Duff source-over compositing of c over dst.
-//
-// A translucent c over an opaque dst gives the opaque mix. Over a dst that is translucent
-// itself the result is translucent too: its alpha is what the two cover together, and its
-// color the mix weighted by how much of each still shows, so that compositing the result over
-// whatever comes next gives the same as compositing dst and then c over it. An opaque c, a
-// palette color, hides dst; a fully transparent c, or no color, leaves it.
-//
-// When dst names no color of its own - NoColor, or Default, the terminal's default background -
-// backdrop is the color that is actually there. An unset backdrop stands for
-// AssumedDarkBackdrop.
+// BlendOverBackdrop performs Porter-Duff source-over compositing of c over dst, using backdrop
+// when dst is [NoColor] or [Default].
 func (c Color) BlendOverBackdrop(dst, backdrop Color) Color {
 	if c.Kind == ColorNone {
 		return dst
@@ -194,9 +179,7 @@ func (c Color) BlendOverBackdrop(dst, backdrop Color) Color {
 			uint8((uint32(c.B)*sa+uint32(db)*inv+127)/255),
 		)
 	}
-	// Translucent over translucent. With alphas as fractions: outA = sa + da*(1-sa), and each
-	// channel is (s*sa + d*da*(1-sa)) / outA. Everything below is scaled by 255.
-	rest := uint32(dst.A) * (255 - sa) // dst's share
+	rest := uint32(dst.A) * (255 - sa)
 	outA := sa*255 + rest
 	if outA == 0 {
 		return NoColor
@@ -233,6 +216,28 @@ func (c Color) Lerp(other Color, t float64) Color {
 	)
 }
 
+// ColorRamp builds a gradient slice of steps colors interpolated across stops.
+func ColorRamp(steps int, stops ...Color) []Color {
+	if steps <= 0 || len(stops) == 0 {
+		return nil
+	}
+	out := make([]Color, steps)
+	if len(stops) == 1 || steps == 1 {
+		for i := range out {
+			out[i] = stops[0]
+		}
+		return out
+	}
+	segments := len(stops) - 1
+	for i := range steps {
+		pos := (float64(i) / float64(steps-1)) * float64(segments)
+		idx := min(int(pos), segments-1)
+		localT := pos - float64(idx)
+		out[i] = stops[idx].Lerp(stops[idx+1], localT)
+	}
+	return out
+}
+
 // Lighten blends the color toward white by t in [0, 1].
 func (c Color) Lighten(t float64) Color {
 	return c.Lerp(RGB(255, 255, 255), t)
@@ -249,16 +254,30 @@ func (c Color) Luminance() float64 {
 	return (0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(b)) / 255.0
 }
 
+// ContrastRatio computes the WCAG 2.1 contrast ratio (>= 1.0) between c and other.
+func (c Color) ContrastRatio(other Color) float64 {
+	l1 := c.relativeLuminance()
+	l2 := other.relativeLuminance()
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
+}
+
+func (c Color) relativeLuminance() float64 {
+	r, g, b := c.ResolveRGB()
+	lr := srgbToLinear(float64(r) / 255.0)
+	lg := srgbToLinear(float64(g) / 255.0)
+	lb := srgbToLinear(float64(b) / 255.0)
+	return 0.2126*lr + 0.7152*lg + 0.0722*lb
+}
+
 // ToANSI256 converts an RGB color to its closest xterm-256 index.
 func (c Color) ToANSI256() uint8 {
-	if c.Kind == ColorANSI256 {
-		return c.Index
-	}
-	if c.Kind == ColorANSI16 {
+	if c.Kind == ColorANSI256 || c.Kind == ColorANSI16 {
 		return c.Index
 	}
 	r, g, b := c.ResolveRGB()
-	// Check grayscale ramp (232..255) vs 6x6x6 cube (16..231).
 	ri := cubeIndex(r)
 	gi := cubeIndex(g)
 	bi := cubeIndex(b)
@@ -268,9 +287,7 @@ func (c Color) ToANSI256() uint8 {
 	cubeDist := colorDistSq(r, g, b, cr, cg, cb)
 	cubeIdx := uint8(16 + 36*ri + 6*gi + bi)
 
-	// The gray nearest under colorDistSq is the metric-weighted mean (2r+4g+3b)/9; round it to the
-	// closest ramp step 8+10k. Pure black and white are cube entries, covered above.
-	weighted := 2*int(r) + 4*int(g) + 3*int(b) // 9 x weighted mean
+	weighted := 2*int(r) + 4*int(g) + 3*int(b)
 	step := min(max((weighted-72+45)/90, 0), 23)
 	grayIdx := uint8(232 + step)
 	grayVal := uint8(8 + 10*step)
@@ -289,7 +306,7 @@ func (c Color) ToANSI16() uint8 {
 	r, g, b := c.ResolveRGB()
 	bestIdx := uint8(0)
 	bestDist := uint32(math.MaxUint32)
-	for i := uint8(0); i < 16; i++ {
+	for i := range uint8(16) {
 		pr, pg, pb := ansi16ToRGB(i)
 		d := colorDistSq(r, g, b, pr, pg, pb)
 		if d < bestDist {
@@ -342,7 +359,6 @@ func colorDistSq(r1, g1, b1, r2, g2, b2 uint8) uint32 {
 	dr := int32(r1) - int32(r2)
 	dg := int32(g1) - int32(g2)
 	db := int32(b1) - int32(b2)
-	// Perceptually weighted Euclidean distance.
 	return uint32(2*dr*dr + 4*dg*dg + 3*db*db)
 }
 

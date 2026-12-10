@@ -124,7 +124,7 @@ func TestSecondEndSignalHandsTheTerminalBack(t *testing.T) {
 
 	e.waitOutput(t, SeqShowCursor+SeqExitAltScreen)
 	e.ut.mu.Lock()
-	raw := e.ut.raw
+	raw := e.ut.modes.Raw
 	e.ut.mu.Unlock()
 	if raw {
 		t.Fatal("the terminal is still in raw mode")

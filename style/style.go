@@ -102,7 +102,7 @@ func (b BorderKind) Glyphs() BorderGlyphs {
 	}
 }
 
-// UnitKind defines how a Dimension is measured.
+// UnitKind defines how a [Dimension] is measured.
 type UnitKind uint8
 
 // UnitKind constants identify whether a [Dimension] is auto, fixed cells, or percentage.
@@ -134,20 +134,12 @@ func (d Dimension) IsAuto() bool { return d.Unit == UnitAuto }
 func (d Dimension) Resolve(parent int) (int, bool) {
 	switch d.Unit {
 	case UnitCells:
-		v := int(d.Value)
-		if v < 0 {
-			v = 0
-		}
-		return v, true
+		return max(0, int(d.Value)), true
 	case UnitPercent:
 		if parent <= 0 {
 			return 0, true
 		}
-		v := int((d.Value * float64(parent)) / 100.0)
-		if v < 0 {
-			v = 0
-		}
-		return v, true
+		return max(0, int((d.Value*float64(parent))/100.0)), true
 	default:
 		return 0, false
 	}
@@ -218,16 +210,26 @@ const (
 	JustifySpaceEvenly
 )
 
-// AlignItems aligns items along the cross axis.
+// AlignItems aligns items along the cross axis (or grid cell axis).
+// The zero value [AlignAuto] inherits from the parent (or defaults to [AlignStretch] on containers).
 type AlignItems uint8
 
 // AlignItems constants align items along the cross axis (or grid cell axis).
 const (
-	AlignStretch AlignItems = iota
+	AlignAuto AlignItems = iota
+	AlignStretch
 	AlignStart
 	AlignCenter
 	AlignEnd
 )
+
+// OrDefault returns def when a is [AlignAuto], otherwise a.
+func (a AlignItems) OrDefault(def AlignItems) AlignItems {
+	if a == AlignAuto {
+		return def
+	}
+	return a
+}
 
 // Position controls normal flow, absolute overlay, or scroll-pinned sticky positioning.
 type Position uint8
@@ -249,30 +251,25 @@ const (
 	OverflowScroll
 )
 
-// MouseShape is the shape the mouse pointer takes while it is over a node, like the CSS cursor
-// property: a hand over something that can be clicked, an I-beam over text that can be edited,
-// arrows over a divider that can be dragged. Terminals that implement pointer shapes (OSC 22:
-// kitty, Ghostty, foot, xterm) show it; everywhere else it has no effect.
+// MouseShape is the CSS cursor keyword the mouse pointer takes while over a node (OSC 22).
 type MouseShape uint8
 
 // MouseShape constants name the pointer shapes after their CSS cursor keywords.
 const (
-	// MouseShapeAuto leaves the choice to the nearest ancestor that makes one. Where no ancestor
-	// does, the terminal shows its own pointer.
-	MouseShapeAuto       MouseShape = iota
-	MouseShapeDefault               // The platform's arrow
-	MouseShapePointer               // A hand: something that can be activated
-	MouseShapeText                  // An I-beam: text that can be edited or selected
-	MouseShapeCrosshair             // Precise selection
-	MouseShapeMove                  // Something that can be moved
-	MouseShapeGrab                  // Something that can be grabbed
-	MouseShapeGrabbing              // Something that is being dragged
-	MouseShapeResizeEW              // A divider that moves left and right
-	MouseShapeResizeNS              // A divider that moves up and down
-	MouseShapeNotAllowed            // The action is not available
-	MouseShapeWait                  // The application is busy
-	MouseShapeProgress              // Busy in the background; the interface still responds
-	MouseShapeHelp                  // Help is available
+	MouseShapeAuto MouseShape = iota
+	MouseShapeDefault
+	MouseShapePointer
+	MouseShapeText
+	MouseShapeCrosshair
+	MouseShapeMove
+	MouseShapeGrab
+	MouseShapeGrabbing
+	MouseShapeResizeEW
+	MouseShapeResizeNS
+	MouseShapeNotAllowed
+	MouseShapeWait
+	MouseShapeProgress
+	MouseShapeHelp
 )
 
 var mouseShapeNames = [...]string{
@@ -300,7 +297,7 @@ func (m MouseShape) String() string {
 	return mouseShapeNames[MouseShapeAuto]
 }
 
-// PointerEvents controls whether a node itself captures mouse hit-tests (children can still receive events).
+// PointerEvents controls whether a node itself captures mouse hit-tests.
 type PointerEvents uint8
 
 // PointerEvents constants control whether a node captures mouse hit tests.
@@ -320,8 +317,6 @@ const (
 )
 
 // TextWrap controls how overflowing text is wrapped or truncated.
-// The zero value (WrapWord) wraps cleanly at word boundaries (matching CSS white-space: normal)
-// so text is never silently lost off the edge of a container.
 type TextWrap uint8
 
 // TextWrap constants configure line wrapping and truncation behavior for text elements.
@@ -332,7 +327,16 @@ const (
 	WrapTruncate
 )
 
-// Style specifies layout, spacing, border, color, and typography properties for a VNode.
+// OptInt holds an optional integer offset without heap allocations.
+type OptInt struct {
+	Val int
+	Set bool
+}
+
+// Int constructs a set [OptInt] holding v.
+func Int(v int) OptInt { return OptInt{Val: v, Set: true} }
+
+// Style specifies layout, spacing, border, color, and typography properties for a node.
 type Style struct {
 	// Sizing
 	Width     Dimension
@@ -350,11 +354,10 @@ type Style struct {
 	FlexWrap       FlexWrap
 	JustifyContent JustifyContent
 	AlignItems     AlignItems
-	AlignSelf      AlignItems // 0 (AlignStretch) inherits parent unless explicitly overridden via HasAlignSelf
-	HasAlignSelf   bool
+	AlignSelf      AlignItems // AlignAuto inherits parent AlignItems
 	FlexGrow       float64
-	FlexShrink     float64 // Shrink factor; 0 (unset) means the CSS default of 1. Zero cannot be asked for here: set NoShrink instead
-	NoShrink       bool    // Never shrink below the flex base size (flex-shrink: 0); overrides FlexShrink
+	FlexShrink     float64 // 0 (unset) uses CSS default 1 unless NoShrink is true
+	NoShrink       bool    // Forces flex-shrink: 0
 	FlexBasis      Dimension
 	Gap            int
 	RowGap         int
@@ -366,13 +369,12 @@ type Style struct {
 	GridAutoColumns     GridTrack
 	GridAutoRows        GridTrack
 	GridAutoFlow        GridAutoFlow
-	GridColumn          int        // 1-based explicit start column (0 = auto)
-	GridRow             int        // 1-based explicit start row (0 = auto)
-	ColSpan             int        // Columns spanned (<=1 means 1)
-	RowSpan             int        // Rows spanned (<=1 means 1)
-	JustifyItems        AlignItems // Horizontal alignment inside grid cells (default AlignStretch)
-	JustifySelf         AlignItems // Override parent JustifyItems when HasJustifySelf is true
-	HasJustifySelf      bool
+	GridColumn          int
+	GridRow             int
+	ColSpan             int
+	RowSpan             int
+	JustifyItems        AlignItems // AlignAuto defaults to AlignStretch
+	JustifySelf         AlignItems // AlignAuto inherits parent JustifyItems
 
 	// Box model
 	Padding Edges
@@ -380,15 +382,15 @@ type Style struct {
 
 	// Positioning & Layering
 	Position      Position
-	Top           *int
-	Right         *int
-	Bottom        *int
-	Left          *int
+	Top           OptInt
+	Right         OptInt
+	Bottom        OptInt
+	Left          OptInt
 	ZIndex        int
 	Overflow      Overflow
 	PointerEvents PointerEvents
-	MouseShape    MouseShape // Shape of the mouse pointer over this node and its descendants
-	Layer         bool       // Promote subtree to a composited offscreen term.Buffer for fast blitting
+	MouseShape    MouseShape
+	Layer         bool
 
 	// Visuals
 	Border           BorderKind
@@ -411,26 +413,8 @@ type Style struct {
 	LinkURL   string
 }
 
-// IntPtr is a small helper for setting Top/Right/Bottom/Left offsets in Style literals.
-func IntPtr(v int) *int { return &v }
-
-func intPtrEqual(a, b *int) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-// Equal performs an exact, zero-allocation value comparison of two Style structs,
-// comparing pointer offsets by dereferenced value and grid track slices by element equality.
+// Equal performs an exact value comparison of two [Style] structs.
 func (s Style) Equal(o Style) bool {
-	if !intPtrEqual(s.Top, o.Top) || !intPtrEqual(s.Right, o.Right) ||
-		!intPtrEqual(s.Bottom, o.Bottom) || !intPtrEqual(s.Left, o.Left) {
-		return false
-	}
 	if !tracksEqual(s.GridTemplateColumns, o.GridTemplateColumns) ||
 		!tracksEqual(s.GridTemplateRows, o.GridTemplateRows) {
 		return false
@@ -447,7 +431,6 @@ func (s Style) Equal(o Style) bool {
 		s.JustifyContent == o.JustifyContent &&
 		s.AlignItems == o.AlignItems &&
 		s.AlignSelf == o.AlignSelf &&
-		s.HasAlignSelf == o.HasAlignSelf &&
 		s.FlexGrow == o.FlexGrow &&
 		s.FlexShrink == o.FlexShrink &&
 		s.NoShrink == o.NoShrink &&
@@ -464,10 +447,13 @@ func (s Style) Equal(o Style) bool {
 		s.RowSpan == o.RowSpan &&
 		s.JustifyItems == o.JustifyItems &&
 		s.JustifySelf == o.JustifySelf &&
-		s.HasJustifySelf == o.HasJustifySelf &&
 		s.Padding == o.Padding &&
 		s.Margin == o.Margin &&
 		s.Position == o.Position &&
+		s.Top == o.Top &&
+		s.Right == o.Right &&
+		s.Bottom == o.Bottom &&
+		s.Left == o.Left &&
 		s.ZIndex == o.ZIndex &&
 		s.Overflow == o.Overflow &&
 		s.PointerEvents == o.PointerEvents &&
@@ -491,15 +477,7 @@ func (s Style) Equal(o Style) bool {
 		s.LinkURL == o.LinkURL
 }
 
-// Merge returns s with every property that over sets laid over it: the way a widget combines
-// the style it would have by default (s) with the Style its caller passed (over). A property
-// is set when it differs from its zero value - a Dimension other than Auto, a Color other than
-// NoColor, a non-empty string or track list, a non-nil offset, true. So a caller can change
-// any default but cannot ask for a zero value in place of one (Overflow back to visible, Gap
-// back to 0, NoShrink off): a zero in over means "as the widget has it".
-//
-// Padding and Margin are each taken as a whole (all four edges), and AlignSelf and JustifySelf
-// together with the HasAlignSelf / HasJustifySelf that makes them count.
+// Merge returns s with every non-zero property of over laid on top.
 func (s Style) Merge(over Style) Style {
 	if !over.Width.IsAuto() {
 		s.Width = over.Width
@@ -531,11 +509,11 @@ func (s Style) Merge(over Style) Style {
 	if over.JustifyContent != 0 {
 		s.JustifyContent = over.JustifyContent
 	}
-	if over.AlignItems != 0 {
+	if over.AlignItems != AlignAuto {
 		s.AlignItems = over.AlignItems
 	}
-	if over.HasAlignSelf {
-		s.AlignSelf, s.HasAlignSelf = over.AlignSelf, true
+	if over.AlignSelf != AlignAuto {
+		s.AlignSelf = over.AlignSelf
 	}
 	if over.FlexGrow != 0 {
 		s.FlexGrow = over.FlexGrow
@@ -585,11 +563,11 @@ func (s Style) Merge(over Style) Style {
 	if over.RowSpan != 0 {
 		s.RowSpan = over.RowSpan
 	}
-	if over.JustifyItems != 0 {
+	if over.JustifyItems != AlignAuto {
 		s.JustifyItems = over.JustifyItems
 	}
-	if over.HasJustifySelf {
-		s.JustifySelf, s.HasJustifySelf = over.JustifySelf, true
+	if over.JustifySelf != AlignAuto {
+		s.JustifySelf = over.JustifySelf
 	}
 	if over.Padding != (Edges{}) {
 		s.Padding = over.Padding
@@ -600,16 +578,16 @@ func (s Style) Merge(over Style) Style {
 	if over.Position != 0 {
 		s.Position = over.Position
 	}
-	if over.Top != nil {
+	if over.Top.Set {
 		s.Top = over.Top
 	}
-	if over.Right != nil {
+	if over.Right.Set {
 		s.Right = over.Right
 	}
-	if over.Bottom != nil {
+	if over.Bottom.Set {
 		s.Bottom = over.Bottom
 	}
-	if over.Left != nil {
+	if over.Left.Set {
 		s.Left = over.Left
 	}
 	if over.ZIndex != 0 {

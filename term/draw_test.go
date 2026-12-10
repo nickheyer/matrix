@@ -4,14 +4,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nickheyer/matrix/graphics"
 	"github.com/nickheyer/matrix/style"
 )
 
-// coverTestImage builds a 5-cell-wide, 1-cell-tall image at 4x4 px per cell whose cells are:
-// 0,1 fully opaque; 2 half opaque / half transparent; 3 translucent; 4 fully transparent.
-func coverTestImage() *PixelBuffer {
+func coverTestImage() *graphics.PixelBuffer {
 	const cw, ch = 4, 4
-	pb := NewPixelBuffer(5*cw, ch)
+	pb := graphics.NewPixelBuffer(5*cw, ch)
 	for y := 0; y < ch; y++ {
 		for x := 0; x < 5*cw; x++ {
 			var a uint8
@@ -36,7 +35,7 @@ func TestImageCoverDegenerateInputsAndCacheBound(t *testing.T) {
 	if m := imageCoverFor(nil, 1, 2, 2); m != opaqueImageCover {
 		t.Fatalf("nil image must report opaque cover")
 	}
-	if m := imageCoverFor(NewPixelBuffer(4, 4), 1, 0, 1); m != opaqueImageCover {
+	if m := imageCoverFor(graphics.NewPixelBuffer(4, 4), 1, 0, 1); m != opaqueImageCover {
 		t.Fatalf("zero cols must report opaque cover")
 	}
 	if (&imageCoverMask{cols: 2, cells: []bool{true, false}}).opaqueAt(5, 5) {
@@ -44,7 +43,7 @@ func TestImageCoverDegenerateInputsAndCacheBound(t *testing.T) {
 	}
 
 	// More cells than pixels: every cell still samples at least one pixel.
-	tiny := NewPixelBuffer(1, 1)
+	tiny := graphics.NewPixelBuffer(1, 1)
 	if m := computeImageCover(tiny, 3, 2); m.all || m.opaqueAt(0, 0) {
 		t.Fatalf("transparent 1x1 image stretched over 3x2 cells must be non-opaque everywhere")
 	}
@@ -106,16 +105,14 @@ func tintCacheState() (entries, bytes int) {
 func TestTintCacheEvictsUntilUnderByteBudget(t *testing.T) {
 	const maxBytes = 64 << 10
 	withTintCacheLimits(t, 1000, maxBytes, func() {
-		small := NewPixelBuffer(2, 2) // 16 bytes a variant
-		big := NewPixelBuffer(64, 64) // 16 KiB a variant
-		full := PixelRect{W: 2, H: 2}
-		// Many small old variants...
+		small := graphics.NewPixelBuffer(2, 2)
+		big := graphics.NewPixelBuffer(64, 64)
+		full := graphics.PixelRect{W: 2, H: 2}
 		for i := 0; i < 40; i++ {
 			tintedPixels(small, uint64(1000+i), full, 1, 2, 3, 128)
 		}
-		// ...then large ones until the byte limit is crossed.
 		for i := 0; i < 5; i++ {
-			tintedPixels(big, uint64(2000+i), PixelRect{W: 64, H: 64}, 1, 2, 3, 128)
+			tintedPixels(big, uint64(2000+i), graphics.PixelRect{W: 64, H: 64}, 1, 2, 3, 128)
 			if _, bytes := tintCacheState(); bytes > maxBytes {
 				t.Fatalf("after large variant %d the cache holds %d bytes, limit %d", i, bytes, maxBytes)
 			}
@@ -124,9 +121,8 @@ func TestTintCacheEvictsUntilUnderByteBudget(t *testing.T) {
 		if bytes > maxBytes/2+len(big.Pix) {
 			t.Fatalf("eviction left %d bytes in %d entries, want about half of %d", bytes, entries, maxBytes)
 		}
-		// The variant added last survives its own eviction and is served from the cache.
-		pb1, h1 := tintedPixels(big, 2004, PixelRect{W: 64, H: 64}, 1, 2, 3, 128)
-		pb2, h2 := tintedPixels(big, 2004, PixelRect{W: 64, H: 64}, 1, 2, 3, 128)
+		pb1, h1 := tintedPixels(big, 2004, graphics.PixelRect{W: 64, H: 64}, 1, 2, 3, 128)
+		pb2, h2 := tintedPixels(big, 2004, graphics.PixelRect{W: 64, H: 64}, 1, 2, 3, 128)
 		if pb1 != pb2 || h1 != h2 {
 			t.Fatalf("the most recent variant was evicted by its own insertion")
 		}
@@ -137,16 +133,16 @@ func TestTintCacheEvictsUntilUnderByteBudget(t *testing.T) {
 // same identity every time, and does not push anything else out.
 func TestTintCacheSkipsVariantsLargerThanBudget(t *testing.T) {
 	withTintCacheLimits(t, 1000, 8<<10, func() {
-		small := NewPixelBuffer(2, 2)
+		small := graphics.NewPixelBuffer(2, 2)
 		for i := 0; i < 10; i++ {
-			tintedPixels(small, uint64(i), PixelRect{W: 2, H: 2}, 9, 9, 9, 100)
+			tintedPixels(small, uint64(i), graphics.PixelRect{W: 2, H: 2}, 9, 9, 9, 100)
 		}
 		before, _ := tintCacheState()
 
-		huge := NewPixelBuffer(64, 64) // 16 KiB > 8 KiB budget
+		huge := graphics.NewPixelBuffer(64, 64)
 		huge.Pix[3] = 255
-		pb1, h1 := tintedPixels(huge, 77, PixelRect{W: 64, H: 64}, 9, 9, 9, 100)
-		pb2, h2 := tintedPixels(huge, 77, PixelRect{W: 64, H: 64}, 9, 9, 9, 100)
+		pb1, h1 := tintedPixels(huge, 77, graphics.PixelRect{W: 64, H: 64}, 9, 9, 9, 100)
+		pb2, h2 := tintedPixels(huge, 77, graphics.PixelRect{W: 64, H: 64}, 9, 9, 9, 100)
 		if h1 != h2 {
 			t.Fatalf("an uncached variant changed identity between calls: %x vs %x", h1, h2)
 		}
@@ -163,17 +159,16 @@ func TestTintCacheSkipsVariantsLargerThanBudget(t *testing.T) {
 // The entry count is brought down to half its limit as well.
 func TestTintCacheEvictsUntilUnderEntryBudget(t *testing.T) {
 	withTintCacheLimits(t, 20, 1<<20, func() {
-		small := NewPixelBuffer(2, 2)
+		small := graphics.NewPixelBuffer(2, 2)
 		for i := 0; i < 21; i++ {
-			tintedPixels(small, uint64(i), PixelRect{W: 2, H: 2}, 9, 9, 9, 100)
+			tintedPixels(small, uint64(i), graphics.PixelRect{W: 2, H: 2}, 9, 9, 9, 100)
 		}
 		if entries, _ := tintCacheState(); entries > 10 {
 			t.Fatalf("eviction left %d entries, want at most 10", entries)
 		}
-		// Least recently used go first: the newest are still there.
 		tintCache.Lock()
-		_, newest := tintCache.m[tintCacheKey{hash: 20, w: 2, h: 2, region: PixelRect{W: 2, H: 2}, r: 9, g: 9, b: 9, a: 100}]
-		_, oldest := tintCache.m[tintCacheKey{hash: 0, w: 2, h: 2, region: PixelRect{W: 2, H: 2}, r: 9, g: 9, b: 9, a: 100}]
+		_, newest := tintCache.m[tintCacheKey{hash: 20, w: 2, h: 2, region: graphics.PixelRect{W: 2, H: 2}, r: 9, g: 9, b: 9, a: 100}]
+		_, oldest := tintCache.m[tintCacheKey{hash: 0, w: 2, h: 2, region: graphics.PixelRect{W: 2, H: 2}, r: 9, g: 9, b: 9, a: 100}]
 		tintCache.Unlock()
 		if !newest || oldest {
 			t.Fatalf("eviction is not least-recently-used: newest kept=%v, oldest kept=%v", newest, oldest)

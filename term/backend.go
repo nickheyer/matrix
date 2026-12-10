@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nickheyer/matrix/graphics"
 	"github.com/nickheyer/matrix/style"
 )
 
@@ -57,6 +58,18 @@ type Capabilities struct {
 	InTmux   bool // Running inside a tmux session
 	InScreen bool // Running inside a GNU screen session
 	InSSH    bool // Running inside an SSH session
+}
+
+// GraphicsCaps returns the graphics-subsystem projection of Capabilities.
+func (c Capabilities) GraphicsCaps() graphics.Caps {
+	return graphics.Caps{
+		Kitty:        c.KittyGraphics,
+		Sixel:        c.Sixel,
+		Sextant:      c.ColorProfile == style.ProfileTrueColor,
+		TrueColor:    c.ColorProfile == style.ProfileTrueColor,
+		CellWidthPx:  c.CellWidthPx,
+		CellHeightPx: c.CellHeightPx,
+	}
 }
 
 // Terminal abstracts raw terminal I/O so both real TTYs and headless test drivers

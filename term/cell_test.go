@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nickheyer/matrix/graphics"
 	"github.com/nickheyer/matrix/style"
 	"github.com/rivo/uniseg"
 )
@@ -42,137 +43,41 @@ func TestDrawBorderIsBoundedByTheClip(t *testing.T) {
 	}
 }
 
-func TestPlacementSourceRectHelpers(t *testing.T) {
-	pb := NewPixelBuffer(40, 20)
-	for i := range pb.Pix {
-		pb.Pix[i] = uint8(i)
-	}
-
-	if got := (ImagePlacement{}).SourceRect(); got != (PixelRect{}) || !got.Empty() {
-		t.Fatalf("nil-pixel placement source rect = %+v", got)
-	}
-	if (ImagePlacement{}).ResolvePixels(4, 4) != nil {
-		t.Fatal("nil-pixel placement must resolve to nil")
-	}
-	full := ImagePlacement{Pixels: pb}
-	if got := full.SourceRect(); got != (PixelRect{W: 40, H: 20}) {
-		t.Fatalf("full source rect = %+v", got)
-	}
-	if full.ResolvePixels(0, 0) != pb || full.ResolvePixels(40, 20) != pb {
-		t.Fatal("an uncropped, unscaled placement must resolve to the shared buffer itself")
-	}
-	crop := ImagePlacement{Pixels: pb, Src: PixelRect{X: 10, Y: 5, W: 20, H: 10}}
-	if got := crop.ResolvePixels(0, 0); got.Width != 20 || got.Height != 10 || got.Pix[0] != pb.Pix[(5*40+10)*4] {
-		t.Fatalf("cropped resolve mismatch: %dx%d", got.Width, got.Height)
-	}
-	if got := crop.ResolvePixels(40, 30); got.Width != 40 || got.Height != 30 {
-		t.Fatalf("scaled resolve = %dx%d, want 40x30", got.Width, got.Height)
-	}
-
-	src := PixelRect{W: 40, H: 20}
-	cells := Rect{X: 2, Y: 3, W: 4, H: 2}
-	// Adjacent cell columns map to adjacent, gap-free pixel crops.
-	left := subSourceRect(src, cells, Rect{X: 2, Y: 3, W: 1, H: 2})
-	rest := subSourceRect(src, cells, Rect{X: 3, Y: 3, W: 3, H: 2})
-	if left != (PixelRect{X: 0, Y: 0, W: 10, H: 20}) || rest != (PixelRect{X: 10, Y: 0, W: 30, H: 20}) {
-		t.Fatalf("sub crops = %+v / %+v", left, rest)
-	}
-	// Degenerate inputs never produce an empty or out-of-range crop.
-	tiny := PixelRect{W: 2, H: 1}
-	wide := Rect{X: 0, Y: 0, W: 8, H: 4}
-	for x := 0; x < 8; x++ {
-		for y := 0; y < 4; y++ {
-			got := subSourceRect(tiny, wide, Rect{X: x, Y: y, W: 1, H: 1})
-			if got.W < 1 || got.H < 1 || got.X < 0 || got.Y < 0 || got.X+got.W > 2 || got.Y+got.H > 1 {
-				t.Fatalf("cell (%d,%d) mapped to invalid crop %+v", x, y, got)
-			}
-		}
-	}
-	if got := subSourceRect(src, Rect{}, Rect{W: 1, H: 1}); got != src {
-		t.Fatalf("empty full rect must return src unchanged, got %+v", got)
-	}
-	if got := subSourceRect(PixelRect{}, cells, cells); got != (PixelRect{}) {
-		t.Fatalf("empty src must return src unchanged, got %+v", got)
-	}
-	if normalizeSourceRect(nil, src) != (PixelRect{}) || normalizeSourceRect(pb, PixelRect{W: 40, H: 20}) != (PixelRect{}) ||
-		normalizeSourceRect(pb, PixelRect{X: 1, W: 39, H: 20}) != (PixelRect{X: 1, W: 39, H: 20}) {
-		t.Fatal("normalizeSourceRect mismatch")
-	}
-}
-
 func TestOccludeAndDemoteHandleCropsFullCoverAndPixelLessPlacements(t *testing.T) {
 	b := NewBuffer(20, 8)
 	b.Clear(style.RGB(10, 10, 10))
-	pb := NewPixelBuffer(40, 32) // 10x4 cells at 4x8
+	pb := graphics.NewPixelBuffer(40, 32) // 10x4 cells at 4x8
 	pb.Clear(style.RGB(200, 50, 50))
-	b.Images = []ImagePlacement{
-		{ID: 1, Rect: Rect{0, 0, 10, 4}, Protocol: GraphicsKitty, Pixels: pb, Hash: 1},
-		{ID: 2, Rect: Rect{12, 0, 2, 2}, Protocol: GraphicsKitty}, // no pixels
-		{ID: 3, Rect: Rect{15, 5, 4, 2}, Protocol: GraphicsKitty, Pixels: pb, Hash: 1, Src: PixelRect{X: 0, Y: 0, W: 16, H: 16}},
+	b.Images = []graphics.Placement{
+		{ID: 1, Rect: Rect{W: 10, H: 4}, Protocol: graphics.ModeKitty, Pixels: pb, Hash: 1},
+		{ID: 2, Rect: Rect{X: 12, Y: 0, W: 2, H: 2}, Protocol: graphics.ModeKitty},
+		{ID: 3, Rect: Rect{X: 15, Y: 5, W: 4, H: 2}, Protocol: graphics.ModeKitty, Pixels: pb, Hash: 1, Src: graphics.PixelRect{X: 0, Y: 0, W: 16, H: 16}},
 	}
-	// Fully covering a placement removes it and leaves HalfBlock-coloured cells behind.
-	b.OccludeImagesInRect(Rect{15, 5, 4, 2})
+	b.OccludeImagesInRect(Rect{X: 15, Y: 5, W: 4, H: 2})
 	if len(b.Images) != 2 {
 		t.Fatalf("fully occluded placement should be removed, have %d", len(b.Images))
 	}
 	if bg := b.At(16, 5).BG; bg != style.RGB(200, 50, 50) {
 		t.Fatalf("occluded cell should carry the image colour, got %+v", bg)
 	}
-	// Occluding a pixel-less placement just drops it.
-	b.OccludeImagesInRect(Rect{12, 0, 1, 1})
+	b.OccludeImagesInRect(Rect{X: 12, Y: 0, W: 1, H: 1})
 	if len(b.Images) != 1 || b.Images[0].ID != 1 {
 		t.Fatalf("pixel-less placement should be dropped, have %+v", b.Images)
 	}
-	// Out-of-buffer and empty occluders are no-ops.
-	b.OccludeImagesInRect(Rect{100, 100, 2, 2})
+	b.OccludeImagesInRect(Rect{X: 100, Y: 100, W: 2, H: 2})
 	b.OccludeImagesInRect(Rect{})
 	if len(b.Images) != 1 {
 		t.Fatalf("no-op occluders changed placements: %+v", b.Images)
 	}
-	// A left-edge occluder leaves one cropped piece that covers the remainder exactly.
-	b.OccludeImagesInRect(Rect{0, 0, 4, 4})
-	if len(b.Images) != 1 || b.Images[0].Rect != (Rect{4, 0, 6, 4}) || b.Images[0].Src != (PixelRect{X: 16, Y: 0, W: 24, H: 32}) {
+	b.OccludeImagesInRect(Rect{W: 4, H: 4})
+	if len(b.Images) != 1 || b.Images[0].Rect != (Rect{X: 4, Y: 0, W: 6, H: 4}) || b.Images[0].Src != (graphics.PixelRect{X: 16, Y: 0, W: 24, H: 32}) {
 		t.Fatalf("unexpected piece after left-edge occlusion: %+v", b.Images)
 	}
-	// Demoting a cropped placement rasterizes only its visible crop.
-	b.DemoteImagesInRect(Rect{4, 0, 1, 1})
+	b.DemoteImagesInRect(Rect{X: 4, Y: 0, W: 1, H: 1})
 	if len(b.Images) != 0 || b.At(9, 3).BG != style.RGB(200, 50, 50) {
-		t.Fatalf("demote should rasterize the crop and drop the placement")
+		t.Fatal("demote should rasterize the crop and drop the placement")
 	}
 	b.DemoteImagesInRect(Rect{})
-}
-
-// A placement whose visible part resolves to no pixels at all is neither registered as stored
-// nor placed: no command names an image the terminal was never sent.
-func TestKittyStoreSkipsPlacementsThatResolveToNothing(t *testing.T) {
-	k := &kittyStore{}
-	// Wider than the terminal accepts, so only the visible crop is uploaded - and that crop
-	// lies outside the pixels.
-	wide := NewPixelBuffer(kittyMaxImageDimension+1, 1)
-	bad := ImagePlacement{
-		ID: 5, Rect: Rect{X: 1, Y: 1, W: 4, H: 1}, Protocol: GraphicsKitty,
-		Pixels: wide, Hash: 0xBAD, Src: PixelRect{X: 2 * kittyMaxImageDimension, Y: 0, W: 8, H: 1},
-	}
-	good := NewPixelBuffer(4, 4)
-	fill(good, 255)
-	ok := ImagePlacement{ID: 6, Rect: Rect{X: 1, Y: 3, W: 2, H: 1}, Protocol: GraphicsKitty, Pixels: good, Hash: good.ContentHash()}
-
-	out, emitted := k.encode(nil, []ImagePlacement{bad}, DefaultKittyStoreBudget, time.Unix(0, 0), nil)
-	if len(out) != 0 || emitted {
-		t.Fatalf("a placement with nothing to show produced %d bytes (emitted=%v): %q", len(out), emitted, out)
-	}
-	if len(k.images) != 0 || len(k.slots) != 0 || k.bytes != 0 {
-		t.Fatalf("store recorded %d images, %d slots, %d bytes for it", len(k.images), len(k.slots), k.bytes)
-	}
-
-	// It does not get in the way of the placements around it.
-	out, emitted = k.encode(nil, []ImagePlacement{bad, ok}, DefaultKittyStoreBudget, time.Unix(1, 0), nil)
-	if !emitted || strings.Count(string(out), "\x1b_Ga=t,") != 1 || strings.Count(string(out), "\x1b_Ga=p,") != 1 {
-		t.Fatalf("expected exactly one upload and one put for the valid placement: %q", out)
-	}
-	if len(k.images) != 1 || len(k.slots) != 1 {
-		t.Fatalf("store holds %d images and %d slots, want 1 and 1", len(k.images), len(k.slots))
-	}
 }
 
 func linkCell(b *Buffer, x, y int, r rune, url string) {

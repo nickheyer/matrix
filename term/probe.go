@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nickheyer/matrix/graphics/kitty"
 	"github.com/nickheyer/matrix/style"
 )
 
@@ -211,7 +212,7 @@ func (s *ProbeState) ApplyEvent(ev Event) (consumed bool, done bool) {
 		return true, false
 
 	case KittyGraphicsEvent:
-		if e.ID > 0 && IsKittyStoreImageID(uint32(e.ID)) {
+		if e.ID > 0 && kitty.IsStoreImageID(uint32(e.ID)) {
 			// A reply to one of the renderer's own image commands (e.g. ENOENT for a placement),
 			// not an answer to the capability query: it must never switch graphics support off.
 			return false, false

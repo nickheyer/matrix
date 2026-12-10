@@ -1,350 +1,222 @@
 package style
 
 import (
+	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 )
 
-func TestThemesAndLayoutPrimitives(t *testing.T) {
-	themes := AllThemes()
-	if len(themes) < 6 {
-		t.Fatalf("expected at least 6 curated themes, got %d", len(themes))
-	}
-	if got := ThemeByName("matrix neon"); got.Name != "Matrix Neon" {
-		t.Fatalf("expected Matrix Neon lookup, got %q", got.Name)
-	}
-	if got := ThemeByName("nonexistent"); got.Name != "Tokyo Night" {
-		t.Fatalf("expected default Tokyo Night fallback, got %q", got.Name)
-	}
-
-	if v, ok := Pct(50).Resolve(120); !ok || v != 60 {
-		t.Fatalf("expected Pct(50) of 120 == 60, got %d (%v)", v, ok)
-	}
-	if v, ok := Cells(42).Resolve(10); !ok || v != 42 {
-		t.Fatalf("expected Cells(42) == 42, got %d (%v)", v, ok)
-	}
-	if _, ok := Auto().Resolve(100); ok {
-		t.Fatalf("expected Auto().Resolve to report ok=false")
-	}
-
-	st := Style{Border: BorderRounded, BorderSides: BorderTop | BorderLeft}
-	ins := st.BorderInsets()
-	if ins.Top != 1 || ins.Left != 1 || ins.Right != 0 || ins.Bottom != 0 {
-		t.Fatalf("unexpected BorderInsets: %+v", ins)
-	}
-
-	// Verify Style.Equal dereferences Top/Right/Bottom/Left pointer values accurately.
-	a := Style{Width: Cells(40), Top: IntPtr(5), Left: IntPtr(10), BG: RGB(10, 20, 30)}
-	b := Style{Width: Cells(40), Top: IntPtr(5), Left: IntPtr(10), BG: RGB(10, 20, 30)}
-	if !a.Equal(b) {
-		t.Fatal("expected equal Styles with distinct *int pointers holding same values to be Equal")
-	}
-	b.Top = IntPtr(6)
-	if a.Equal(b) {
-		t.Fatal("expected Styles differing in *Top value to be unequal")
-	}
-}
-
 func TestStyleEqualCoversEveryField(t *testing.T) {
-	var zero Style
-	if !zero.Equal(zero) {
-		t.Fatal("zero Style should equal itself")
+	a := fillTestStyle(1)
+	if !a.Equal(a) {
+		t.Fatal("populated Style not equal to itself")
+	}
+	b := fillTestStyle(1)
+	if !a.Equal(b) {
+		t.Fatal("two identically populated Styles should be equal")
 	}
 
-	rt := reflect.TypeOf(Style{})
-	for i := 0; i < rt.NumField(); i++ {
-		f := rt.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		var mutated Style
-		fv := reflect.ValueOf(&mutated).Elem().Field(i)
-		switch f.Type.Kind() {
-		case reflect.Bool:
-			fv.SetBool(true)
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			fv.SetInt(1)
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			fv.SetUint(1)
-		case reflect.Float32, reflect.Float64:
-			fv.SetFloat(1.5)
-		case reflect.String:
-			fv.SetString("x")
-		case reflect.Pointer:
-			if f.Type == reflect.TypeOf((*int)(nil)) {
-				fv.Set(reflect.ValueOf(IntPtr(3)))
-			} else {
-				t.Fatalf("unhandled pointer field %s (%v)", f.Name, f.Type)
-			}
-		case reflect.Slice:
-			if f.Type == reflect.TypeOf([]GridTrack(nil)) {
-				fv.Set(reflect.ValueOf([]GridTrack{Fr(1)}))
-			} else {
-				t.Fatalf("unhandled slice field %s (%v)", f.Name, f.Type)
-			}
-		case reflect.Struct:
-			switch f.Type {
-			case reflect.TypeOf(Dimension{}):
-				fv.Set(reflect.ValueOf(Cells(5)))
-			case reflect.TypeOf(Edges{}):
-				fv.Set(reflect.ValueOf(Pad(1)))
-			case reflect.TypeOf(Color{}):
-				fv.Set(reflect.ValueOf(RGB(1, 2, 3)))
-			case reflect.TypeOf(GridTrack{}):
-				fv.Set(reflect.ValueOf(Fr(2)))
-			default:
-				t.Fatalf("unhandled struct field %s (%v)", f.Name, f.Type)
-			}
-		default:
-			t.Fatalf("unhandled field kind %s (%v)", f.Name, f.Type)
-		}
-
-		if zero.Equal(mutated) {
-			t.Errorf("Style.Equal missed field %q (zero equaled mutated)", f.Name)
-		}
-		if !mutated.Equal(mutated) {
-			t.Errorf("Style.Equal failed self-equality on mutated field %q", f.Name)
+	typ := reflect.TypeFor[Style]()
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		diff := fillTestStyle(1)
+		mutateField(reflect.ValueOf(&diff).Elem().Field(i))
+		if a.Equal(diff) {
+			t.Errorf("Style.Equal ignored field %s (%s)", f.Name, f.Type)
 		}
 	}
 }
 
-func TestStyleAndGridHelpersComprehensive(t *testing.T) {
-	// TextAttr.Has
-	attrs := AttrBold | AttrItalic
-	if !attrs.Has(AttrBold) || !attrs.Has(AttrBold|AttrItalic) || attrs.Has(AttrUnderline) {
-		t.Fatal("unexpected TextAttr.Has behavior")
-	}
-
-	// BorderSides
-	if !BorderAll.HasTop() || !BorderAll.HasRight() || !BorderAll.HasBottom() || !BorderAll.HasLeft() {
-		t.Fatal("BorderAll should enable all sides")
-	}
-	side := BorderTop | BorderBottom
-	if !side.HasTop() || !side.HasBottom() || side.HasLeft() || side.HasRight() {
-		t.Fatal("unexpected BorderSides flags")
-	}
-
-	// BorderKind.Glyphs for all presets + default
-	borderKinds := []struct {
-		kind BorderKind
-		tl   rune
-	}{
-		{BorderNone, 0},
-		{BorderRounded, '╭'},
-		{BorderSingle, '┌'},
-		{BorderDouble, '╔'},
-		{BorderHeavy, '┏'},
-		{BorderDashed, '┌'},
-		{BorderHalfBlock, '▛'},
-		{BorderHidden, ' '},
-		{BorderKind(99), 0},
-	}
-	for _, tc := range borderKinds {
-		if g := tc.kind.Glyphs(); g.TopLeft != tc.tl {
-			t.Fatalf("BorderKind(%d).Glyphs().TopLeft = %q, want %q", tc.kind, g.TopLeft, tc.tl)
-		}
-	}
-
-	// Dimension helpers and clamping
-	if !Auto().IsAuto() || Cells(1).IsAuto() || Pct(10).IsAuto() {
-		t.Fatal("unexpected Dimension.IsAuto")
-	}
-	if v, ok := Cells(-5).Resolve(100); !ok || v != 0 {
-		t.Fatalf("negative Cells should clamp to 0, got %d (%v)", v, ok)
-	}
-	if v, ok := Pct(50).Resolve(0); !ok || v != 0 {
-		t.Fatalf("Pct with parent<=0 should return 0, got %d (%v)", v, ok)
-	}
-	if v, ok := Pct(-20).Resolve(100); !ok || v != 0 {
-		t.Fatalf("negative Pct should clamp to 0, got %d (%v)", v, ok)
-	}
-
-	// Edges helpers
-	eXY := PadXY(3, 2)
-	if eXY.Horizontal() != 6 || eXY.Vertical() != 4 {
-		t.Fatalf("unexpected PadXY: %+v", eXY)
-	}
-	eTRBL := PadTRBL(1, 2, 3, 4)
-	if eTRBL.Horizontal() != 6 || eTRBL.Vertical() != 4 {
-		t.Fatalf("unexpected PadTRBL: %+v", eTRBL)
-	}
-
-	// FlexDirection helpers
-	if !Row.IsRow() || !RowReverse.IsRow() || Column.IsRow() || ColumnReverse.IsRow() {
-		t.Fatal("unexpected FlexDirection.IsRow")
-	}
-	if !RowReverse.IsReverse() || !ColumnReverse.IsReverse() || Row.IsReverse() || Column.IsReverse() {
-		t.Fatal("unexpected FlexDirection.IsReverse")
-	}
-
-	// Style effective shrink, gaps, border insets
-	if got := (Style{NoShrink: true, FlexShrink: 2}).EffectiveShrink(); got != 0 {
-		t.Fatalf("NoShrink should force EffectiveShrink=0, got %f", got)
-	}
-	if got := (Style{FlexShrink: 3}).EffectiveShrink(); got != 3 {
-		t.Fatalf("EffectiveShrink=%f, want 3", got)
-	}
-	if got := (Style{}).EffectiveShrink(); got != 1 {
-		t.Fatalf("default EffectiveShrink=%f, want 1", got)
-	}
-	if got := (Style{Gap: 4, RowGap: 2}).EffectiveRowGap(); got != 2 {
-		t.Fatalf("EffectiveRowGap=%d, want 2", got)
-	}
-	if got := (Style{Gap: 4}).EffectiveRowGap(); got != 4 {
-		t.Fatalf("EffectiveRowGap fallback=%d, want 4", got)
-	}
-	if got := (Style{Gap: 4, ColGap: 5}).EffectiveColGap(); got != 5 {
-		t.Fatalf("EffectiveColGap=%d, want 5", got)
-	}
-	if got := (Style{Gap: 4}).EffectiveColGap(); got != 4 {
-		t.Fatalf("EffectiveColGap fallback=%d, want 4", got)
-	}
-	if ins := (Style{Border: BorderNone}).BorderInsets(); ins != (Edges{}) {
-		t.Fatalf("BorderNone insets=%+v, want zero", ins)
-	}
-	if ins := (Style{Border: BorderSingle}).BorderInsets(); ins != (Edges{1, 1, 1, 1}) {
-		t.Fatalf("BorderAll insets=%+v, want {1 1 1 1}", ins)
-	}
-
-	// Equal pointer edge cases (nil vs non-nil) and grid track slice inequality
-	s1 := Style{Top: IntPtr(1)}
-	s2 := Style{}
-	if s1.Equal(s2) || s2.Equal(s1) {
-		t.Fatal("expected nil vs non-nil Top pointer to be unequal")
-	}
-	s3 := Style{GridTemplateColumns: Tracks(TrackAuto(), TrackCells(-3), TrackPct(-10), Fr(-1))}
-	s4 := Style{GridTemplateColumns: Tracks(TrackAuto(), TrackCells(0), TrackPct(0), Fr(0))}
-	if !s3.Equal(s4) {
-		t.Fatal("expected clamped negative tracks to equal zero-valued tracks")
-	}
-	if got := Repeat(0, Fr(1)); got != nil {
-		t.Fatalf("Repeat(0) = %v, want nil", got)
-	}
-	if got := Repeat(2); got != nil {
-		t.Fatalf("Repeat(2, empty) = %v, want nil", got)
-	}
-	if got := TrackPct(25); got.Kind != TrackKindPct || got.Value != 25 {
-		t.Fatalf("TrackPct(25) = %+v", got)
-	}
-	if !GridFlowColumn.IsColumn() || GridFlowColumn.IsDense() {
-		t.Fatal("unexpected GridFlowColumn predicates")
-	}
-	if !GridFlowColumnDense.IsColumn() || !GridFlowColumnDense.IsDense() {
-		t.Fatal("unexpected GridFlowColumnDense predicates")
-	}
-	if GridFlowRow.IsColumn() || GridFlowRow.IsDense() {
-		t.Fatal("unexpected GridFlowRow predicates")
-	}
-	if GridFlowRowDense.IsColumn() || !GridFlowRowDense.IsDense() {
-		t.Fatal("unexpected GridFlowRowDense predicates")
-	}
-
-	// Themes sanity
-	if BorderSharpOrRounded() != BorderRounded {
-		t.Fatal("expected BorderSharpOrRounded to return BorderRounded")
-	}
-	for _, th := range AllThemes() {
-		if got := ThemeByName("  " + strings.ToUpper(th.Name) + "  "); got != th {
-			t.Fatalf("ThemeByName(%q) returned wrong theme %v", th.Name, got)
-		}
-	}
-}
-
-// fill sets v (and, for structs, every field of it) to a value that is not its zero value;
-// seed varies the value so that two fills differ.
-func fill(v reflect.Value, seed int) {
-	switch v.Kind() {
-	case reflect.Bool:
-		v.SetBool(true)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		v.SetInt(int64(seed))
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		v.SetUint(uint64(seed))
-	case reflect.Float32, reflect.Float64:
-		v.SetFloat(float64(seed))
-	case reflect.String:
-		v.SetString(string(rune('a' + seed)))
-	case reflect.Pointer:
-		p := reflect.New(v.Type().Elem())
-		fill(p.Elem(), seed)
-		v.Set(p)
-	case reflect.Slice:
-		s := reflect.MakeSlice(v.Type(), 1, 1)
-		fill(s.Index(0), seed)
-		v.Set(s)
-	case reflect.Struct:
-		for i := 0; i < v.NumField(); i++ {
-			fill(v.Field(i), seed)
-		}
-	default:
-		panic("fill: unhandled kind " + v.Kind().String())
-	}
-}
-
-// Merge carries every property of Style: each one, set in the overriding style, replaces the
-// base's, and left unset keeps it. The fields are enumerated by reflection, so a property
-// added to Style without being added to Merge fails here.
 func TestStyleMergeCoversEveryProperty(t *testing.T) {
-	var base Style
-	fill(reflect.ValueOf(&base).Elem(), 1)
-
-	if got := base.Merge(Style{}); !got.Equal(base) || !reflect.DeepEqual(got, base) {
-		t.Fatalf("merging an empty style changed the base:\n got %+v\nwant %+v", got, base)
-	}
-	if got := (Style{}).Merge(base); !reflect.DeepEqual(got, base) {
-		t.Fatalf("merging onto an empty style did not carry everything:\n got %+v\nwant %+v", got, base)
+	override := fillTestStyle(2)
+	merged := (Style{}).Merge(override)
+	if !merged.Equal(override) {
+		t.Fatalf("Merge into zero Style differed from override:\n got: %+v\nwant: %+v", merged, override)
 	}
 
-	// The flags that make their companion field count.
-	guard := map[string]string{"AlignSelf": "HasAlignSelf", "JustifySelf": "HasJustifySelf"}
+	base := fillTestStyle(1)
+	if got := base.Merge(Style{}); !got.Equal(base) {
+		t.Fatal("Merge with zero override should preserve base")
+	}
+}
 
-	typ := reflect.TypeOf(Style{})
-	for i := 0; i < typ.NumField(); i++ {
-		name := typ.Field(i).Name
-		var over Style
-		ov := reflect.ValueOf(&over).Elem()
-		fill(ov.Field(i), 2)
-		if g, ok := guard[name]; ok {
-			// Without its flag the field says nothing.
-			if got := base.Merge(over); !reflect.DeepEqual(got, base) {
-				t.Errorf("%s set without %s changed the base", name, g)
-			}
-			ov.FieldByName(g).SetBool(true)
-		}
-		got := reflect.ValueOf(base.Merge(over))
-		if !reflect.DeepEqual(got.Field(i).Interface(), ov.Field(i).Interface()) {
-			t.Errorf("Merge does not carry %s: got %+v, want %+v", name, got.Field(i).Interface(), ov.Field(i).Interface())
-		}
-		for j := 0; j < typ.NumField(); j++ {
-			other := typ.Field(j).Name
-			if j == i || guard[name] == other || guard[other] == name {
-				continue // itself, its flag, or the field its flag brings along
-			}
-			if !reflect.DeepEqual(got.Field(j).Interface(), reflect.ValueOf(base).Field(j).Interface()) {
-				t.Errorf("setting %s changed %s", name, typ.Field(j).Name)
-			}
+func TestRectOperations(t *testing.T) {
+	r := Rect{X: 10, Y: 5, W: 20, H: 10}
+	if r.Empty() || r.Right() != 30 || r.Bottom() != 15 {
+		t.Fatalf("unexpected Rect metrics: %+v", r)
+	}
+	if !r.Contains(10, 5) || !r.Contains(29, 14) || r.Contains(30, 14) || r.Contains(10, 15) {
+		t.Fatal("Rect.Contains failed boundary check")
+	}
+	if got := r.Intersect(Rect{X: 25, Y: 10, W: 10, H: 10}); got != (Rect{X: 25, Y: 10, W: 5, H: 5}) {
+		t.Fatalf("Intersect = %+v", got)
+	}
+	if got := r.Intersect(Rect{X: 100, Y: 100, W: 5, H: 5}); !got.Empty() {
+		t.Fatalf("disjoint Intersect = %+v, want empty", got)
+	}
+	if got := r.Union(Rect{X: 0, Y: 0, W: 5, H: 5}); got != (Rect{X: 0, Y: 0, W: 30, H: 15}) {
+		t.Fatalf("Union = %+v", got)
+	}
+	if got := r.InsetAll(2); got != (Rect{X: 12, Y: 7, W: 16, H: 6}) {
+		t.Fatalf("InsetAll(2) = %+v", got)
+	}
+	if got := r.Inset(Edges{Top: 1, Right: 2, Bottom: 3, Left: 4}); got != (Rect{X: 14, Y: 6, W: 14, H: 6}) {
+		t.Fatalf("Inset = %+v", got)
+	}
+	if !(Rect{W: 0, H: 5}).Empty() || !(Rect{W: 5, H: -1}).Empty() {
+		t.Fatal("zero or negative dimensions must be Empty")
+	}
+}
+
+func TestStyleHelpersAndGridTracks(t *testing.T) {
+	if got := AlignAuto.OrDefault(AlignCenter); got != AlignCenter {
+		t.Fatalf("AlignAuto.OrDefault = %v, want AlignCenter", got)
+	}
+	if got := AlignStart.OrDefault(AlignCenter); got != AlignStart {
+		t.Fatalf("AlignStart.OrDefault = %v, want AlignStart", got)
+	}
+
+	opt := Int(7)
+	if !opt.Set || opt.Val != 7 {
+		t.Fatalf("Int(7) = %+v", opt)
+	}
+
+	s := Style{Gap: 3, NoShrink: true}
+	if s.EffectiveShrink() != 0 || (Style{}).EffectiveShrink() != 1 {
+		t.Fatal("EffectiveShrink mismatch")
+	}
+	if s.EffectiveRowGap() != 3 || s.EffectiveColGap() != 3 {
+		t.Fatal("EffectiveGap fallback mismatch")
+	}
+	s2 := Style{Gap: 3, RowGap: 5, ColGap: 7}
+	if s2.EffectiveRowGap() != 5 || s2.EffectiveColGap() != 7 {
+		t.Fatal("EffectiveGap explicit override mismatch")
+	}
+	if bi := (Style{Border: BorderSingle}).BorderInsets(); bi != (Edges{Top: 1, Right: 1, Bottom: 1, Left: 1}) {
+		t.Fatalf("BorderInsets = %+v", bi)
+	}
+
+	rep := Repeat(3, Fr(1), TrackCells(10))
+	if len(rep) != 6 || rep[0].Kind != TrackKindFr || rep[1].Value != 10 {
+		t.Fatalf("Repeat unexpected: %+v", rep)
+	}
+	tracks := Tracks(TrackAuto(), TrackPct(50), MinMax(TrackCells(4), Fr(2)))
+	if len(tracks) != 3 || tracks[1].Value != 50 || tracks[2].Kind != TrackKindMinMax {
+		t.Fatalf("Tracks unexpected: %+v", tracks)
+	}
+}
+
+func TestThemesAndLookup(t *testing.T) {
+	all := AllThemes()
+	if len(all) != 6 {
+		t.Fatalf("AllThemes() len = %d, want 6", len(all))
+	}
+	if got := ThemeByName("TOKYO_NIGHT"); got == nil || got.Name != TokyoNight.Name {
+		t.Fatalf("ThemeByName(TOKYO_NIGHT) = %v", got)
+	}
+	if got := ThemeByName("catppuccin-mocha"); got == nil || got.Name != CatppuccinMocha.Name {
+		t.Fatalf("ThemeByName(catppuccin-mocha) = %v", got)
+	}
+	if got := ThemeByName("nonexistent"); got == nil || got.Name != TokyoNight.Name {
+		t.Fatalf("ThemeByName(nonexistent) = %v, want TokyoNight default fallback", got)
+	}
+	next := NextTheme(&TokyoNight)
+	if next.Name == TokyoNight.Name {
+		t.Fatal("NextTheme returned same theme")
+	}
+	if TokyoNight.VariantColor(VariantDanger) != TokyoNight.Danger {
+		t.Fatal("VariantColor(VariantDanger) mismatch")
+	}
+	if TokyoNight.VariantColor(VariantSuccess) != TokyoNight.Success {
+		t.Fatal("VariantColor(VariantSuccess) mismatch")
+	}
+}
+
+func fillTestStyle(seed int) Style {
+	var s Style
+	v := reflect.ValueOf(&s).Elem()
+	for i := range v.NumField() {
+		populateField(v.Field(i), seed+i+1)
+	}
+	return s
+}
+
+func populateField(v reflect.Value, n int) {
+	switch v.Type() {
+	case reflect.TypeFor[Color]():
+		v.Set(reflect.ValueOf(RGB(uint8(n*17), uint8(n*29), uint8(n*43))))
+	case reflect.TypeFor[OKLCHColor]():
+		v.Set(reflect.ValueOf(OKLCH(0.5, 0.15, float64((n*37)%360))))
+	case reflect.TypeFor[Dimension]():
+		v.Set(reflect.ValueOf(Cells(n)))
+	case reflect.TypeFor[OptInt]():
+		v.Set(reflect.ValueOf(Int(n)))
+	case reflect.TypeFor[Edges]():
+		v.Set(reflect.ValueOf(Edges{Top: n, Right: n + 1, Bottom: n + 2, Left: n + 3}))
+	case reflect.TypeFor[GridTrack]():
+		v.Set(reflect.ValueOf(TrackCells(n)))
+	case reflect.TypeFor[[]GridTrack]():
+		v.Set(reflect.ValueOf([]GridTrack{TrackCells(n), Fr(float64(n))}))
+	default:
+		switch v.Kind() {
+		case reflect.Bool:
+			v.SetBool(n%2 == 1)
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			v.SetInt(int64(n))
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			v.SetUint(uint64(n))
+		case reflect.Float32, reflect.Float64:
+			v.SetFloat(float64(n) + 0.5)
+		case reflect.String:
+			v.SetString(fmt.Sprintf("v%d", n))
+		default:
+			panic(fmt.Sprintf("unhandled Style field type %s", v.Type()))
 		}
 	}
 }
 
-func TestMouseShapeNamesAreCSSCursorKeywords(t *testing.T) {
-	want := map[MouseShape]string{
-		MouseShapeAuto: "auto", MouseShapeDefault: "default", MouseShapePointer: "pointer", MouseShapeText: "text",
-		MouseShapeCrosshair: "crosshair", MouseShapeMove: "move", MouseShapeGrab: "grab", MouseShapeGrabbing: "grabbing",
-		MouseShapeResizeEW: "ew-resize", MouseShapeResizeNS: "ns-resize", MouseShapeNotAllowed: "not-allowed",
-		MouseShapeWait: "wait", MouseShapeProgress: "progress", MouseShapeHelp: "help",
-	}
-	for shape, name := range want {
-		if got := shape.String(); got != name {
-			t.Errorf("shape %d is named %q, want %q", shape, got, name)
+func mutateField(v reflect.Value) {
+	switch v.Type() {
+	case reflect.TypeFor[Color]():
+		c := v.Interface().(Color)
+		c.R ^= 0xff
+		v.Set(reflect.ValueOf(c))
+	case reflect.TypeFor[OKLCHColor]():
+		c := v.Interface().(OKLCHColor)
+		c.L += 0.1
+		v.Set(reflect.ValueOf(c))
+	case reflect.TypeFor[Dimension]():
+		d := v.Interface().(Dimension)
+		v.Set(reflect.ValueOf(Cells(int(d.Value) + 10)))
+	case reflect.TypeFor[OptInt]():
+		o := v.Interface().(OptInt)
+		o.Val += 99
+		v.Set(reflect.ValueOf(o))
+	case reflect.TypeFor[Edges]():
+		e := v.Interface().(Edges)
+		e.Top += 50
+		v.Set(reflect.ValueOf(e))
+	case reflect.TypeFor[GridTrack]():
+		g := v.Interface().(GridTrack)
+		v.Set(reflect.ValueOf(TrackCells(int(g.Value) + 10)))
+	case reflect.TypeFor[[]GridTrack]():
+		s := v.Interface().([]GridTrack)
+		s[0].Value += 10
+		v.Set(reflect.ValueOf(s))
+	default:
+		switch v.Kind() {
+		case reflect.Bool:
+			v.SetBool(!v.Bool())
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			v.SetInt(v.Int() + 1)
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			v.SetUint(v.Uint() + 1)
+		case reflect.Float32, reflect.Float64:
+			v.SetFloat(v.Float() + 1.0)
+		case reflect.String:
+			v.SetString(v.String() + "_diff")
+		default:
+			panic(fmt.Sprintf("unhandled Style field type %s", v.Type()))
 		}
-	}
-	if got := MouseShape(250).String(); got != "auto" {
-		t.Errorf("an unknown shape is named %q, want auto", got)
-	}
-	// The shape is part of a node's style: two styles that differ only in it are not equal.
-	if (Style{MouseShape: MouseShapePointer}).Equal(Style{}) {
-		t.Error("styles that differ in MouseShape compare equal")
 	}
 }

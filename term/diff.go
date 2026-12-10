@@ -7,6 +7,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nickheyer/matrix/graphics"
+	"github.com/nickheyer/matrix/graphics/kitty"
+	"github.com/nickheyer/matrix/graphics/sixel"
 	"github.com/nickheyer/matrix/style"
 )
 
@@ -45,7 +48,7 @@ type prevSixelState struct {
 	ID   uint32
 	Rect Rect
 	Hash uint64
-	Src  PixelRect
+	Src  graphics.PixelRect
 }
 
 // dirtyRun is a horizontal span of cells rewritten during the current frame.
@@ -112,7 +115,7 @@ type DiffRenderer struct {
 	cursorShown  bool
 	cursorAt     CursorState
 	cursorStyled bool // A DECSCUSR shape was sent; ClearGraphics resets it on exit
-	kitty        kittyStore
+	kitty        kitty.Store
 	prevSixel    []prevSixelState
 	sixelStale   bool // Re-emit every Sixel image on the next frame
 
@@ -264,7 +267,7 @@ func (d *DiffRenderer) appendInlineLayout(buf []byte, height int) []byte {
 // passes through a state with a surface missing; if the terminal had already dropped the old
 // images those frees are harmless no-ops. Sixel images are re-emitted as well.
 func (d *DiffRenderer) InvalidateGraphics() {
-	d.kitty.invalidate()
+	d.kitty.Invalidate()
 	d.sixelStale = true
 }
 
@@ -275,13 +278,13 @@ func (d *DiffRenderer) InvalidateGraphics() {
 // forgotten are ignored. An image the terminal refuses again right after a fresh upload is
 // drawn with the HalfBlock text fallback for a while instead of being retried forever.
 func (d *DiffRenderer) ReportGraphicsError(imageID uint32) bool {
-	return d.kitty.reportError(imageID, d.clock())
+	return d.kitty.ReportError(imageID, d.clock())
 }
 
 // GraphicsLossPending reports whether the terminal has reported losing a stored image since
 // the last [DiffRenderer.InvalidateGraphics].
 func (d *DiffRenderer) GraphicsLossPending() bool {
-	return d.kitty.lossPending
+	return d.kitty.LossPending()
 }
 
 func (d *DiffRenderer) clock() time.Time {
@@ -298,7 +301,10 @@ func (d *DiffRenderer) demoteRejectedImages(now time.Time) {
 	kept := d.Back.Images[:0]
 	for i := range d.Back.Images {
 		img := d.Back.Images[i]
-		if validKittyPlacement(&img) && d.kitty.rejected(planKittyUpload(&img).key, now) {
+		pb := img.Pixels
+		validKitty := img.Protocol == graphics.ModeKitty && pb != nil && pb.Width > 0 && pb.Height > 0 &&
+			len(pb.Pix) >= pb.Width*pb.Height*4 && !img.Rect.Empty()
+		if validKitty && d.kitty.Rejected(kitty.PlanUpload(&img).Key, now) {
 			d.Back.blitPlacementCells(img, img.Rect)
 			continue
 		}
@@ -321,8 +327,8 @@ func (d *DiffRenderer) keepSixelOffLastRow() {
 		return
 	}
 	for i := range d.Back.Images {
-		if img := &d.Back.Images[i]; img.Protocol == GraphicsSixel && img.Rect.Y+img.Rect.H > last {
-			d.Back.OccludeProtocolImagesInRect(Rect{X: 0, Y: last, W: d.Back.Width, H: 1}, GraphicsSixel)
+		if img := &d.Back.Images[i]; img.Protocol == graphics.ModeSixel && img.Rect.Y+img.Rect.H > last {
+			d.Back.OccludeProtocolImagesInRect(Rect{X: 0, Y: last, W: d.Back.Width, H: 1}, graphics.ModeSixel)
 			return
 		}
 	}
@@ -345,10 +351,10 @@ func (d *DiffRenderer) ClearGraphics(w io.Writer) error {
 		buf = append(buf, "\x1b[0 q"...)
 		d.cursorStyled = false
 	}
-	if !d.kitty.active() || w == nil {
-		d.kitty.reset()
+	if !d.kitty.Active() || w == nil {
+		d.kitty.Reset()
 	} else {
-		buf = d.kitty.free(buf)
+		buf = d.kitty.Free(buf)
 	}
 	if d.Inline && d.inlineRows > 0 && w != nil {
 		// Leave the block on screen and hand the terminal back with the cursor on the line
@@ -442,12 +448,12 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 	if d.Now != nil {
 		now = d.Now()
 	}
-	if len(d.kitty.rejects) > 0 && len(d.Back.Images) > 0 {
+	if d.kitty.RejectCount() > 0 && len(d.Back.Images) > 0 {
 		d.demoteRejectedImages(now)
 	}
 	d.keepSixelOffLastRow()
 
-	hasGraphics := len(d.Back.Images) > 0 || d.kitty.pending() || len(d.prevSixel) > 0
+	hasGraphics := len(d.Back.Images) > 0 || d.kitty.Pending() || len(d.prevSixel) > 0
 	graphicsEmitted := false
 	if hasGraphics {
 		// Sixel pixels occupy the cell grid: a removed, moved, or modified Sixel image must have
@@ -455,7 +461,7 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 		if !forceFull {
 			for _, old := range d.prevSixel {
 				cur, found := findSixelPlacement(d.Back.Images, old.ID)
-				if !found || cur.Rect != old.Rect || cur.Hash != old.Hash || normalizeSourceRect(cur.Pixels, cur.Src) != old.Src {
+				if !found || cur.Rect != old.Rect || cur.Hash != old.Hash || graphics.NormalizeSourceRect(cur.Pixels, cur.Src) != old.Src {
 					d.invalidateFrontRect(old.Rect)
 				}
 			}
@@ -620,14 +626,14 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 
 		// Kitty: upload unseen pixels, (re)place changed slots, then delete what was replaced.
 		var kittyEmitted bool
-		d.kitty.move = nil
+		d.kitty.Move = nil
 		if d.Inline {
 			if d.inlineMove == nil {
 				d.inlineMove = d.appendMove
 			}
-			d.kitty.move = d.inlineMove
+			d.kitty.Move = d.inlineMove
 		}
-		buf, kittyEmitted = d.kitty.encode(buf, d.Back.Images, d.KittyStoreBudget, now, d.cellsTouched)
+		buf, kittyEmitted = d.kitty.Encode(buf, d.Back.Images, d.KittyStoreBudget, now, d.cellsTouched)
 		graphicsEmitted = graphicsEmitted || kittyEmitted
 
 		// Sixel: re-emit new/changed images and images whose cells were rewritten.
@@ -635,10 +641,10 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 		var nextSixel []prevSixelState
 		for i := range d.Back.Images {
 			img := &d.Back.Images[i]
-			if img.Protocol != GraphicsSixel {
+			if img.Protocol != graphics.ModeSixel {
 				continue
 			}
-			src := normalizeSourceRect(img.Pixels, img.Src)
+			src := graphics.NormalizeSourceRect(img.Pixels, img.Src)
 			state := prevSixelState{ID: img.ID, Rect: img.Rect, Hash: img.Hash, Src: src}
 			nextSixel = append(nextSixel, state)
 			if !forceFull && !d.sixelStale && slices.Contains(prevSixel, state) && !d.cellsTouched(img.Rect) {
@@ -646,7 +652,7 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 			}
 			// DEC Sixel renders at literal 1:1 terminal pixels (no cell scaling like Kitty), so
 			// resolve the crop and scale to the exact cell-fitted pixel size at emission time.
-			cw, ch := SubcellDimensions(GraphicsSixel, d.Back.Caps)
+			cw, ch := graphics.SubcellDimensions(graphics.ModeSixel, d.Back.Caps.GraphicsCaps())
 			px := img.ResolvePixels(img.Rect.W*cw, img.Rect.H*ch)
 			if px == nil || px.Width <= 0 || px.Height <= 0 {
 				continue
@@ -656,10 +662,10 @@ func (d *DiffRenderer) DiffEncode(forceFull bool) ([]byte, DiffStats) {
 				// Where a Sixel image leaves the cursor differs between terminals; an inline
 				// frame has to know, so the cursor is put back where the image started.
 				buf = append(buf, SeqSaveCursor...)
-				buf = AppendSixelImage(buf, px)
+				buf = sixel.AppendImage(buf, px)
 				buf = append(buf, SeqRestoreCursor...)
 			} else {
-				buf = AppendSixelImage(buf, px)
+				buf = sixel.AppendImage(buf, px)
 			}
 			graphicsEmitted = true
 		}
@@ -900,7 +906,7 @@ func appendCursorPos(buf []byte, row, col int) []byte {
 }
 
 func (d *DiffRenderer) invalidateFrontRect(r Rect) {
-	vis := r.Intersect(Rect{0, 0, d.Front.Width, d.Front.Height})
+	vis := r.Intersect(Rect{W: d.Front.Width, H: d.Front.Height})
 	if vis.Empty() {
 		return
 	}
@@ -932,13 +938,13 @@ func (d *DiffRenderer) cellsTouched(r Rect) bool {
 	return false
 }
 
-func findSixelPlacement(imgs []ImagePlacement, id uint32) (ImagePlacement, bool) {
+func findSixelPlacement(imgs []graphics.Placement, id uint32) (graphics.Placement, bool) {
 	for _, img := range imgs {
-		if img.ID == id && img.Protocol == GraphicsSixel {
+		if img.ID == id && img.Protocol == graphics.ModeSixel {
 			return img, true
 		}
 	}
-	return ImagePlacement{}, false
+	return graphics.Placement{}, false
 }
 
 // underlineAttrs are the mutually exclusive underline styles, which SGR 24 switches off together.

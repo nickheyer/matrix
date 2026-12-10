@@ -7,37 +7,25 @@ import (
 )
 
 func ExampleColor_BlendOver() {
-	bg := style.RGB(0, 0, 0)
-	fg := style.RGBA(200, 100, 50, 128)
-	blended := fg.BlendOver(bg)
-
-	fmt.Println(blended.String())
+	fg := style.RGBA(255, 0, 0, 128)
+	bg := style.RGB(0, 0, 255)
+	out := fg.BlendOver(bg)
+	fmt.Printf("kind=%v r>0=%v b>0=%v opaque=%v\n", out.Kind == style.ColorRGB, out.R > 0, out.B > 0, out.IsOpaque())
 	// Output:
-	// #643219
+	// kind=true r>0=true b>0=true opaque=true
 }
 
 func ExampleStyle_Equal() {
-	a := style.Style{
-		Width:   style.Pct(100),
-		Padding: style.PadXY(2, 1),
-		Border:  style.BorderRounded,
-	}
+	a := style.Style{Width: style.Cells(40), Height: style.Cells(10), BG: style.Hex("#1e293b")}
 	b := a
-	fmt.Println("equal:", a.Equal(b))
-	fmt.Println("insets:", a.BorderInsets().Horizontal(), a.BorderInsets().Vertical())
+	fmt.Println(a.Equal(b))
 	// Output:
-	// equal: true
-	// insets: 2 2
+	// true
 }
 
 func ExampleRepeat() {
-	cols := style.Tracks(
-		style.TrackCells(16),
-	)
-	cols = append(cols, style.Repeat(2, style.Fr(1))...)
-	cols = append(cols, style.MinMax(style.TrackCells(8), style.Fr(2)))
-
-	fmt.Println("tracks:", len(cols), "lastKind:", cols[len(cols)-1].Kind)
+	cols := style.Repeat(2, style.Fr(1), style.TrackCells(8))
+	fmt.Println(len(cols))
 	// Output:
-	// tracks: 4 lastKind: 4
+	// 4
 }

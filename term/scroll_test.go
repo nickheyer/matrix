@@ -1,4 +1,4 @@
-package term
+package term_test
 
 import (
 	"fmt"
@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/nickheyer/matrix/style"
+	"github.com/nickheyer/matrix/term"
+	"github.com/nickheyer/matrix/term/termtest"
 )
 
 // logLine is line i of a document of long lines that all differ.
@@ -22,7 +24,7 @@ func logLine(i int) string {
 // paintDocument paints rows first..first+height-1 of the document into the rows [top, bottom)
 // of b, on a cleared buffer: what a scrolled pane between a title row and a status row looks
 // like. Columns left of indent hold a sidebar that does not scroll.
-func paintDocument(b *Buffer, first, top, bottom, indent int) {
+func paintDocument(b *term.Buffer, first, top, bottom, indent int) {
 	b.Clear(style.RGB(16, 18, 26))
 	fg := style.RGB(200, 200, 210)
 	for y := 0; y < b.Height; y++ {
@@ -53,11 +55,11 @@ func TestDiffMatchesTerminalWhenRowsMove(t *testing.T) {
 	for seed := 0; seed < seeds; seed++ {
 		r := rand.New(rand.NewSource(int64(seed)))
 		w, h := 6+r.Intn(30), 4+r.Intn(22)
-		dr := NewDiffRenderer(w, h, style.ProfileTrueColor)
-		vt := newTestVT(w, h)
+		dr := term.NewDiffRenderer(w, h, style.ProfileTrueColor)
+		vt := termtest.NewVT(w, h)
 		bg := colors[r.Intn(len(colors))]
-		randomRow := func(b *Buffer, y int) {
-			b.FillRect(Rect{X: 0, Y: y, W: w, H: 1}, bg, ' ')
+		randomRow := func(b *term.Buffer, y int) {
+			b.FillRect(term.Rect{X: 0, Y: y, W: w, H: 1}, bg, ' ')
 			for x := 0; x < w; {
 				x += max(1, b.DrawText(x, y, w-x, glyphs[r.Intn(len(glyphs))], colors[r.Intn(len(colors))], colors[r.Intn(len(colors))], style.NoColor, attrs[r.Intn(len(attrs))], ""))
 			}
@@ -66,17 +68,16 @@ func TestDiffMatchesTerminalWhenRowsMove(t *testing.T) {
 		for y := 0; y < h; y++ {
 			randomRow(dr.Back, y)
 		}
-		flushTo(t, dr, vt, false)
+		termtest.FlushTo(t, dr, vt, false)
 		requireScreenMatches(t, vt, dr.Back)
 
 		for frame := 0; frame < 10; frame++ {
 			b := dr.Back
-			// Move a band of rows by k lines, row by row, and fill what comes into view.
 			top := r.Intn(h - 2)
 			bottom := top + 2 + r.Intn(h-top-1)
 			bottom = min(bottom, h)
 			k := 1 + r.Intn(max(1, (bottom-top)/2))
-			old := append([]Cell(nil), b.Cells...)
+			old := append([]term.Cell(nil), b.Cells...)
 			if r.Intn(2) == 0 {
 				for y := top; y < bottom-k; y++ {
 					copy(b.Cells[y*w:(y+1)*w], old[(y+k)*w:(y+k+1)*w])
@@ -117,7 +118,7 @@ func TestDiffMatchesTerminalWhenRowsMove(t *testing.T) {
 			}
 
 			out, stats := dr.DiffEncode(false)
-			vt.feed(append([]byte(nil), out...))
+			vt.Feed(append([]byte(nil), out...))
 			if stats.RowsScrolled > 0 {
 				scrolledFrames++
 			}
@@ -134,7 +135,7 @@ func TestDiffMatchesTerminalWhenRowsMove(t *testing.T) {
 
 func TestDiffScrollAllocatesNothing(t *testing.T) {
 	const w, h = 120, 40
-	dr := NewDiffRenderer(w, h, style.ProfileTrueColor)
+	dr := term.NewDiffRenderer(w, h, style.ProfileTrueColor)
 	first := 0
 	paintDocument(dr.Back, first, 1, h-1, 0)
 	dr.DiffEncode(false)
@@ -171,10 +172,9 @@ func BenchmarkDiffScrolledPage240x67(b *testing.B) {
 	for _, mode := range []string{"scroll", "rewrite"} {
 		b.Run(mode, func(b *testing.B) {
 			const w, h = 240, 67
-			dr := NewDiffRenderer(w, h, style.ProfileTrueColor)
+			dr := term.NewDiffRenderer(w, h, style.ProfileTrueColor)
 			dr.NoScrollRegions = mode == "rewrite"
-			// Two pages of a document, one line apart, painted once and blitted in turn.
-			pages := [2]*Buffer{NewBuffer(w, h), NewBuffer(w, h)}
+			pages := [2]*term.Buffer{term.NewBuffer(w, h), term.NewBuffer(w, h)}
 			for i, page := range pages {
 				paintDocument(page, 500+i, 1, h-1, 0)
 			}
@@ -198,7 +198,7 @@ func BenchmarkDiffScrolledPage240x67(b *testing.B) {
 
 // requireScreenMatches fails t unless every glyph cell of buf is shown by vt with the same text,
 // width, background, and (wherever the foreground is visible) foreground and attributes.
-func requireScreenMatches(t *testing.T, vt *testVT, buf *Buffer) {
+func requireScreenMatches(t *testing.T, vt *termtest.VT, buf *term.Buffer) {
 	t.Helper()
 	for y := 0; y < buf.Height; y++ {
 		for x := 0; x < buf.Width; x++ {
@@ -212,16 +212,16 @@ func requireScreenMatches(t *testing.T, vt *testVT, buf *Buffer) {
 			if want.Width == 2 && (x+1 >= buf.Width || buf.Cells[y*buf.Width+x+1].Width != 0) {
 				t.Fatalf("cell (%d,%d) is the left half of a wide glyph whose right half is gone", x, y)
 			}
-			got := vt.at(x, y)
-			if got.s != cellGlyph(want) || got.w != int(want.Width) {
+			got := vt.At(x, y)
+			if got.Str != termtest.CellGlyph(want) || got.W != int(want.Width) {
 				t.Fatalf("cell (%d,%d): screen shows %q (w=%d), buffer holds %q (w=%d)\nscreen:\n%s",
-					x, y, got.s, got.w, cellGlyph(want), want.Width, vt.text())
+					x, y, got.Str, got.W, termtest.CellGlyph(want), want.Width, vt.Text())
 			}
-			if got.bg != vtExpectColor(want.BG) {
-				t.Fatalf("cell (%d,%d) %q: screen BG %+v, buffer BG %+v", x, y, got.s, got.bg, want.BG)
+			if got.BG != termtest.ExpectColor(want.BG) {
+				t.Fatalf("cell (%d,%d) %q: screen BG %+v, buffer BG %+v", x, y, got.Str, got.BG, want.BG)
 			}
-			if got.s != " " && (got.fg != vtExpectColor(want.FG) || got.attrs != want.Attrs) {
-				t.Fatalf("cell (%d,%d) %q: screen FG %+v attrs %b, buffer FG %+v attrs %b", x, y, got.s, got.fg, got.attrs, want.FG, want.Attrs)
+			if got.Str != " " && (got.FG != termtest.ExpectColor(want.FG) || got.Attrs != want.Attrs) {
+				t.Fatalf("cell (%d,%d) %q: screen FG %+v attrs %b, buffer FG %+v attrs %b", x, y, got.Str, got.FG, got.Attrs, want.FG, want.Attrs)
 			}
 		}
 	}

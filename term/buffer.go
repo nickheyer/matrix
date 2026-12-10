@@ -4,6 +4,7 @@ import (
 	"strings"
 	"weak"
 
+	"github.com/nickheyer/matrix/graphics"
 	"github.com/nickheyer/matrix/style"
 )
 
@@ -18,7 +19,7 @@ type Buffer struct {
 	// Images are the native (Kitty/Sixel) image placements of the frame. Add placements with
 	// DrawImage*, Blit or BlitRect rather than by appending here: pixels that come from a
 	// pixel pool (AcquirePixels) are tracked through those calls.
-	Images        []ImagePlacement
+	Images        []graphics.Placement
 	ExternalDirty bool // Set when an external post-paint pass (paint flashing) mutates cells anywhere; see Invalidate for one rectangle
 	opaque        bool // True when every cell is guaranteed opaque (e.g. after Clear with opaque BG)
 	clipStack     []Rect
@@ -41,9 +42,17 @@ type Buffer struct {
 
 	// pixels recycles the PixelBuffers handed out by AcquirePixels; self is b's own weak
 	// pointer, by which pooled pixels remember the Buffers that show them.
-	pixels  pixelPool
+	pixels  graphics.PixelPool[Buffer]
 	self    weak.Pointer[Buffer]
 	selfSet bool
+}
+
+func (b *Buffer) weakSelf() weak.Pointer[Buffer] {
+	if !b.selfSet {
+		b.self = weak.Make(b)
+		b.selfSet = true
+	}
+	return b.self
 }
 
 // NewBuffer allocates a Buffer of size w x h filled with blank cells.
@@ -59,7 +68,7 @@ func NewBuffer(w, h int) *Buffer {
 		Height:    h,
 		Cells:     make([]Cell, w*h),
 		DirtyRows: make([]bool, h),
-		clip:      Rect{0, 0, w, h},
+		clip:      Rect{W: w, H: h},
 		linkMap:   make(map[string]uint32, 16),
 	}
 	b.Clear(style.Default)
@@ -88,7 +97,7 @@ func (b *Buffer) Resize(w, h int) {
 	b.Width = w
 	b.Height = h
 	b.clipStack = b.clipStack[:0]
-	b.clip = Rect{0, 0, w, h}
+	b.clip = Rect{W: w, H: h}
 	b.Clear(style.Default)
 }
 
@@ -124,7 +133,7 @@ func (b *Buffer) resetFrame() {
 	}
 	b.ExternalDirty = false
 	b.clipStack = b.clipStack[:0]
-	b.clip = Rect{0, 0, b.Width, b.Height}
+	b.clip = Rect{W: b.Width, H: b.Height}
 	clear(b.Images)
 	b.Images = b.Images[:0]
 	b.images.n = -1
@@ -208,7 +217,7 @@ func (b *Buffer) Retained(token uint64) bool {
 // region and would otherwise be left behind without its partner).
 func (b *Buffer) BeginRegion(r Rect, bg style.Color) Rect {
 	b.clipStack = b.clipStack[:0]
-	b.clip = Rect{0, 0, b.Width, b.Height}
+	b.clip = Rect{W: b.Width, H: b.Height}
 	b.regionActive, b.regionCut, b.regionRead = false, false, Rect{}
 	r = r.Intersect(b.clip)
 	if r.Empty() {
@@ -276,7 +285,7 @@ func (b *Buffer) EndRegion() Rect {
 		grown = true
 	}
 	b.clipStack = b.clipStack[:0]
-	b.clip = Rect{0, 0, b.Width, b.Height}
+	b.clip = Rect{W: b.Width, H: b.Height}
 	b.regionActive, b.regionCut, b.regionRead = false, false, Rect{}
 	if !grown {
 		return Rect{}
@@ -453,7 +462,7 @@ func (b *Buffer) Blit(src *Buffer, dstX, dstY int) {
 		if clipped != shifted && img.Pixels != nil && img.Pixels.Width > 0 && img.Pixels.Height > 0 {
 			// Partially clipped layer image: narrow the source crop instead of copying pixels, so the
 			// terminal keeps displaying the same stored image.
-			cp.Src = normalizeSourceRect(img.Pixels, subSourceRect(img.SourceRect(), shifted, clipped))
+			cp.Src = graphics.NormalizeSourceRect(img.Pixels, graphics.SubSourceRect(img.SourceRect(), shifted, clipped))
 		}
 		idx := b.imageIndex()
 		cp.ID = idx.uniqueID(cp.ID)
@@ -641,4 +650,43 @@ func (b *Buffer) PlainText() string {
 		}
 	}
 	return sb.String()
+}
+
+type bufferSink struct{ b *Buffer }
+
+func (s bufferSink) ClipRect() style.Rect         { return s.b.clip }
+func (s bufferSink) DefaultBackdrop() style.Color { return s.b.Caps.DefaultBackdrop() }
+func (s bufferSink) CellBG(x, y int) style.Color  { return s.b.At(x, y).BG }
+func (s bufferSink) SetCell(x, y int, ch rune, fg, bg style.Color) {
+	s.b.SetCell(x, y, Cell{Rune: ch, Width: 1, FG: fg, BG: bg})
+}
+
+// BlitBlockRuns renders pb into rect as solid-background space cells grouped into horizontal runs.
+func (b *Buffer) BlitBlockRuns(rect Rect, pb *graphics.PixelBuffer, blockW int) {
+	graphics.BlitBlockRuns(bufferSink{b}, rect, pb, blockW)
+}
+
+// BlitHalfBlock renders pb into rect at 1x2 RGBA subpixel resolution using half-block runes.
+func (b *Buffer) BlitHalfBlock(rect Rect, pb *graphics.PixelBuffer) {
+	graphics.BlitHalfBlock(bufferSink{b}, rect, pb)
+}
+
+// BlitQuadrant renders pb into rect at 2x2 subpixel resolution using Unicode quadrant runes.
+func (b *Buffer) BlitQuadrant(rect Rect, pb *graphics.PixelBuffer) {
+	graphics.BlitQuadrant(bufferSink{b}, rect, pb)
+}
+
+// BlitSextant renders pb into rect at 2x3 subpixel resolution using Unicode 13.0 sextant runes.
+func (b *Buffer) BlitSextant(rect Rect, pb *graphics.PixelBuffer) {
+	graphics.BlitSextant(bufferSink{b}, rect, pb)
+}
+
+// BlitBraille renders pb into rect at 2x4 subpixel resolution using Unicode Braille dots.
+func (b *Buffer) BlitBraille(rect Rect, pb *graphics.PixelBuffer) {
+	graphics.BlitBraille(bufferSink{b}, rect, pb)
+}
+
+// BlitASCII renders pb into rect at 1x1 resolution using an ASCII luminance ramp.
+func (b *Buffer) BlitASCII(rect Rect, pb *graphics.PixelBuffer) {
+	graphics.BlitASCII(bufferSink{b}, rect, pb)
 }

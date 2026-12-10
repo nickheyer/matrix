@@ -8,6 +8,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/nickheyer/matrix/graphics"
+	"github.com/nickheyer/matrix/graphics/kitty"
+	"github.com/nickheyer/matrix/graphics/sixel"
 	"github.com/nickheyer/matrix/style"
 )
 
@@ -19,7 +22,7 @@ func FuzzSixelAndKittyEncode(f *testing.F) {
 	f.Fuzz(func(t *testing.T, w8, h8 uint8, pixSeed []byte, compress bool, id uint32, cols, rows, quiet uint8) {
 		w := int(w8%40) + 1
 		h := int(h8%28) + 1
-		pb := NewPixelBuffer(w, h)
+		pb := graphics.NewPixelBuffer(w, h)
 		anyOpaqueForSixel := false
 		if len(pixSeed) > 0 {
 			for i := 0; i < len(pb.Pix); i += 4 {
@@ -40,20 +43,20 @@ func FuzzSixelAndKittyEncode(f *testing.F) {
 		}
 
 		// Kitty encoding invariants
-		kitty := EncodeKittyImage(pb, KittyEncodeOptions{
+		kittySeq := kitty.EncodeImage(pb, kitty.EncodeOptions{
 			ID:       id,
 			Cols:     int(cols),
 			Rows:     int(rows),
 			Compress: compress,
 			Quiet:    int(quiet % 3),
 		})
-		if len(kitty) == 0 {
-			t.Fatal("EncodeKittyImage produced empty output for non-empty PixelBuffer")
+		if len(kittySeq) == 0 {
+			t.Fatal("kitty.EncodeImage produced empty output for non-empty PixelBuffer")
 		}
-		if !bytes.HasPrefix(kitty, []byte("\x1b_G")) || !bytes.HasSuffix(kitty, []byte("\x1b\\")) {
+		if !bytes.HasPrefix(kittySeq, []byte("\x1b_G")) || !bytes.HasSuffix(kittySeq, []byte("\x1b\\")) {
 			t.Fatalf("Kitty output missing APC framing")
 		}
-		frames := bytes.Split(kitty[:len(kitty)-2], []byte("\x1b\\"))
+		frames := bytes.Split(kittySeq[:len(kittySeq)-2], []byte("\x1b\\"))
 		for idx, frame := range frames {
 			if !bytes.HasPrefix(frame, []byte("\x1b_G")) {
 				t.Fatalf("chunk %d missing APC G prefix", idx)
@@ -80,17 +83,17 @@ func FuzzSixelAndKittyEncode(f *testing.F) {
 		}
 
 		// Sixel encoding invariants
-		sixel := EncodeSixelImage(pb)
+		sixelSeq := sixel.EncodeImage(pb)
 		if !anyOpaqueForSixel {
-			if len(sixel) != 0 {
-				t.Fatalf("expected empty Sixel output when all pixels have alpha < 128, got %d bytes", len(sixel))
+			if len(sixelSeq) != 0 {
+				t.Fatalf("expected empty Sixel output when all pixels have alpha < 128, got %d bytes", len(sixelSeq))
 			}
 			return
 		}
-		if !bytes.HasPrefix(sixel, []byte("\x1bP0;1;0q\"1;1;")) || !bytes.HasSuffix(sixel, []byte("\x1b\\")) {
+		if !bytes.HasPrefix(sixelSeq, []byte("\x1bP0;1;0q\"1;1;")) || !bytes.HasSuffix(sixelSeq, []byte("\x1b\\")) {
 			t.Fatalf("invalid Sixel DCS framing")
 		}
-		body := sixel[2 : len(sixel)-2]
+		body := sixelSeq[2 : len(sixelSeq)-2]
 		if bytes.IndexByte(body, 0x1b) >= 0 {
 			t.Fatalf("unexpected ESC byte inside Sixel DCS body")
 		}

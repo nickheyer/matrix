@@ -3,10 +3,15 @@ package term
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nickheyer/matrix/style"
 )
+
+func lineText(b *Buffer, y int) string {
+	return strings.TrimRight(strings.Split(b.PlainText(), "\n")[y], " ")
+}
 
 func TestInvalidateRecordsRectanglesUntilTheFrameIsRetainedAgain(t *testing.T) {
 	b := NewBuffer(20, 6)

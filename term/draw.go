@@ -6,6 +6,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/nickheyer/matrix/graphics"
 	"github.com/nickheyer/matrix/style"
 	"github.com/rivo/uniseg"
 )
@@ -385,25 +386,25 @@ func (b *Buffer) DrawBorder(r Rect, kind style.BorderKind, sides style.BorderSid
 	}
 }
 
-// DrawImage renders img into rect using mode, resolving GraphicsAuto (and unsupported
+// DrawImage renders img into rect using mode, resolving [graphics.ModeAuto] (and unsupported
 // native protocols) against b.Caps with automatic HalfBlock fallback.
-func (b *Buffer) DrawImage(rect Rect, img *PixelBuffer, mode GraphicsMode) {
+func (b *Buffer) DrawImage(rect Rect, img *graphics.PixelBuffer, mode graphics.Mode) {
 	b.DrawImageWithID(0, rect, img, mode)
 }
 
 // DrawImageWithID renders img into rect with a stable placement ID for zero-retransmit
 // Kitty diffing across frames. If id == 0, a deterministic non-zero ID is derived from rect.
-func (b *Buffer) DrawImageWithID(id uint32, rect Rect, img *PixelBuffer, mode GraphicsMode) {
+func (b *Buffer) DrawImageWithID(id uint32, rect Rect, img *graphics.PixelBuffer, mode graphics.Mode) {
 	b.drawImageInternal(id, rect, img, 0, false, mode)
 }
 
 // DrawImagePrehashed renders an immutable PixelBuffer with a precomputed ContentHash,
 // avoiding per-frame hashing overhead for cached procedural/SDF graphics strips.
-func (b *Buffer) DrawImagePrehashed(id uint32, rect Rect, img *PixelBuffer, preHash uint64, mode GraphicsMode) {
+func (b *Buffer) DrawImagePrehashed(id uint32, rect Rect, img *graphics.PixelBuffer, preHash uint64, mode graphics.Mode) {
 	b.drawImageInternal(id, rect, img, preHash, true, mode)
 }
 
-func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *PixelBuffer, preHash uint64, hasPreHash bool, mode GraphicsMode) {
+func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *graphics.PixelBuffer, preHash uint64, hasPreHash bool, mode graphics.Mode) {
 	if img == nil || img.Width <= 0 || img.Height <= 0 || rect.Empty() {
 		return
 	}
@@ -412,28 +413,31 @@ func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *PixelBuffer, preHa
 		return
 	}
 
-	resolved := ResolveGraphicsMode(mode, b.Caps)
+	resolved := graphics.ResolveMode(mode, b.Caps.GraphicsCaps())
 	switch resolved {
-	case GraphicsHalfBlock:
+	case graphics.ModeHalfBlock:
 		b.BlitHalfBlock(rect, img)
 		return
-	case GraphicsQuadrant:
+	case graphics.ModeQuadrant:
 		b.BlitQuadrant(rect, img)
 		return
-	case GraphicsSextant:
+	case graphics.ModeSextant:
 		b.BlitSextant(rect, img)
 		return
-	case GraphicsBraille:
+	case graphics.ModeBraille:
 		b.BlitBraille(rect, img)
+		return
+	case graphics.ModeASCII:
+		b.BlitASCII(rect, img)
 		return
 	}
 
 	// Native pixel protocol (Kitty or Sixel). A partially clipped/scrolled image keeps sharing
 	// the full source pixels and only narrows the source crop: Kitty crops server-side (x/y/w/h),
 	// and Sixel resolves the crop + exact cell-fitted scale lazily when it is actually emitted.
-	var src PixelRect
+	var src graphics.PixelRect
 	if vis != rect {
-		src = normalizeSourceRect(img, subSourceRect(PixelRect{W: img.Width, H: img.Height}, rect, vis))
+		src = graphics.NormalizeSourceRect(img, graphics.SubSourceRect(graphics.PixelRect{W: img.Width, H: img.Height}, rect, vis))
 	}
 
 	if id == 0 {
@@ -443,7 +447,7 @@ func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *PixelBuffer, preHa
 			h ^= uint32(v)
 			h *= 16777619
 		}
-		id = sanitizeImageID(h)
+		id = graphics.SanitizePlacementID(h)
 	}
 	idx := b.imageIndex()
 	id = idx.uniqueID(id)
@@ -454,13 +458,8 @@ func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *PixelBuffer, preHa
 		hash = img.ContentHash()
 	}
 
-	// Clear the glyphs the image hides while preserving background fill. Kitty placements are
-	// composited above the cell grid with per-pixel alpha, so only cells the image covers with
-	// fully opaque pixels lose their glyph: content beneath transparent or translucent pixels
-	// (soft shadows, rounded corners) stays in the buffer and shows through, exactly as the
-	// terminal renders it. Sixel has no alpha and replaces every cell it touches.
 	var cover *imageCoverMask
-	if resolved == GraphicsKitty {
+	if resolved == graphics.ModeKitty {
 		cover = imageCoverFor(img, hash, rect.W, rect.H)
 	}
 	for cy := vis.Y; cy < vis.Y+vis.H; cy++ {
@@ -473,7 +472,7 @@ func (b *Buffer) drawImageInternal(id uint32, rect Rect, img *PixelBuffer, preHa
 		}
 	}
 
-	b.Images = append(b.Images, ImagePlacement{
+	b.Images = append(b.Images, graphics.Placement{
 		ID:       id,
 		Rect:     vis,
 		Protocol: resolved,
@@ -526,7 +525,7 @@ func (b *Buffer) imageIndex() *imageIndex {
 }
 
 // appended indexes the placement that was just appended to images.
-func (idx *imageIndex) appended(images []ImagePlacement) {
+func (idx *imageIndex) appended(images []graphics.Placement) {
 	i := len(images) - 1
 	p := &images[i]
 	idx.ids[p.ID] = struct{}{}
@@ -538,18 +537,18 @@ func (idx *imageIndex) appended(images []ImagePlacement) {
 
 // uniqueID returns id, or the next id of its deterministic sequence that no placement uses.
 func (idx *imageIndex) uniqueID(id uint32) uint32 {
-	id = sanitizeImageID(id)
+	id = graphics.SanitizePlacementID(id)
 	for {
 		if _, taken := idx.ids[id]; !taken {
 			return id
 		}
-		id = sanitizeImageID(id*1664525 + 1013904223)
+		id = graphics.SanitizePlacementID(id*1664525 + 1013904223)
 	}
 }
 
 // nextZIndex returns the z-index that stacks a placement covering vis above every placement
 // already overlapping it (0 when there is none).
-func (idx *imageIndex) nextZIndex(images []ImagePlacement, vis Rect) int32 {
+func (idx *imageIndex) nextZIndex(images []graphics.Placement, vis Rect) int32 {
 	var z int32
 	for y := max(vis.Y, 0); y < min(vis.Y+vis.H, len(idx.rows)); y++ {
 		for _, i := range idx.rows[y] {
@@ -606,7 +605,7 @@ func imageCoverCost(m *imageCoverMask) int {
 
 // imageCoverFor returns the per-cell opacity mask of img stretched over cols x rows cells,
 // memoized by content hash so cached procedural strips are scanned once.
-func imageCoverFor(img *PixelBuffer, hash uint64, cols, rows int) *imageCoverMask {
+func imageCoverFor(img *graphics.PixelBuffer, hash uint64, cols, rows int) *imageCoverMask {
 	if img == nil || cols <= 0 || rows <= 0 || img.Width <= 0 || img.Height <= 0 || len(img.Pix) < img.Width*img.Height*4 {
 		return opaqueImageCover
 	}
@@ -651,7 +650,7 @@ func imageCoverFor(img *PixelBuffer, hash uint64, cols, rows int) *imageCoverMas
 // computeImageCover scans img stretched over cols x rows cells. A cell counts as covered only if
 // every pixel that overlaps it, even partially, is fully opaque: the cell's end bound is rounded
 // up, so a transparent pixel column or row straddling a cell boundary keeps both cells' glyphs.
-func computeImageCover(img *PixelBuffer, cols, rows int) *imageCoverMask {
+func computeImageCover(img *graphics.PixelBuffer, cols, rows int) *imageCoverMask {
 	w, h := img.Width, img.Height
 	pix := img.Pix
 	cells := make([]bool, cols*rows)
@@ -686,18 +685,8 @@ func computeImageCover(img *PixelBuffer, cols, rows int) *imageCoverMask {
 	return &imageCoverMask{cols: cols, cells: cells}
 }
 
-func sanitizeImageID(id uint32) uint32 {
-	// Keep all placement IDs within positive 31-bit signed int range [1, 0x7FFFFFFF]
-	// so terminal APC parsers using signed 32-bit integers never overflow to 0.
-	id &= 0x7FFFFFFF
-	if id == 0 {
-		id = 1
-	}
-	return id
-}
-
-func ensureUniqueImageID(id uint32, existingA, existingB []ImagePlacement) uint32 {
-	id = sanitizeImageID(id)
+func ensureUniqueImageID(id uint32, existingA, existingB []graphics.Placement) uint32 {
+	id = graphics.SanitizePlacementID(id)
 	for {
 		conflict := false
 		for i := range existingA {
@@ -717,7 +706,7 @@ func ensureUniqueImageID(id uint32, existingA, existingB []ImagePlacement) uint3
 		if !conflict {
 			return id
 		}
-		id = sanitizeImageID(id*1664525 + 1013904223)
+		id = graphics.SanitizePlacementID(id*1664525 + 1013904223)
 	}
 }
 
@@ -727,7 +716,7 @@ func deriveSubPlacementID(baseID, pieceIdx uint32, sub Rect) uint32 {
 		h ^= v
 		h *= 16777619
 	}
-	return sanitizeImageID(h)
+	return graphics.SanitizePlacementID(h)
 }
 
 // tintCacheKey identifies one tinted variant of a source image: which pixels (region) were
@@ -735,12 +724,12 @@ func deriveSubPlacementID(baseID, pieceIdx uint32, sub Rect) uint32 {
 type tintCacheKey struct {
 	hash       uint64
 	w, h       int
-	region     PixelRect
+	region     graphics.PixelRect
 	r, g, b, a uint8
 }
 
 type tintCacheEntry struct {
-	pb    *PixelBuffer
+	pb    *graphics.PixelBuffer
 	hash  uint64
 	stamp uint64
 }
@@ -764,7 +753,7 @@ var tintCache = struct {
 
 // tintedPixels returns src with the tint color alpha-blended over region (copy-on-write) plus a
 // derived identity hash for the result.
-func tintedPixels(src *PixelBuffer, srcHash uint64, region PixelRect, tr, tg, tb, ta uint8) (*PixelBuffer, uint64) {
+func tintedPixels(src *graphics.PixelBuffer, srcHash uint64, region graphics.PixelRect, tr, tg, tb, ta uint8) (*graphics.PixelBuffer, uint64) {
 	key := tintCacheKey{hash: srcHash, w: src.Width, h: src.Height, region: region, r: tr, g: tg, b: tb, a: ta}
 
 	tintCache.Lock()
@@ -778,7 +767,7 @@ func tintedPixels(src *PixelBuffer, srcHash uint64, region PixelRect, tr, tg, tb
 	tintCache.Unlock()
 
 	pw := src.Width
-	cp := NewPixelBuffer(pw, src.Height)
+	cp := graphics.NewPixelBuffer(pw, src.Height)
 	copy(cp.Pix, src.Pix)
 
 	sa := uint32(ta)
@@ -882,7 +871,7 @@ func (b *Buffer) TintImagesInRect(r Rect, tint style.Color) {
 		return
 	}
 
-	full := Rect{0, 0, b.Width, b.Height}
+	full := Rect{W: b.Width, H: b.Height}
 	tr := r.Intersect(full)
 	if tr.Empty() {
 		return
@@ -901,9 +890,9 @@ func (b *Buffer) TintImagesInRect(r Rect, tint style.Color) {
 		// A placement covered entirely by the scrim tints its WHOLE source buffer (including
 		// pixels outside its crop), so every placement and overlay-split piece sharing that
 		// source also shares one tinted variant and therefore one terminal upload.
-		region := PixelRect{W: pw, H: ph}
+		region := graphics.PixelRect{W: pw, H: ph}
 		if ov != img.Rect {
-			region = subSourceRect(img.SourceRect(), img.Rect, ov)
+			region = graphics.SubSourceRect(img.SourceRect(), img.Rect, ov)
 		}
 		if img.Hash == 0 {
 			img.Hash = img.Pixels.ContentHash()
@@ -914,17 +903,17 @@ func (b *Buffer) TintImagesInRect(r Rect, tint style.Color) {
 
 // blitPlacementCells renders the HalfBlock text fallback of img into cells (a sub-rectangle of
 // img.Rect), sampling only the pixels that map onto those cells.
-func (b *Buffer) blitPlacementCells(img ImagePlacement, cells Rect) {
+func (b *Buffer) blitPlacementCells(img graphics.Placement, cells Rect) {
 	if img.Pixels == nil || img.Pixels.Width <= 0 || img.Pixels.Height <= 0 || cells.Empty() {
 		return
 	}
-	sub := subSourceRect(img.SourceRect(), img.Rect, cells)
+	sub := graphics.SubSourceRect(img.SourceRect(), img.Rect, cells)
 	pb := img.Pixels
 	if sub.X != 0 || sub.Y != 0 || sub.W != pb.Width || sub.H != pb.Height {
 		pb = pb.SubImage(sub.X, sub.Y, sub.W, sub.H)
 	}
 	savedClip := b.clip
-	b.clip = cells.Intersect(Rect{0, 0, b.Width, b.Height})
+	b.clip = cells.Intersect(Rect{W: b.Width, H: b.Height})
 	b.BlitHalfBlock(cells, pb)
 	b.clip = savedClip
 }
@@ -932,36 +921,30 @@ func (b *Buffer) blitPlacementCells(img ImagePlacement, cells Rect) {
 // OccludeImagesInRect subtracts an opaque/glyph overlay rectangle r from overlapping native
 // Kitty/Sixel image placements, keeping up to 4 disjoint non-occluded sub-placements at full
 // native pixel resolution while blitting HalfBlock fallback ONLY inside the occluded cells.
-// Sub-placements keep sharing the original pixels and identity and only narrow the source crop,
-// so a Kitty terminal re-places the image it already stores instead of receiving new uploads.
 func (b *Buffer) OccludeImagesInRect(r Rect) {
-	b.occludeImages(r, GraphicsAuto)
+	b.occludeImages(r, graphics.ModeAuto)
 }
 
 // OccludeProtocolImagesInRect is [Buffer.OccludeImagesInRect] restricted to placements of one
-// native protocol (GraphicsKitty or GraphicsSixel). Kitty placements blend per pixel above the
-// cell grid, so an overlay only needs to cut them under its opaque cells, while Sixel pixels
-// cannot blend and are emitted after the cells, so they must be cut under the overlay's whole
-// rectangle.
-func (b *Buffer) OccludeProtocolImagesInRect(r Rect, proto GraphicsMode) {
+// native protocol ([graphics.ModeKitty] or [graphics.ModeSixel]).
+func (b *Buffer) OccludeProtocolImagesInRect(r Rect, proto graphics.Mode) {
 	b.occludeImages(r, proto)
 }
 
-// occludeImages cuts r out of the native placements of proto (GraphicsAuto = every protocol).
-func (b *Buffer) occludeImages(r Rect, proto GraphicsMode) {
+func (b *Buffer) occludeImages(r Rect, proto graphics.Mode) {
 	if len(b.Images) == 0 || r.Empty() {
 		return
 	}
-	full := Rect{0, 0, b.Width, b.Height}
+	full := Rect{W: b.Width, H: b.Height}
 	occ := r.Intersect(full)
 	if occ.Empty() {
 		return
 	}
 
-	var next []ImagePlacement
+	var next []graphics.Placement
 	for idx, img := range b.Images {
 		inter := img.Rect.Intersect(occ)
-		if proto != GraphicsAuto && img.Protocol != proto {
+		if proto != graphics.ModeAuto && img.Protocol != proto {
 			inter = Rect{}
 		}
 		if inter.Empty() {
@@ -971,12 +954,10 @@ func (b *Buffer) occludeImages(r Rect, proto GraphicsMode) {
 			continue
 		}
 		if next == nil {
-			next = make([]ImagePlacement, idx, len(b.Images)+3)
+			next = make([]graphics.Placement, idx, len(b.Images)+3)
 			copy(next, b.Images[:idx])
 		}
 
-		// Populate ONLY the occluded cells with HalfBlock colors so overlay perimeter halos
-		// (snapshotBG) or transparent-BG overlay glyphs composite over accurate cell colors.
 		b.blitPlacementCells(img, inter)
 
 		orig := img.Rect
@@ -996,14 +977,14 @@ func (b *Buffer) occludeImages(r Rect, proto GraphicsMode) {
 			}
 			subID := deriveSubPlacementID(img.ID, uint32(pi+1), sub)
 			subID = ensureUniqueImageID(subID, next, b.Images[idx+1:])
-			next = append(next, ImagePlacement{
+			next = append(next, graphics.Placement{
 				ID:       subID,
 				Rect:     sub,
 				Protocol: img.Protocol,
 				Pixels:   img.Pixels,
 				Hash:     img.Hash,
 				ZIndex:   img.ZIndex,
-				Src:      normalizeSourceRect(img.Pixels, subSourceRect(src, orig, sub)),
+				Src:      graphics.NormalizeSourceRect(img.Pixels, graphics.SubSourceRect(src, orig, sub)),
 			})
 		}
 	}

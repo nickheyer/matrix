@@ -2,6 +2,8 @@ package term
 
 import (
 	"bytes"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -979,4 +981,69 @@ func parseCellSize(body string) Event {
 		return nil
 	}
 	return CellSizeEvent{WidthPx: w, HeightPx: h}
+}
+
+// ParseDroppedPaths extracts existing file paths from pasted text delivered when files
+// are dragged and dropped onto a terminal (handling shell-quoted tokens, file:// URIs,
+// and leading ~ home expansion).
+func ParseDroppedPaths(text string) []string {
+	var out []string
+	for _, word := range splitShellWords(text) {
+		if u, err := url.Parse(word); err == nil && u.Scheme == "file" {
+			word = u.Path
+		}
+		word = expandUserHome(strings.TrimSpace(word))
+		if word == "" {
+			continue
+		}
+		if info, err := os.Stat(word); err == nil && !info.IsDir() {
+			out = append(out, word)
+		}
+	}
+	return out
+}
+
+func expandUserHome(path string) string {
+	if rest, ok := strings.CutPrefix(path, "~"); ok && (rest == "" || rest[0] == '/') {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home + rest
+		}
+	}
+	return path
+}
+
+func splitShellWords(text string) []string {
+	var words []string
+	var cur strings.Builder
+	var quote rune
+	started, escaped := false, false
+	flush := func() {
+		if started {
+			words = append(words, cur.String())
+		}
+		cur.Reset()
+		started = false
+	}
+	for _, r := range text {
+		switch {
+		case escaped:
+			cur.WriteRune(r)
+			escaped = false
+		case r == '\\' && quote != '\'':
+			escaped, started = true, true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote != 0:
+			cur.WriteRune(r)
+		case r == '\'' || r == '"':
+			quote, started = r, true
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			flush()
+		default:
+			cur.WriteRune(r)
+			started = true
+		}
+	}
+	flush()
+	return words
 }
