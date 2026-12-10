@@ -95,13 +95,13 @@ func (o Options) toInternal() iruntime.Options {
 		DisableScrollRegions:    o.DisableScrollRegions,
 		Headless:                o.Headless,
 	}
-	if o.DevToolsFactory != nil {
+	if o.EnableDevTools && o.DevToolsFactory != nil {
 		fn := o.DevToolsFactory
 		ro.DevToolsFactory = func(raw *iruntime.Engine) ivdom.Node {
 			return fn(&Engine{raw: raw})
 		}
 	}
-	if o.DevToolsServerFactory != nil {
+	if o.EnableDevTools && o.DevToolsServerFactory != nil {
 		fn := o.DevToolsServerFactory
 		ro.DevToolsServerFactory = func(raw *iruntime.Engine, addr string) (io.Closer, error) {
 			return fn(&Engine{raw: raw}, addr)
@@ -165,7 +165,14 @@ func WithSpatialNavigation() Option { return func(o *Options) { o.SpatialNavigat
 func WithStrictMode() Option { return func(o *Options) { o.StrictMode = true } }
 
 // WithoutDevTools disables the built-in F12 / Ctrl+Shift+D DevTools shortcut and overlay.
-func WithoutDevTools() Option { return func(o *Options) { o.EnableDevTools = false } }
+func WithoutDevTools() Option {
+	return func(o *Options) {
+		o.EnableDevTools = false
+		o.DevToolsSock = ""
+		o.DevToolsFactory = nil
+		o.DevToolsServerFactory = nil
+	}
+}
 
 // WithoutOverflowTooltips disables automatic hover tooltips for truncated text nodes.
 func WithoutOverflowTooltips() Option { return func(o *Options) { o.DisableOverflowTooltips = true } }

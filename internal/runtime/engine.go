@@ -330,7 +330,7 @@ func (e *Engine) buildRootElement() vdom.Node {
 func rootShellComponent(c *fiber.Ctx, e *Engine) vdom.Node {
 	e.mu.Lock()
 	th := e.theme
-	dtOpen := e.devToolsOpen
+	dtOpen := e.devToolsOpen && e.opts.EnableDevTools
 	dtFactory := e.opts.DevToolsFactory
 	e.mu.Unlock()
 
@@ -2093,6 +2093,11 @@ func (e *Engine) Theme() *style.Theme {
 // ToggleDevTools opens or closes the live F12 DevTools overlay.
 func (e *Engine) ToggleDevTools() {
 	e.mu.Lock()
+	if !e.opts.EnableDevTools {
+		e.devToolsOpen = false
+		e.mu.Unlock()
+		return
+	}
 	e.devToolsOpen = !e.devToolsOpen
 	if !e.devToolsOpen {
 		e.highlightRect = nil
