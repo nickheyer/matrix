@@ -135,10 +135,11 @@ func isNarrowRune(r rune) bool {
 // neverBinds reports whether r lies in one of the large blocks that hold no rune a terminal
 // would draw as part of the text next to it: Latin, Greek and Cyrillic letters, the symbol
 // blocks from letterlike symbols to arrows (box drawing, block elements, Braille), ideographs,
-// Hangul syllables, and the private-use icon fonts.
+// Hangul syllables, private-use icon fonts, and Unicode Legacy Computing symbols (Sextants).
 func neverBinds(r rune) bool {
 	return r < 0x300 || (r >= 0x370 && r < 0x483) || (r >= 0x2100 && r < 0x2c00) ||
-		(r >= 0x3400 && r < 0xa000) || (r >= 0xac00 && r < 0xd7a4) || (r >= 0xe000 && r < 0xf900)
+		(r >= 0x3400 && r < 0xa000) || (r >= 0xac00 && r < 0xd7a4) || (r >= 0xe000 && r < 0xf900) ||
+		(r >= 0x1fb00 && r < 0x1fc00)
 }
 
 // bindsToNeighbor reports whether a terminal that draws grapheme clusters would draw r, written

@@ -57,6 +57,7 @@ func (e *Root) run() error {
 	if !e.opts.DisableProbe {
 		earlyEvents = e.runActiveProbe()
 	}
+	e.probeDone.Store(true)
 
 	// 3. Dedicated 1-slot pipelined terminal flusher for exact PTY backpressure.
 	e.startFlusher()
@@ -137,6 +138,25 @@ func (e *Root) run() error {
 	}
 
 	backgroundCommitted := false
+	stepIfReady := func() {
+		e.processQueuedEvents(frameInterval)
+		if !e.hasPendingActivity() || e.frameBackpressured() {
+			return
+		}
+		now := time.Now()
+		if wait := frameInterval - now.Sub(lastTick); wait > 0 {
+			if ticker == nil {
+				pace(wait)
+			}
+			return
+		}
+		if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
+			lastFrameDone = time.Now()
+			lastFlushDur = flushDur
+			drainStaleTick()
+		}
+		lastTick = now
+	}
 
 	for {
 		active := e.hasPendingActivity()
@@ -169,29 +189,18 @@ func (e *Root) run() error {
 			return nil
 
 		case <-e.flushDoneCh:
-			e.processQueuedEvents(frameInterval)
-			if e.hasPendingActivity() {
-				now := time.Now()
-				if wait := frameInterval - now.Sub(lastTick); wait > 0 {
-					if ticker == nil {
-						pace(wait)
-					}
-					continue
-				}
-				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
-					lastFrameDone = time.Now()
-					lastFlushDur = flushDur
-					drainStaleTick()
-				}
-				lastTick = now
-			}
+			lastFlushDur = time.Duration(e.lastWriteDur.Load())
+			stepIfReady()
+
+		case <-e.frameAckCh:
+			stepIfReady()
 
 		case <-e.events.ready:
 			backgroundCommitted = false
 			urgent := e.processQueuedEvents(frameInterval)
 			now := time.Now()
-			minPace := max(frameInterval, lastFlushDur)
-			if e.flushInFlight.Load() == 0 && (urgent || lastFrameDone.IsZero() || now.Sub(lastFrameDone) >= minPace) {
+			minPace := max(frameInterval, max(lastFlushDur, time.Duration(e.lastWriteDur.Load())))
+			if !e.frameBackpressured() && (urgent || lastFrameDone.IsZero() || now.Sub(lastFrameDone) >= minPace) {
 				if flushed, flushDur := e.stepFrame(now.Sub(lastTick)); flushed {
 					lastFrameDone = time.Now()
 					lastFlushDur = flushDur
@@ -201,7 +210,7 @@ func (e *Root) run() error {
 			}
 
 		case <-e.wakeCh:
-			if !active && e.flushInFlight.Load() == 0 {
+			if !active && !e.frameBackpressured() {
 				now := time.Now()
 				if wait := frameInterval - now.Sub(lastTick); wait > 0 && !lastFrameDone.IsZero() {
 					pace(wait)
@@ -217,7 +226,8 @@ func (e *Root) run() error {
 
 		case now := <-paceCh:
 			paceCh = nil
-			if e.flushInFlight.Load() > 0 {
+			if e.frameBackpressured() {
+				e.skippedFrames.Add(1)
 				continue
 			}
 			e.processQueuedEvents(frameInterval)
@@ -229,7 +239,8 @@ func (e *Root) run() error {
 
 		case now := <-tickCh:
 			backgroundCommitted = false
-			if e.flushInFlight.Load() > 0 {
+			if e.frameBackpressured() {
+				e.skippedFrames.Add(1)
 				continue
 			}
 			dt := now.Sub(lastTick)
@@ -238,7 +249,7 @@ func (e *Root) run() error {
 			if flushed, flushDur := e.stepFrame(dt); flushed {
 				lastFrameDone = time.Now()
 				lastFlushDur = flushDur
-				if flushDur >= frameInterval {
+				if lastFrameDone.Sub(now) >= frameInterval {
 					drainStaleTick()
 				}
 			}
@@ -247,13 +258,159 @@ func (e *Root) run() error {
 }
 
 func (e *Root) canWorkAhead(backgroundCommitted bool) bool {
-	if e.flushInFlight.Load() > 0 || e.events.pending() > 0 {
+	if e.frameBackpressured() || e.events.pending() > 0 {
 		return false
 	}
 	if e.reconciler.HasYieldedWork() {
 		return true
 	}
 	return !backgroundCommitted && e.reconciler.HasOnlyBackgroundWork()
+}
+
+const (
+	frameAckTimeout           = 500 * time.Millisecond
+	maxUnackedDiscoveryProbes = 3
+	maxConsecutiveAckTimeouts = 4
+)
+
+func (e *Root) shouldSendFrameAck() bool {
+	if !e.loopActive.Load() || e.opts.MaxInFlightFrames <= 0 || !e.probeDone.Load() || e.ackSuspended.Load() {
+		return false
+	}
+	if !e.opts.FramePacingSet && !e.Capabilities().Probed {
+		return false
+	}
+	if e.ackSupported.Load() {
+		return true
+	}
+	e.ackMu.Lock()
+	ok := e.ackProbesSent < maxUnackedDiscoveryProbes
+	e.ackMu.Unlock()
+	return ok
+}
+
+func (e *Root) recordFrameSent(now time.Time) {
+	e.ackMu.Lock()
+	if !e.ackSupported.Load() {
+		e.ackProbesSent++
+	}
+	if len(e.ackSent) >= 16 {
+		copy(e.ackSent, e.ackSent[1:])
+		e.ackSent = e.ackSent[:len(e.ackSent)-1]
+	}
+	e.ackSent = append(e.ackSent, now)
+	e.ackMu.Unlock()
+}
+
+func (e *Root) recordFrameAck() {
+	now := time.Now()
+	e.ackMu.Lock()
+	e.ackSupported.Store(true)
+	e.ackSuspended.Store(false)
+	e.ackTimeouts = 0
+	if len(e.ackSent) > 0 {
+		sent := e.ackSent[0]
+		copy(e.ackSent, e.ackSent[1:])
+		e.ackSent = e.ackSent[:len(e.ackSent)-1]
+		e.lastTerminalRTT.Store(int64(now.Sub(sent)))
+	}
+	e.ackMu.Unlock()
+	select {
+	case e.frameAckCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Root) frameBackpressured() bool {
+	if e.flushInFlight.Load() > 0 {
+		return true
+	}
+	if e.opts.MaxInFlightFrames <= 0 || !e.ackSupported.Load() || e.ackSuspended.Load() {
+		return false
+	}
+	e.ackMu.Lock()
+	defer e.ackMu.Unlock()
+	if len(e.ackSent) < e.opts.MaxInFlightFrames {
+		return false
+	}
+	if time.Since(e.ackSent[0]) >= frameAckTimeout {
+		copy(e.ackSent, e.ackSent[1:])
+		e.ackSent = e.ackSent[:len(e.ackSent)-1]
+		e.ackTimeouts++
+		if e.ackTimeouts >= maxConsecutiveAckTimeouts {
+			e.ackSuspended.Store(true)
+		}
+		return len(e.ackSent) >= e.opts.MaxInFlightFrames && !e.ackSuspended.Load()
+	}
+	return true
+}
+
+type adaptiveBlit struct {
+	level        uint8
+	overCount    uint8
+	underCount   uint16
+	backoff      uint8
+	stableFrames uint16
+}
+
+var adaptiveBlitTiers = [4]struct {
+	quality BlitQuality
+	tol     uint8
+}{
+	{BlitExact, 0},
+	{BlitBalanced, 3},
+	{BlitCompact, 5},
+	{BlitCompact, 10},
+}
+
+func (a *adaptiveBlit) current() (BlitQuality, uint8) {
+	tier := adaptiveBlitTiers[a.level]
+	return tier.quality, tier.tol
+}
+
+func (a *adaptiveBlit) observe(load, budget time.Duration, skipped int) {
+	if budget <= 0 {
+		return
+	}
+	if skipped > 0 || load > budget*85/100 {
+		a.underCount = 0
+		a.overCount++
+		if a.overCount >= 2 && a.level < uint8(len(adaptiveBlitTiers)-1) {
+			if a.stableFrames < 120 && a.backoff < 4 {
+				a.backoff++
+			}
+			a.level++
+			a.overCount = 0
+			a.stableFrames = 0
+		}
+		return
+	}
+	a.overCount = 0
+	if a.stableFrames < 600 {
+		a.stableFrames++
+		if a.stableFrames >= 180 {
+			a.backoff = 0
+		}
+	}
+	if load > 0 && load < budget*50/100 {
+		a.underCount++
+		threshold := uint16(45) << a.backoff
+		if a.underCount >= threshold && a.level > 0 {
+			a.level--
+			a.underCount = 0
+			a.stableFrames = 0
+		}
+	}
+}
+
+func (e *Root) framesInFlight() int {
+	if !e.ackSupported.Load() {
+		return 0
+	}
+	e.ackMu.Lock()
+	n := len(e.ackSent)
+	e.ackMu.Unlock()
+	return n
 }
 
 func (e *Root) startFlusher() {
@@ -269,11 +426,13 @@ func (e *Root) startFlusher() {
 		for b := range e.flushCh {
 			if !e.abandoned.Load() {
 				e.termWriteMu.Lock()
+				wStart := time.Now()
 				_, _ = e.term.Write(b)
+				e.lastWriteDur.Store(int64(time.Since(wStart)))
 				e.termWriteMu.Unlock()
 			}
 
-			if cap(b) <= 2<<20 {
+			if cap(b) <= 8<<20 {
 				select {
 				case e.freeBufCh <- b[:0]:
 				default:
@@ -396,19 +555,21 @@ func (e *Root) reconcile() bool {
 		slice = 0
 	}
 	committed, _ := e.reconciler.PerformWork(slice)
-	st := e.reconciler.LastStats()
 	w := &e.work
-	if !w.committed {
-		w.rec = st
-	} else if committed {
-		w.rec.RenderDuration += st.RenderDuration
-		w.rec.CommitDuration += st.CommitDuration
-		w.rec.UnitsProcessed += st.UnitsProcessed
-		w.rec.FibersBailed += st.FibersBailed
-		w.rec.Lanes |= st.Lanes
-		w.rec.SlowComponents = append(w.rec.SlowComponents, st.SlowComponents...)
+	if committed {
+		st := e.reconciler.LastStats()
+		if !w.committed {
+			w.rec = st
+		} else {
+			w.rec.RenderDuration += st.RenderDuration
+			w.rec.CommitDuration += st.CommitDuration
+			w.rec.UnitsProcessed += st.UnitsProcessed
+			w.rec.FibersBailed += st.FibersBailed
+			w.rec.Lanes |= st.Lanes
+			w.rec.SlowComponents = append(w.rec.SlowComponents, st.SlowComponents...)
+		}
+		w.committed = true
 	}
-	w.committed = w.committed || committed
 	if committed && (e.host.takeFocusTargetsChanged() || e.focus.needsRepair()) {
 		e.focus.repair(e.host.Root, e.host.Portals)
 	}
@@ -473,9 +634,59 @@ func (e *Root) flushDiscreteUpdates() {
 	}
 }
 
-func (e *Root) stepFrame(_ time.Duration) (flushed bool, flushDur time.Duration) {
+func (e *Root) stepFrames(dt time.Duration) {
+	if dt <= 0 || !e.hasFrameSubs.Load() {
+		return
+	}
+	e.mu.Lock()
+	if len(e.frameSubs) == 0 {
+		e.frameClockActive = false
+		e.mu.Unlock()
+		return
+	}
+	first := !e.frameClockActive
+	e.frameClockActive = true
+	e.frameSubSnap = append(e.frameSubSnap[:0], e.frameSubs...)
+	e.mu.Unlock()
+
+	if first {
+		frameInterval := time.Second / time.Duration(e.opts.TargetFPS)
+		if dt > frameInterval {
+			dt = frameInterval
+		}
+	}
+	for _, sub := range e.frameSubSnap {
+		sub.fn(dt)
+	}
+	clear(e.frameSubSnap)
+	e.frameSubSnap = e.frameSubSnap[:0]
+}
+
+func (e *Root) drainDirtyNodes() bool {
+	e.mu.Lock()
+	if len(e.dirtyNodes) == 0 {
+		e.mu.Unlock()
+		return false
+	}
+	nodes := e.dirtyNodes
+	e.dirtyNodes = nil
+	e.mu.Unlock()
+
+	dirty := false
+	for _, n := range nodes {
+		if isNodeMounted(e.host.Root, e.host.Portals, n) {
+			n.markPaintDirty()
+			dirty = true
+		}
+	}
+	return dirty
+}
+
+func (e *Root) stepFrame(dt time.Duration) (flushed bool, flushDur time.Duration) {
+	e.stepFrames(dt)
 	e.healGraphics()
 	e.reconcile()
+	dirty := e.drainDirtyNodes()
 
 	e.mu.Lock()
 	forceFull := e.forceFull
@@ -484,12 +695,18 @@ func (e *Root) stepFrame(_ time.Duration) (flushed bool, flushDur time.Duration)
 	th := e.theme
 	e.mu.Unlock()
 
-	if !e.work.committed && !forceFull && !needFrame {
+	if !e.work.committed && !forceFull && !needFrame && !dirty {
 		return false, 0
 	}
 
-	e.layoutFrame()
+	committed := e.work.committed
+	if committed || forceFull {
+		e.layoutFrame()
+	}
 
+	recDur := e.work.rec.RenderDuration + e.work.rec.CommitDuration
+	layoutDur := e.work.layoutDur
+	layoutVisited := e.work.layout.NodesVisited
 	e.work = frameWork{}
 	container := e.host.Root
 	portals := e.host.Portals
@@ -497,11 +714,16 @@ func (e *Root) stepFrame(_ time.Duration) (flushed bool, flushDur time.Duration)
 	if forceFull {
 		e.renderer.Back.externalDirty = true
 	}
+	autoQ, autoTol := e.adaptive.current()
 	e.renderer.Back.Caps = e.Capabilities()
+	e.renderer.Back.BlitQuality = e.opts.BlitQuality
+	e.renderer.Back.autoBlitQuality = autoQ
+	e.renderer.Back.usedBlitAuto = false
 	baseBG := DefaultColor
 	if th != nil && th.Canvas.IsSet() && !e.opts.Inline {
 		baseBG = th.Canvas
 	}
+	paintStart := time.Now()
 	paintRes := paintTree(container, portals, e.renderer.Back, baseBG, nil)
 	if !e.opts.DisableOverflowTooltips {
 		e.mu.Lock()
@@ -516,40 +738,100 @@ func (e *Root) stepFrame(_ time.Duration) (flushed bool, flushDur time.Duration)
 			}
 		}
 	}
+	paintDur := time.Since(paintStart)
 	e.renderer.Cursor = paintRes.Cursor
+	e.renderer.skipScroll = paintRes.CanvasOnly && !committed
+	usingAuto := e.opts.BlitQuality == BlitAuto || e.renderer.Back.usedBlitAuto
+	tol := e.opts.ColorTolerance
+	if tol == 0 && paintRes.CanvasOnly && usingAuto {
+		tol = autoTol
+	}
+	e.renderer.ColorTolerance = tol
+	maxBytes := 0
+	if e.loopActive.Load() || e.opts.MaxFrameBytesSet {
+		maxBytes = e.opts.MaxFrameBytes
+	}
+	e.renderer.MaxFrameBytes = maxBytes
 
 	var dStats diffStats
 	if e.flushCh != nil {
 		var raw []byte
 		raw, dStats = e.renderer.diffEncode(forceFull)
 		if len(raw) > 0 {
-			var outBuf []byte
-			select {
-			case outBuf = <-e.freeBufCh:
-			default:
-				outBuf = make([]byte, 0, max(64*1024, len(raw)))
+			if e.shouldSendFrameAck() {
+				raw = append(raw, seqQueryDSRStatus...)
+				e.recordFrameSent(time.Now())
+				dStats.BytesWritten = len(raw)
 			}
-			outBuf = append(outBuf[:0], raw...)
+			var nextBuf []byte
+			select {
+			case nextBuf = <-e.freeBufCh:
+			default:
+				nextBuf = make([]byte, 0, 64*1024)
+			}
+			e.renderer.out = nextBuf[:0]
 			e.flushInFlight.Add(1)
 			select {
-			case e.flushCh <- outBuf:
+			case e.flushCh <- raw:
 			case <-e.quitCh:
 				e.flushInFlight.Add(-1)
 			}
+			flushDur = time.Duration(e.lastWriteDur.Load())
 		}
 	} else {
-		dStats, _ = e.renderer.diffAndFlush(e.term, forceFull)
+		var raw []byte
+		raw, dStats = e.renderer.diffEncode(forceFull)
+		if len(raw) > 0 && e.term != nil {
+			wStart := time.Now()
+			_, _ = e.term.Write(raw)
+			flushDur = time.Since(wStart)
+			e.lastWriteDur.Store(int64(flushDur))
+		}
+	}
+
+	effQuality := e.opts.BlitQuality
+	if usingAuto {
+		effQuality = autoQ
+	} else if effQuality == BlitDefault {
+		effQuality = BlitExact
+	}
+	stats := FrameStats{
+		ReconcileDuration:    recDur,
+		LayoutDuration:       layoutDur,
+		PaintDuration:        paintDur,
+		DiffDuration:         dStats.DiffDuration,
+		FlushDuration:        flushDur,
+		BytesWritten:         dStats.BytesWritten,
+		LayoutVisited:        layoutVisited,
+		CanvasOnlyPaint:      paintRes.CanvasOnly,
+		SkippedFrames:        int(e.skippedFrames.Swap(0)),
+		TerminalRTT:          time.Duration(e.lastTerminalRTT.Load()),
+		FramesInFlight:       e.framesInFlight(),
+		EffectiveBlitQuality: effQuality,
+	}
+	if usingAuto {
+		budget := time.Second / time.Duration(max(1, e.opts.TargetFPS))
+		e.adaptive.observe(max(stats.TerminalRTT, stats.FlushDuration), budget, stats.SkippedFrames)
+	}
+	e.mu.Lock()
+	e.lastStats = stats
+	if dStats.Incomplete {
+		e.needFrame = true
+	}
+	e.mu.Unlock()
+	if e.opts.OnFrameStats != nil {
+		e.opts.OnFrameStats(stats)
 	}
 
 	if !e.loopActive.Load() {
 		e.reconciler.FlushPassiveEffects()
-	} else {
+	} else if committed {
 		select {
 		case e.effectCh <- struct{}{}:
 		default:
 		}
 	}
-	return true, dStats.DiffDuration
+	return true, flushDur
 }
 
 const (
@@ -667,6 +949,12 @@ func (e *Root) inputLoop() {
 	stalled := false
 
 	push := func(ev inputEvent) {
+		if _, ok := ev.(dsrAckEvent); ok {
+			if e.probeDone.Load() {
+				e.recordFrameAck()
+			}
+			return
+		}
 		if ge, ok := ev.(kittyGraphicsEvent); ok && ge.ID > 0 && isKittyStoreImageID(uint32(ge.ID)) {
 			e.queueGraphicsReply(ge)
 			return
@@ -901,11 +1189,11 @@ func (e *Root) applyProbedCapabilities(caps Capabilities, scheduleRefresh bool) 
 }
 
 func (e *Root) hasPendingActivity() bool {
-	if e.reconciler.HasPendingWork() || e.events.pending() > 0 || e.work.committed {
+	if e.hasFrameSubs.Load() || e.reconciler.HasPendingWork() || e.events.pending() > 0 || e.work.committed {
 		return true
 	}
 	e.mu.Lock()
-	force := e.forceFull || e.needFrame || len(e.gfxErrIDs) > 0 || e.gfxHealDue || len(e.focusQ) > 0
+	force := e.forceFull || e.needFrame || len(e.dirtyNodes) > 0 || len(e.gfxErrIDs) > 0 || e.gfxHealDue || len(e.focusQ) > 0
 	e.mu.Unlock()
 	return force
 }

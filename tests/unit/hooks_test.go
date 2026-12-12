@@ -1473,6 +1473,97 @@ func TestUseEffectEventRejectsANonFunction(t *testing.T) {
 	}
 }
 
+func TestUseEffectEventFastPathsStayStableAndInvokeLatest(t *testing.T) {
+	var firstZero func()
+	var firstDur func(time.Duration)
+	var setN func(int)
+	var gotZero int
+	var gotDur time.Duration
+	effectRuns := 0
+
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		n, set := ui.UseState(c, 1)
+		setN = set
+		zeroFn := ui.UseEffectEvent(c, func() { gotZero = n })
+		durFn := ui.UseEffectEvent(c, func(dt time.Duration) { gotDur = dt * time.Duration(n) })
+		if firstZero == nil {
+			firstZero = zeroFn
+			firstDur = durFn
+		}
+		ui.UseEffect(c, func() ui.Cleanup { effectRuns++; return nil }, zeroFn, durFn)
+		return ui.Textf(ui.Style{}, "n=%d", n)
+	})
+	h := utils.Render(t, app())
+	setN(5)
+	h.Flush()
+
+	firstZero()
+	firstDur(10 * time.Millisecond)
+	if gotZero != 5 || gotDur != 50*time.Millisecond {
+		t.Fatalf("got (%d, %v), want (5, 50ms)", gotZero, gotDur)
+	}
+	if effectRuns != 1 {
+		t.Fatalf("effect depending on fast-path UseEffectEvents ran %d times, want 1", effectRuns)
+	}
+}
+
+func TestUseFrameMountsTogglesAndUnmountsCleanly(t *testing.T) {
+	var setActive func(bool)
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		active, set := ui.UseState(c, true)
+		setActive = set
+		ui.UseFrame(c, active, func(time.Duration) {})
+		return ui.Textf(ui.Style{}, "active=%t", active)
+	})
+	h := utils.Render(t, app())
+	h.ExpectText("active=true")
+	setActive(false)
+	h.Flush()
+	h.ExpectText("active=false")
+}
+
+func TestUseFrameWithHostNodeInvalidateDrivesCanvasWithoutRerenders(t *testing.T) {
+	var renders atomic.Int32
+	var ticks atomic.Int32
+	var canvasNode atomic.Pointer[ui.HostNode]
+
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		renders.Add(1)
+		ui.UseFrame(c, true, func(dt time.Duration) {
+			if dt <= 0 {
+				return
+			}
+			ticks.Add(1)
+			if node := canvasNode.Load(); node != nil {
+				node.Invalidate()
+			}
+		})
+		return ui.Canvas(func(b *ui.Buffer, r ui.Rect) {
+			b.DrawText(r.X, r.Y, r.W, fmt.Sprintf("tick=%d", ticks.Load()), ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+		}, ui.Props{
+			Style:         ui.Style{Width: ui.Cells(20), Height: ui.Cells(3)},
+			CanvasVersion: 1,
+			Ref: func(n *ui.HostNode) {
+				canvasNode.Store(n)
+			},
+		})
+	})
+
+	l := utils.Run(t, app(), utils.WithSize(40, 10))
+	l.WaitFor(func() bool { return ticks.Load() >= 3 && l.Root().LastFrameStats().CanvasOnlyPaint }, 3*time.Second)
+
+	if got := renders.Load(); got != 1 {
+		t.Fatalf("UseFrame + HostNode.Invalidate caused React re-renders: got %d, want 1", got)
+	}
+	stats := l.Root().LastFrameStats()
+	if !stats.CanvasOnlyPaint {
+		t.Fatalf("expected CanvasOnlyPaint=true, got stats=%+v", stats)
+	}
+	if stats.LayoutVisited != 0 {
+		t.Fatalf("expected LayoutVisited=0 on UseFrame canvas repaint, got %d", stats.LayoutVisited)
+	}
+}
+
 func TestUseDebugValueKeepsHookOrder(t *testing.T) {
 	var setN func(int)
 	app := ui.Component0(func(c *ui.Ctx) ui.Node {

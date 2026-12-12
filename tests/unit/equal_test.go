@@ -149,6 +149,8 @@ type equalHolder struct{ V any }
 
 type equalCallback struct{ Fn func() int }
 
+type equalUnexportedCallback struct{ fn func() int }
+
 // equalNested returns 1 wrapped in depth single-element slices.
 func equalNested(depth int) any {
 	var v any = 1
@@ -221,6 +223,13 @@ func equalCases() []equalCase {
 		{"structs holding distinct closures", equalCallback{Fn: closure(1)}, equalCallback{Fn: closure(2)}, false, false},
 		{"structs holding no function", equalCallback{}, equalCallback{}, true, false},
 		{"structs with and without a function", equalCallback{Fn: sameClosure}, equalCallback{}, false, false},
+		{"structs with unexported same closure", equalUnexportedCallback{fn: sameClosure}, equalUnexportedCallback{fn: sameClosure}, true, false},
+		{"structs with unexported distinct closures", equalUnexportedCallback{fn: closure(1)}, equalUnexportedCallback{fn: closure(2)}, false, false},
+		{"int64 equal", int64(42), int64(42), true, true},
+		{"int64 differ", int64(42), int64(43), false, false},
+		{"uint64 equal", uint64(42), uint64(42), true, true},
+		{"uint equal", uint(7), uint(7), true, true},
+		{"empty struct", struct{}{}, struct{}{}, true, true},
 		{"slices holding the same closure", []func() int{sameClosure}, []func() int{sameClosure}, true, false},
 		{"slices holding distinct closures", []func() int{closure(1)}, []func() int{closure(2)}, false, false},
 		{"empty any fields", equalHolder{}, equalHolder{}, true, false},

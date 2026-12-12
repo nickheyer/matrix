@@ -42,12 +42,44 @@ func valuesEqual(a, b any) bool {
 	case int:
 		bv, ok := b.(int)
 		return ok && av == bv
+	case int64:
+		bv, ok := b.(int64)
+		return ok && av == bv
+	case uint64:
+		bv, ok := b.(uint64)
+		return ok && av == bv
+	case uint:
+		bv, ok := b.(uint)
+		return ok && av == bv
 	case bool:
 		bv, ok := b.(bool)
 		return ok && av == bv
 	case float64:
 		bv, ok := b.(float64)
 		return ok && floatsIdentical(av, bv)
+	case float32:
+		bv, ok := b.(float32)
+		return ok && float32sIdentical(av, bv)
+	case struct{}:
+		_, ok := b.(struct{})
+		return ok
+	case []Node:
+		bv, ok := b.([]Node)
+		if !ok || (av == nil) != (bv == nil) || len(av) != len(bv) {
+			return false
+		}
+		if len(av) == 0 {
+			return true
+		}
+		if &av[0] == &bv[0] {
+			return true
+		}
+		for i := range av {
+			if !valuesEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	if b == nil {
 		return false
@@ -195,26 +227,27 @@ func needsAddressableCompare(t reflect.Type) bool {
 	if v, ok := addressableCompareCache.Load(t); ok {
 		return v.(bool)
 	}
-	var walk func(t reflect.Type, depth int) bool
-	walk = func(t reflect.Type, depth int) bool {
+	var walk func(t reflect.Type, unexported bool, depth int) bool
+	walk = func(t reflect.Type, unexported bool, depth int) bool {
 		if depth > maxEqualDepth {
 			return false
 		}
 		switch t.Kind() {
 		case reflect.Func:
-			return true
+			return unexported
 		case reflect.Array:
-			return t.Len() > 0 && walk(t.Elem(), depth+1)
+			return t.Len() > 0 && walk(t.Elem(), unexported, depth+1)
 		case reflect.Struct:
 			for i := 0; i < t.NumField(); i++ {
-				if walk(t.Field(i).Type, depth+1) {
+				f := t.Field(i)
+				if walk(f.Type, unexported || !f.IsExported(), depth+1) {
 					return true
 				}
 			}
 		}
 		return false
 	}
-	res := walk(t, 0)
+	res := walk(t, false, 0)
 	addressableCompareCache.Store(t, res)
 	return res
 }
@@ -259,6 +292,28 @@ func identicalState(a, b any) bool {
 
 func floatsIdentical(x, y float64) bool {
 	return math.Float64bits(x) == math.Float64bits(y) || (x != x && y != y)
+}
+
+func float32sIdentical(x, y float32) bool {
+	return math.Float32bits(x) == math.Float32bits(y) || (x != x && y != y)
+}
+
+func nodesEqual(a, b []Node) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if &a[0] == &b[0] {
+		return true
+	}
+	for i := range a {
+		if !valuesEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 type plainKind uint8

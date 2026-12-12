@@ -350,6 +350,81 @@ func TestEndOfInputStopsTheEventLoop(t *testing.T) {
 	}
 }
 
+func TestHostNodeInvalidateRepaintsWithoutReconcileOrLayout(t *testing.T) {
+	var renders atomic.Int32
+	var draws atomic.Int32
+	var frame atomic.Int32
+	var canvasNode *ui.HostNode
+
+	app := ui.Component0(func(*ui.Ctx) ui.Node {
+		renders.Add(1)
+		return ui.Col(ui.Props{},
+			ui.Text("header"),
+			ui.Canvas(func(buf *ui.Buffer, r ui.Rect) {
+				draws.Add(1)
+				s := "tick=" + string('0'+frame.Load())
+				buf.DrawText(r.X, r.Y, r.W, s, ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+			}, ui.Props{
+				Ref:   func(n *ui.HostNode) { canvasNode = n },
+				Style: ui.Style{Width: ui.Cells(20), Height: ui.Cells(2)},
+			}),
+		)
+	})
+
+	var observed []ui.FrameStats
+	h := utils.Render(t, app(), utils.WithSize(30, 5), utils.WithRootOptions(
+		ui.WithFrameStats(func(st ui.FrameStats) {
+			observed = append(observed, st)
+		}),
+	))
+	h.ExpectText("tick=0")
+	if canvasNode == nil {
+		t.Fatal("canvas ref was nil")
+	}
+	initialRenders := renders.Load()
+	if len(observed) == 0 {
+		t.Fatal("WithFrameStats callback was not invoked on initial frame")
+	}
+	if first := observed[len(observed)-1]; first.LayoutVisited == 0 || first.BytesWritten == 0 {
+		t.Fatalf("initial FrameStats = %+v, want LayoutVisited > 0 and BytesWritten > 0", first)
+	}
+
+	// Nil receiver must be a safe no-op.
+	var nilNode *ui.HostNode
+	nilNode.Invalidate()
+
+	frame.Store(1)
+	canvasNode.Invalidate()
+	h.Flush()
+
+	h.ExpectText("tick=1")
+	if got := renders.Load(); got != initialRenders {
+		t.Fatalf("Invalidate triggered React reconciliation: renders=%d, want %d", got, initialRenders)
+	}
+	if got := draws.Load(); got != 2 {
+		t.Fatalf("canvas draws=%d, want 2", got)
+	}
+	st := h.Root().LastFrameStats()
+	if st != observed[len(observed)-1] {
+		t.Fatalf("LastFrameStats() = %+v, callback got %+v", st, observed[len(observed)-1])
+	}
+	if st.LayoutVisited != 0 {
+		t.Fatalf("LayoutVisited = %d, want 0", st.LayoutVisited)
+	}
+	if st.ReconcileDuration != 0 {
+		t.Fatalf("ReconcileDuration = %v, want 0", st.ReconcileDuration)
+	}
+	if !st.CanvasOnlyPaint {
+		t.Fatal("CanvasOnlyPaint = false, want true")
+	}
+	if st.BytesWritten <= 0 {
+		t.Fatalf("BytesWritten = %d, want > 0", st.BytesWritten)
+	}
+	if st.FlushDuration <= 0 {
+		t.Fatalf("FlushDuration = %v, want > 0", st.FlushDuration)
+	}
+}
+
 // rootWaitUntil polls cond until it holds, failing the test if it has not after five seconds.
 // rootBareTerminal is a terminal with nothing beyond what [ui.Terminal] requires, and no size.
 type rootBareTerminal struct{ ui.Terminal }

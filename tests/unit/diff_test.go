@@ -412,6 +412,78 @@ func BenchmarkFullRedraw240x80(b *testing.B) {
 	}
 }
 
+func TestColorToleranceSkipsSmallDriftWithoutAccumulatingError(t *testing.T) {
+	st := utils.NewStage(t, utils.NewVT(4, 1), utils.WithRootOptions(ui.WithColorTolerance(4)))
+	st.Buffer.SetCell(0, 0, ui.Cell{Rune: '▀', Width: 1, FG: ui.RGB(100, 100, 100), BG: ui.RGB(20, 20, 20)})
+	st.Frame()
+
+	// Drift by +3 (<= 4): must emit zero wire bytes and preserve Front at 100.
+	st.Buffer.SetCell(0, 0, ui.Cell{Rune: '▀', Width: 1, FG: ui.RGB(103, 100, 100), BG: ui.RGB(20, 20, 20)})
+	if out := st.Frame(); out != "" {
+		t.Fatalf("drift within tolerance emitted %d bytes (%q), want 0", len(out), out)
+	}
+	if got := st.VT.At(0, 0).FG; got.R != 100 {
+		t.Fatalf("VT cell R = %d after skipped drift, want 100", got.R)
+	}
+
+	// Drift by another +3 (total +6 > 4 from Front's 100): must flush exact 106 (no error drift).
+	st.Buffer.SetCell(0, 0, ui.Cell{Rune: '▀', Width: 1, FG: ui.RGB(106, 100, 100), BG: ui.RGB(20, 20, 20)})
+	if out := st.Frame(); out == "" {
+		t.Fatal("cumulative drift exceeding tolerance emitted 0 bytes")
+	}
+	if got := st.VT.At(0, 0).FG; got.R != 106 {
+		t.Fatalf("VT cell R = %d after threshold crossing, want exact 106", got.R)
+	}
+}
+
+func TestMaxFrameBytesPrioritizesHighContrastAndConvergesExactly(t *testing.T) {
+	const w, h = 100, 20
+	st := utils.NewStage(t, utils.NewVT(w, h), utils.WithRootOptions(ui.WithMaxFrameBytes(4096)))
+	for y := range h {
+		for x := range w {
+			st.Buffer.SetCell(x, y, ui.Cell{Rune: '▀', Width: 1, FG: ui.RGB(40, 40, 60), BG: ui.RGB(40, 40, 60)})
+		}
+	}
+	st.Frame()
+
+	// Subtle +8 drift across all 2,000 cells (~60 KB uncapped) plus a multi-row 4x4 bright object
+	// at rows 15..18 (after 1,500+ subtle cells exceeding the 4 KiB budget).
+	for y := range h {
+		for x := range w {
+			st.Buffer.SetCell(x, y, ui.Cell{Rune: '▀', Width: 1, FG: ui.RGB(48, 48, 68), BG: ui.RGB(48, 48, 68)})
+		}
+	}
+	for y := 15; y <= 18; y++ {
+		for x := 10; x < 14; x++ {
+			st.Buffer.SetCell(x, y, ui.Cell{Rune: '▀', Width: 1, FG: ui.RGB(255, 255, 0), BG: ui.RGB(255, 255, 0)})
+		}
+	}
+
+	out := st.Frame()
+	if len(out) > 4600 {
+		t.Fatalf("budgeted frame wrote %d bytes, want <= 4600 (budget 4096 + framing)", len(out))
+	}
+	// Every cell of the multi-row high-contrast object must arrive intact on frame 1 (zero tearing).
+	for y := 15; y <= 18; y++ {
+		for x := 10; x < 14; x++ {
+			if got := st.VT.At(x, y).FG; got.R != 255 || got.G != 255 || got.B != 0 {
+				t.Fatalf("high-contrast cell at (%d,%d) = %+v on first budgeted frame, want bright yellow (255,255,0)", x, y, got)
+			}
+		}
+	}
+
+	// Flush remaining deferred subtle rows until exact convergence.
+	for range 32 {
+		st.Harness.Flush()
+		if st.Sync() == "" {
+			break
+		}
+	}
+	if d := st.Mismatch(0); d != "" {
+		t.Fatalf("budgeted frames did not converge to exact screen: %s", d)
+	}
+}
+
 // diffSplitWideGlyph describes the first cell of b that is half of a wide glyph ("" if none).
 // diffDrawPlain draws s unstyled on row 0 from column x and returns the column after it.
 func diffDrawPlain(b *ui.Buffer, x int, s string) int {
@@ -642,6 +714,34 @@ func diffRunInlineBlock(t *testing.T, seed int64, steps int, keepBottom bool) {
 		blk.Frame()
 		if d := blk.diverges(); d != "" {
 			t.Fatalf("%s: %s", at, d)
+		}
+	}
+}
+
+func TestDiffSextantConsecutiveCellsEmitNoRedundantCursorMoves(t *testing.T) {
+	const cols = 20
+	st := utils.NewStage(t, utils.NewVT(cols, 2))
+	fg, bg := ui.RGB(200, 100, 50), ui.RGB(20, 30, 40)
+	for x := range cols {
+		st.Buffer.SetCell(x, 0, ui.Cell{
+			Rune:  rune(0x1FB00 + x),
+			Width: 1,
+			FG:    fg,
+			BG:    bg,
+		})
+	}
+	raw := st.Frame()
+
+	for x := range cols {
+		want := string(rune(0x1FB00 + x))
+		if got := st.VT.At(x, 0).Str; got != want {
+			t.Fatalf("cell (%d,0) = %q, want %q", x, got, want)
+		}
+	}
+	for col := 2; col <= cols; col++ {
+		seq := fmt.Sprintf("\x1b[1;%dH", col)
+		if strings.Contains(raw, seq) {
+			t.Fatalf("consecutive sextant cells emitted redundant cursor move %q in %q", seq, raw)
 		}
 	}
 }

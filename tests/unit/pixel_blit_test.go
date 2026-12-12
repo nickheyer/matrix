@@ -2,9 +2,11 @@ package matrix_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	ui "github.com/nickheyer/matrix"
+	"github.com/nickheyer/matrix/tests/utils"
 )
 
 func TestBlitHalfBlockPacksTwoVerticalPixelsIntoEachCell(t *testing.T) {
@@ -481,3 +483,155 @@ var (
 	blitBlue   = ui.RGB(0, 0, 255)
 	blitYellow = ui.RGB(255, 255, 0)
 )
+
+func TestBlitQualityControlsUniformQuantizationGenerically(t *testing.T) {
+	const cols, rows = 48, 10
+	pb := ui.NewPixelBuffer(cols, rows*2)
+	for y := range pb.Height {
+		for x := range pb.Width {
+			// Dark-to-mid gradient covering the 0..95 range where uneven palettes would band or checker.
+			r := uint8((x * 95) / (pb.Width - 1))
+			g := uint8((y * 95) / (pb.Height - 1))
+			b := uint8(((x + y) * 95) / (pb.Width + pb.Height - 2))
+			pb.SetPixel(x, y, ui.RGB(r, g, b))
+		}
+	}
+
+	renderWire := func(q ui.BlitQuality, inVSCode bool) (*ui.Buffer, string) {
+		caps := ui.Capabilities{
+			ColorProfile: ui.ProfileTrueColor,
+			InVSCode:     inVSCode,
+		}
+		st := utils.NewStage(t, utils.NewVT(cols, rows), utils.WithCapabilities(caps), utils.WithRootOptions(ui.WithBlitQuality(q)))
+		st.Buffer.Caps = caps
+		st.Buffer.BlitQuality = q
+		st.Buffer.BlitHalfBlock(ui.Rect{W: cols, H: rows}, pb)
+		return st.Buffer, st.Frame()
+	}
+
+	exactBuf, exactWire := renderWire(ui.BlitExact, false)
+	// BlitDefault with InVSCode=true must behave identically to BlitExact (no hidden terminal coupling).
+	defaultVSCodeBuf, _ := renderWire(ui.BlitDefault, true)
+	for y := range rows {
+		for x := range cols {
+			if exactBuf.At(x, y) != defaultVSCodeBuf.At(x, y) {
+				t.Fatalf("BlitDefault with InVSCode=true diverged from BlitExact at (%d,%d): got %+v, want %+v",
+					x, y, defaultVSCodeBuf.At(x, y), exactBuf.At(x, y))
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		quality   ui.BlitQuality
+		edgeTolU8 uint8
+	}{
+		{"balanced", ui.BlitBalanced, 9},
+		{"compact", ui.BlitCompact, 19},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qBuf, qWire := renderWire(tc.quality, false)
+			for y := range rows {
+				var prevR uint8
+				for x := range cols {
+					nc := exactBuf.At(x, y)
+					qc := qBuf.At(x, y)
+					if !strings.HasPrefix(qc.FG.String(), "#") || !strings.HasPrefix(qc.BG.String(), "#") {
+						t.Fatalf("quality %s cell (%d,%d) = fg %v bg %v, want uniform TrueColor RGB", tc.name, x, y, qc.FG, qc.BG)
+					}
+					nr, ng, nb := nc.FG.ResolveRGB()
+					qr, qg, qb := qc.FG.ResolveRGB()
+					if absDiffU8(nr, qr) > 6 || absDiffU8(ng, qg) > 6 || absDiffU8(nb, qb) > 6 {
+						t.Fatalf("quality %s cell (%d,%d) quantized (%d,%d,%d) too far from (%d,%d,%d) (max err 6)",
+							tc.name, x, y, qr, qg, qb, nr, ng, nb)
+					}
+					if qc.Rune != ' ' {
+						t.Fatalf("quality %s smooth gradient cell (%d,%d) rune = %q, want solid ' '", tc.name, x, y, qc.Rune)
+					}
+					// Monotonic dark ramp: proves zero checkerboard reversals.
+					if x > 0 && qr < prevR {
+						t.Fatalf("quality %s dark ramp reversed at (%d,%d): R=%d < prev=%d", tc.name, x, y, qr, prevR)
+					}
+					prevR = qr
+				}
+			}
+
+			// Verify a high-contrast subpixel edge preserves '▀' within the quality's uniform tolerance.
+			edgePB := ui.NewPixelBuffer(1, 2)
+			edgePB.SetPixel(0, 0, ui.RGB(250, 200, 100))
+			edgePB.SetPixel(0, 1, ui.RGB(10, 20, 40))
+			edgeBuf := ui.NewBuffer(1, 1)
+			edgeBuf.Caps = ui.Capabilities{ColorProfile: ui.ProfileTrueColor}
+			edgeBuf.BlitQuality = tc.quality
+			edgeBuf.BlitHalfBlock(ui.Rect{W: 1, H: 1}, edgePB)
+			ec := edgeBuf.At(0, 0)
+			if ec.Rune != '▀' {
+				t.Fatalf("quality %s high-contrast edge rune = %q, want '▀'", tc.name, ec.Rune)
+			}
+			efr, efg, efb := ec.FG.ResolveRGB()
+			ebr, ebg, ebb := ec.BG.ResolveRGB()
+			if absDiffU8(250, efr) > tc.edgeTolU8 || absDiffU8(200, efg) > tc.edgeTolU8 || absDiffU8(100, efb) > tc.edgeTolU8 ||
+				absDiffU8(10, ebr) > tc.edgeTolU8 || absDiffU8(20, ebg) > tc.edgeTolU8 || absDiffU8(40, ebb) > tc.edgeTolU8 {
+				t.Fatalf("quality %s edge colors FG=(%d,%d,%d) BG=(%d,%d,%d) exceeded tolerance %d",
+					tc.name, efr, efg, efb, ebr, ebg, ebb, tc.edgeTolU8)
+			}
+
+			if !strings.Contains(qWire, "38;2;") && !strings.Contains(qWire, "48;2;") {
+				t.Fatalf("quality %s wire output missing TrueColor SGR sequences (38;2;/48;2;)", tc.name)
+			}
+			if strings.Contains(qWire, "38;5;") || strings.Contains(qWire, "48;5;") {
+				t.Fatalf("quality %s wire output unexpectedly emitted ANSI256 SGR sequences", tc.name)
+			}
+			if len(qWire) >= len(exactWire) {
+				t.Fatalf("quality %s wire bytes = %d, want smaller than BlitExact wire bytes = %d", tc.name, len(qWire), len(exactWire))
+			}
+		})
+	}
+}
+
+func absDiffU8(a, b uint8) uint8 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
+}
+
+func BenchmarkBlitHalfBlock200x60(b *testing.B) {
+	buf := ui.NewBuffer(200, 60)
+	pb := ui.NewPixelBuffer(200, 120)
+	for y := range pb.Height {
+		for x := range pb.Width {
+			off := (y*pb.Width + x) * 4
+			pb.Pix[off+0] = uint8(x * 255 / pb.Width)
+			pb.Pix[off+1] = uint8(y * 255 / pb.Height)
+			pb.Pix[off+2] = uint8((x + y) & 255)
+			pb.Pix[off+3] = 255
+		}
+	}
+	rect := ui.Rect{W: 200, H: 60}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		buf.BlitHalfBlock(rect, pb)
+	}
+}
+
+func BenchmarkBlitSextant200x60(b *testing.B) {
+	buf := ui.NewBuffer(200, 60)
+	pb := ui.NewPixelBuffer(400, 180)
+	for y := range pb.Height {
+		for x := range pb.Width {
+			off := (y*pb.Width + x) * 4
+			pb.Pix[off+0] = uint8(x * 255 / pb.Width)
+			pb.Pix[off+1] = uint8(y * 255 / pb.Height)
+			pb.Pix[off+2] = uint8((x ^ y) & 255)
+			pb.Pix[off+3] = 255
+		}
+	}
+	rect := ui.Rect{W: 200, H: 60}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		buf.BlitSextant(rect, pb)
+	}
+}

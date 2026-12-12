@@ -451,6 +451,9 @@ func parseCSI(b []byte, flush bool) (inputEvent, int, bool) {
 			if final == 'y' && strings.HasPrefix(params, "?") && strings.HasSuffix(params, "$") {
 				return parseDECRPM(params[1 : len(params)-1]), consumed, false
 			}
+			if final == 'n' && params == "0" {
+				return dsrAckEvent{}, consumed, false
+			}
 			if final == 'n' && strings.HasPrefix(params, "?997;") {
 				return parseColorSchemeDSR(params[len("?997;"):]), consumed, false
 			}

@@ -82,6 +82,7 @@ type HostNode struct {
 
 	parent   *HostNode
 	children []*HostNode
+	tree     *hostTree
 
 	rect        Rect
 	contentRect Rect
@@ -253,6 +254,17 @@ func (n *HostNode) Parent() *HostNode {
 		return nil
 	}
 	return n.parent
+}
+
+// Invalidate marks the host node (such as a Canvas) as needing repaint on the next frame
+// without triggering React reconciliation or layout. It is safe to call from any goroutine.
+func (n *HostNode) Invalidate() {
+	if n == nil || n.tree == nil {
+		return
+	}
+	if fn := n.tree.onInvalidate; fn != nil {
+		fn(n)
+	}
 }
 
 const measureCacheSize = 4
@@ -433,6 +445,7 @@ type hostTree struct {
 	Root    *HostNode
 	Portals []*HostNode
 
+	onInvalidate func(*HostNode)
 	layoutNotify []*HostNode
 	// focusTargetsChanged records a commit that may have removed the node an ID names: the
 	// children of a node or the set of overlay layers changed, or a node was given another ID.
@@ -440,9 +453,12 @@ type hostTree struct {
 }
 
 func newHostTree() *hostTree {
+	h := &hostTree{}
 	root := newHostNode(kindBox, "Viewport")
 	root.style.FlexDirection = FlexColumn
-	return &hostTree{Root: root}
+	root.tree = h
+	h.Root = root
+	return h
 }
 
 func applyHostProps(n *HostNode, p *Props) {
@@ -480,6 +496,7 @@ func (h *hostTree) createInstance(typ string, props Props) *HostNode {
 		props.Style.Display = DisplayGrid
 	}
 	n := newHostNode(kind, typ)
+	n.tree = h
 	applyHostProps(n, &props)
 	return n
 }
@@ -537,6 +554,7 @@ func (h *hostTree) resetAfterCommit() {
 
 func (h *hostTree) createPortal(props PortalProps) *HostNode {
 	n := newHostNode(kindBox, "Portal")
+	n.tree = h
 	applyPortalProps(n, props)
 	return n
 }

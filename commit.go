@@ -562,7 +562,10 @@ func diffHostProps(a, b *Props) fiberFlags {
 	}
 	var flags fiberFlags
 	if a.CanvasDraw != nil || b.CanvasDraw != nil {
-		flags |= flagCallbacks | flagRepaint
+		flags |= flagCallbacks
+		if b.CanvasVersion == 0 || a.CanvasVersion != b.CanvasVersion || (a.CanvasDraw == nil) != (b.CanvasDraw == nil) {
+			flags |= flagRepaint
+		}
 	}
 	if a.hasHandlers() || b.hasHandlers() ||
 		a.OnLayout != nil || b.OnLayout != nil ||

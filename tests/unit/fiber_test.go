@@ -401,3 +401,152 @@ func fiberExpectLines(t *testing.T, h *utils.Harness, want ...string) {
 		t.Fatalf("screen lines = %q, want %q; screen:\n%s", lines, want, h.PlainText())
 	}
 }
+
+func TestCanvasVersionSkipsRepaintOnUnrelatedParentRerender(t *testing.T) {
+	var draws atomic.Int32
+	var setTick func(int)
+	var setVer func(uint64)
+
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		tick, st := ui.UseState(c, 0)
+		ver, sv := ui.UseState(c, uint64(1))
+		setTick = st
+		setVer = sv
+		return ui.Col(ui.Props{},
+			ui.Textf(ui.Style{}, "tick=%d", tick),
+			ui.Canvas(func(buf *ui.Buffer, rect ui.Rect) {
+				draws.Add(1)
+				buf.DrawText(rect.X, rect.Y, rect.W, fmt.Sprintf("v=%d", ver), ui.Color{}, ui.Color{}, ui.Color{}, ui.AttrNone, "")
+			}, ui.Props{
+				Style:         ui.Style{Width: ui.Cells(10), Height: ui.Cells(1)},
+				CanvasVersion: ver,
+			}),
+		)
+	})
+
+	h := utils.Render(t, app(), utils.WithSize(20, 4))
+	h.ExpectText("tick=0")
+	h.ExpectText("v=1")
+	if got := draws.Load(); got != 1 {
+		t.Fatalf("initial canvas draws = %d, want 1", got)
+	}
+
+	// Re-rendering the parent with the same non-zero CanvasVersion must not repaint the canvas.
+	setTick(1)
+	h.Flush()
+	h.ExpectText("tick=1")
+	if got := draws.Load(); got != 1 {
+		t.Fatalf("after parent re-render with unchanged CanvasVersion, draws = %d, want 1", got)
+	}
+
+	// Incrementing CanvasVersion must trigger a canvas repaint.
+	setVer(2)
+	h.Flush()
+	h.ExpectText("v=2")
+	if got := draws.Load(); got != 2 {
+		t.Fatalf("after incrementing CanvasVersion, draws = %d, want 2", got)
+	}
+}
+
+func TestCanvasVersionZeroPreservesLegacyRepaintOnParentRerender(t *testing.T) {
+	var draws atomic.Int32
+	var setTick func(int)
+
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		tick, st := ui.UseState(c, 0)
+		setTick = st
+		return ui.Col(ui.Props{},
+			ui.Textf(ui.Style{}, "tick=%d", tick),
+			ui.Canvas(func(buf *ui.Buffer, rect ui.Rect) {
+				draws.Add(1)
+				buf.DrawText(rect.X, rect.Y, rect.W, fmt.Sprintf("c=%d", tick), ui.Color{}, ui.Color{}, ui.Color{}, ui.AttrNone, "")
+			}, ui.Props{
+				Style: ui.Style{Width: ui.Cells(10), Height: ui.Cells(1)},
+			}),
+		)
+	})
+
+	h := utils.Render(t, app(), utils.WithSize(20, 4))
+	if got := draws.Load(); got != 1 {
+		t.Fatalf("initial draws = %d, want 1", got)
+	}
+	setTick(1)
+	h.Flush()
+	h.ExpectText("c=1")
+	if got := draws.Load(); got != 2 {
+		t.Fatalf("with CanvasVersion=0, draws after parent re-render = %d, want 2", got)
+	}
+}
+
+func TestContextBitmaskPruningAndCollisionHandling(t *testing.T) {
+	// Create 65 contexts so ctxA and ctxCollision share the same 64-bit mask bit (id & 63).
+	ctxA := ui.CreateContext("a0")
+	for range 63 {
+		_ = ui.CreateContext(0)
+	}
+	ctxCollision := ui.CreateContext("c0")
+	ctxUnused := ui.CreateContext("u0")
+
+	var aRenders, cRenders, unrelatedRenders atomic.Int32
+	consumerA := ui.Memo0(func(c *ui.Ctx) ui.Node {
+		aRenders.Add(1)
+		return ui.Text("A=" + ui.UseContext(c, ctxA))
+	})
+	consumerC := ui.Memo0(func(c *ui.Ctx) ui.Node {
+		cRenders.Add(1)
+		return ui.Text("C=" + ui.UseContext(c, ctxCollision))
+	})
+	unrelated := ui.Memo0(func(*ui.Ctx) ui.Node {
+		unrelatedRenders.Add(1)
+		return ui.Text("unrelated")
+	})
+
+	var setA, setC, setU func(string)
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		a, sa := ui.UseState(c, "a1")
+		cv, sc := ui.UseState(c, "c1")
+		u, su := ui.UseState(c, "u1")
+		setA, setC, setU = sa, sc, su
+		return ctxA.Provider(a,
+			ctxCollision.Provider(cv,
+				ctxUnused.Provider(u,
+					ui.Col(ui.Props{},
+						ui.Box(ui.Props{}, consumerA()),
+						ui.Box(ui.Props{}, consumerC()),
+						ui.Box(ui.Props{}, unrelated()),
+					),
+				),
+			),
+		)
+	})
+
+	h := utils.Render(t, app(), utils.WithSize(20, 4))
+	h.ExpectText("A=a1")
+	h.ExpectText("C=c1")
+	if aRenders.Load() != 1 || cRenders.Load() != 1 || unrelatedRenders.Load() != 1 {
+		t.Fatalf("initial renders = (%d, %d, %d), want (1, 1, 1)", aRenders.Load(), cRenders.Load(), unrelatedRenders.Load())
+	}
+
+	// Updating an unused context prunes the entire subtree in O(1).
+	setU("u2")
+	h.Flush()
+	if aRenders.Load() != 1 || cRenders.Load() != 1 || unrelatedRenders.Load() != 1 {
+		t.Fatalf("after unused context update, renders = (%d, %d, %d), want (1, 1, 1)", aRenders.Load(), cRenders.Load(), unrelatedRenders.Load())
+	}
+
+	// Updating ctxA updates only consumerA, even though ctxCollision shares the same bit.
+	setA("a2")
+	h.Flush()
+	h.ExpectText("A=a2")
+	if aRenders.Load() != 2 || cRenders.Load() != 1 || unrelatedRenders.Load() != 1 {
+		t.Fatalf("after ctxA update, renders = (%d, %d, %d), want (2, 1, 1)", aRenders.Load(), cRenders.Load(), unrelatedRenders.Load())
+	}
+
+	// Updating ctxCollision updates only consumerC.
+	setC("c2")
+	h.Flush()
+	h.ExpectText("C=c2")
+	if aRenders.Load() != 2 || cRenders.Load() != 2 || unrelatedRenders.Load() != 1 {
+		t.Fatalf("after ctxCollision update, renders = (%d, %d, %d), want (2, 2, 1)", aRenders.Load(), cRenders.Load(), unrelatedRenders.Load())
+	}
+}

@@ -62,6 +62,14 @@ type Props struct {
 
 	CanvasDraw    func(buf *Buffer, rect Rect)
 	CanvasOcclude func(buf *Buffer, rect Rect) Rect
+	// CanvasVersion controls canvas repaint invalidation across parent re-renders. When zero
+	// (the default), the canvas repaints on every parent re-render because CanvasDraw may
+	// capture updated state. When non-zero, the canvas only repaints when CanvasVersion
+	// changes (or via imperative invalidation), avoiding redundant repaints on unrelated
+	// parent updates.
+	CanvasVersion uint64
+	// BlitQuality overrides the root's [BlitQuality] for a [PixelCanvas] when non-zero.
+	BlitQuality BlitQuality
 
 	// OnLayout is called with the element's final border-box geometry after each layout pass.
 	OnLayout func(Rect)
@@ -284,6 +292,10 @@ func Component0(fn func(c *Ctx) Node) func(children ...Node) *Element {
 	return func(children ...Node) *Element { return mk(struct{}{}, children) }
 }
 
+func alwaysEqualProps(_, _ any) bool { return true }
+
+func exactEqualProps(prev, next any) bool { return prev == next }
+
 // Memo wraps a functional component in React.memo, skipping re-renders while its props (compared
 // with compare, or structurally when omitted) and children remain equal.
 func Memo[P any](fn func(c *Ctx, props P) Node, compare ...func(prev, next P) bool) func(props P, children ...Node) *Element {
@@ -295,6 +307,8 @@ func Memo[P any](fn func(c *Ctx, props P) Node, compare ...func(prev, next P) bo
 			p2, ok2 := next.(P)
 			return ok1 && ok2 && eq(p1, p2)
 		}
+	} else if plainKindOf(reflect.TypeFor[P]()) == plainExact {
+		cmp = exactEqualProps
 	}
 	mk := newComponent(kindMemo, "Memo("+funcNameFromPC(funcPointer(fn))+")", fn, cmp)
 	return func(props P, children ...Node) *Element { return mk(props, children) }
@@ -302,7 +316,7 @@ func Memo[P any](fn func(c *Ctx, props P) Node, compare ...func(prev, next P) bo
 
 // Memo0 is [Memo] for a component without props.
 func Memo0(fn func(c *Ctx) Node) func(children ...Node) *Element {
-	mk := newComponent(kindMemo, "Memo("+funcNameFromPC(funcPointer(fn))+")", func(c *Ctx, _ struct{}) Node { return fn(c) }, nil)
+	mk := newComponent(kindMemo, "Memo("+funcNameFromPC(funcPointer(fn))+")", func(c *Ctx, _ struct{}) Node { return fn(c) }, alwaysEqualProps)
 	return func(children ...Node) *Element { return mk(struct{}{}, children) }
 }
 
@@ -367,6 +381,7 @@ func Canvas(draw func(buf *Buffer, rect Rect), props Props) *Element {
 //
 // The PixelBuffer passed to draw is pooled and valid only during the callback.
 func PixelCanvas(mode GraphicsMode, draw func(pb *PixelBuffer), props Props) *Element {
+	quality := props.BlitQuality
 	return Canvas(func(buf *Buffer, rect Rect) {
 		if draw == nil || rect.Empty() {
 			return
@@ -376,6 +391,13 @@ func PixelCanvas(mode GraphicsMode, draw func(pb *PixelBuffer), props Props) *El
 		pb := buf.acquirePixels(rect.W*sx, rect.H*sy)
 		defer buf.releasePixels(pb)
 		draw(pb)
+		if quality != BlitDefault {
+			prev := buf.BlitQuality
+			buf.BlitQuality = quality
+			buf.DrawImage(rect, pb, resolved)
+			buf.BlitQuality = prev
+			return
+		}
 		buf.DrawImage(rect, pb, resolved)
 	}, props)
 }

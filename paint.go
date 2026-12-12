@@ -11,6 +11,7 @@ type paintResult struct {
 	LayerHits      int
 	LayerRepaints  int
 	Incremental    bool
+	CanvasOnly     bool
 	CellsPainted   int
 	cursorRequests int
 }
@@ -48,17 +49,25 @@ func paintTree(root *HostNode, portals []*HostNode, buf *Buffer, baseBG Color, h
 		d.collectTree(p, viewport)
 	}
 	if hl != fr.highlight {
-		d.add(fr.highlight)
-		d.add(hl)
+		if d.add(fr.highlight) {
+			d.nonCanvas = true
+		}
+		if d.add(hl) {
+			d.nonCanvas = true
+		}
 	}
-	d.addAll(buf.invalidated())
+	if inv := buf.invalidated(); len(inv) > 0 {
+		d.addAll(inv)
+		d.nonCanvas = true
+	}
 	fr.damage = d.rects
 
 	incremental := fr.buf == buf && buf.retained(fr.token) && !buf.externalDirty &&
 		fr.w == buf.Width && fr.h == buf.Height && fr.baseBG == baseBG && fr.caps == buf.Caps &&
 		len(buf.images) == 0 && !root.style.Layer
 	if incremental {
-		incremental = paintDamage(root, overlays, buf, baseBG, hl, fr, &res)
+		canvasOnly := !d.nonCanvas && len(fr.damage) > 0
+		incremental = paintDamage(root, overlays, buf, baseBG, hl, fr, canvasOnly, &res)
 	}
 	if incremental {
 		res.Incremental = true

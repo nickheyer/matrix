@@ -457,6 +457,357 @@ func TestGraphicsErrorReplyMakesTheAppUploadTheImageAgain(t *testing.T) {
 	l.WaitFor(func() bool { return len(uploads.FindAllString(l.Terminal().Output(), -1)) >= 2 }, 0)
 }
 
+func TestHostNodeInvalidateFromGoroutineRepaintsLiveLoop(t *testing.T) {
+	var renders atomic.Int32
+	var frame atomic.Int32
+	refCh := make(chan *ui.HostNode, 1)
+
+	app := ui.Component0(func(*ui.Ctx) ui.Node {
+		renders.Add(1)
+		return ui.Canvas(func(buf *ui.Buffer, r ui.Rect) {
+			s := fmt.Sprintf("live=%d", frame.Load())
+			buf.DrawText(r.X, r.Y, r.W, s, ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+		}, ui.Props{
+			Ref: func(n *ui.HostNode) {
+				if n != nil {
+					select {
+					case refCh <- n:
+					default:
+					}
+				}
+			},
+			Style: ui.Style{Width: ui.Cells(20), Height: ui.Cells(4)},
+		})
+	})
+
+	var statsMu sync.Mutex
+	var lastCallback ui.FrameStats
+	var callbacks atomic.Int32
+	l := utils.Run(t, app(), utils.WithSize(20, 4), utils.WithRootOptions(
+		ui.WithFrameStats(func(st ui.FrameStats) {
+			statsMu.Lock()
+			lastCallback = st
+			statsMu.Unlock()
+			callbacks.Add(1)
+		}),
+	))
+	l.WaitText("live=0")
+	node := <-refCh
+	initialRenders := renders.Load()
+	beforeCallbacks := callbacks.Load()
+
+	go func() {
+		frame.Store(42)
+		node.Invalidate()
+	}()
+
+	l.WaitText("live=42")
+	l.WaitFor(func() bool { return callbacks.Load() > beforeCallbacks }, 0)
+
+	if got := renders.Load(); got != initialRenders {
+		t.Fatalf("Invalidate from goroutine caused React renders: got %d, want %d", got, initialRenders)
+	}
+	statsMu.Lock()
+	cbStats := lastCallback
+	statsMu.Unlock()
+	if !cbStats.CanvasOnlyPaint {
+		t.Fatalf("live Invalidate CanvasOnlyPaint=false, stats=%+v", cbStats)
+	}
+	if cbStats.LayoutVisited != 0 {
+		t.Fatalf("live Invalidate LayoutVisited=%d, want 0", cbStats.LayoutVisited)
+	}
+	if cbStats.BytesWritten <= 0 {
+		t.Fatalf("live Invalidate BytesWritten=%d, want > 0", cbStats.BytesWritten)
+	}
+	if snap := l.Root().LastFrameStats(); snap.BytesWritten <= 0 || !snap.CanvasOnlyPaint {
+		t.Fatalf("LastFrameStats() = %+v, want CanvasOnlyPaint=true and BytesWritten>0", snap)
+	}
+}
+
+func TestFramePacingThrottlesOverloadedTerminalAndReportsTerminalRTT(t *testing.T) {
+	var frame atomic.Int32
+	var canvasNode atomic.Pointer[ui.HostNode]
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		ui.UseFrame(c, true, func(dt time.Duration) {
+			if dt <= 0 {
+				return
+			}
+			frame.Add(1)
+			if n := canvasNode.Load(); n != nil {
+				n.Invalidate()
+			}
+		})
+		return ui.Canvas(func(buf *ui.Buffer, r ui.Rect) {
+			buf.DrawText(r.X, r.Y, r.W, fmt.Sprintf("f=%d", frame.Load()), ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+		}, ui.Props{
+			CanvasVersion: 1,
+			Ref:           func(n *ui.HostNode) { canvasNode.Store(n) },
+			Style:         ui.Style{Width: ui.Cells(20), Height: ui.Cells(2)},
+		})
+	})
+
+	term := utils.NewTerminal(40, 10)
+	var probes atomic.Int32
+	var heldWrites atomic.Int32
+	var holding atomic.Bool
+	releaseCh := make(chan struct{})
+	secondSeen := make(chan struct{}, 1)
+
+	term.Respond(func(written []byte) []byte {
+		if !strings.Contains(string(written), "\x1b[5n") {
+			return nil
+		}
+		n := probes.Add(1)
+		if n == 1 {
+			return []byte("\x1b[0n")
+		}
+		if n == 2 {
+			holding.Store(true)
+			select {
+			case secondSeen <- struct{}{}:
+			default:
+			}
+			go func() {
+				<-releaseCh
+				holding.Store(false)
+				term.PushInput([]byte("\x1b[0n"))
+			}()
+			return nil
+		}
+		if holding.Load() {
+			heldWrites.Add(1)
+		}
+		return []byte("\x1b[0n")
+	})
+
+	var totalSkipped atomic.Int64
+	var maxRTT atomic.Int64
+	l := utils.Run(t, app(),
+		utils.WithTerminal(term),
+		utils.WithRootOptions(
+			ui.WithFPS(60),
+			ui.WithFramePacing(1),
+			ui.WithFrameStats(func(st ui.FrameStats) {
+				totalSkipped.Add(int64(st.SkippedFrames))
+				for {
+					prev := maxRTT.Load()
+					if int64(st.TerminalRTT) <= prev || maxRTT.CompareAndSwap(prev, int64(st.TerminalRTT)) {
+						break
+					}
+				}
+			}),
+		),
+	)
+
+	select {
+	case <-secondSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second DSR frame probe")
+	}
+
+	// Hold the terminal's CSI 0 n ack for 75ms (~4-5 ticks at 60 FPS).
+	time.Sleep(75 * time.Millisecond)
+	if got := heldWrites.Load(); got != 0 {
+		t.Fatalf("wrote %d extra frames while terminal ack was held (maxInFlight=1)", got)
+	}
+	close(releaseCh)
+
+	l.WaitFor(func() bool { return probes.Load() >= 4 && maxRTT.Load() >= int64(45*time.Millisecond) }, 3*time.Second)
+
+	if got := totalSkipped.Load(); got <= 0 {
+		t.Fatalf("expected SkippedFrames > 0 while terminal ack was held, got %d", got)
+	}
+	if got := time.Duration(maxRTT.Load()); got < 45*time.Millisecond {
+		t.Fatalf("expected TerminalRTT >= 45ms, got %v", got)
+	}
+}
+
+func TestFramePacingSelfDisablesWhenTerminalIgnoresDSR(t *testing.T) {
+	var frame atomic.Int32
+	var canvasNode atomic.Pointer[ui.HostNode]
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		ui.UseFrame(c, true, func(dt time.Duration) {
+			if dt <= 0 {
+				return
+			}
+			frame.Add(1)
+			if n := canvasNode.Load(); n != nil {
+				n.Invalidate()
+			}
+		})
+		return ui.Canvas(func(buf *ui.Buffer, r ui.Rect) {
+			buf.DrawText(r.X, r.Y, r.W, fmt.Sprintf("f=%d", frame.Load()), ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+		}, ui.Props{
+			CanvasVersion: 1,
+			Ref:           func(n *ui.HostNode) { canvasNode.Store(n) },
+			Style:         ui.Style{Width: ui.Cells(20), Height: ui.Cells(2)},
+		})
+	})
+
+	term := utils.NewTerminal(40, 10)
+	var dsrCount atomic.Int32
+	term.Respond(func(written []byte) []byte {
+		if strings.Contains(string(written), "\x1b[5n") {
+			dsrCount.Add(1)
+		}
+		return nil
+	})
+
+	l := utils.Run(t, app(),
+		utils.WithTerminal(term),
+		utils.WithRootOptions(ui.WithFPS(60), ui.WithFramePacing(1)),
+	)
+	l.WaitFor(func() bool { return frame.Load() >= 8 }, 3*time.Second)
+	if got := dsrCount.Load(); got > 3 {
+		t.Fatalf("expected DSR discovery probes to stop after 3 unanswered frames, got %d", got)
+	}
+}
+
+func TestFramePacingDoubleBufferedAllowsTwoInFlight(t *testing.T) {
+	var frame atomic.Int32
+	var canvasNode atomic.Pointer[ui.HostNode]
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		ui.UseFrame(c, true, func(dt time.Duration) {
+			if dt <= 0 {
+				return
+			}
+			frame.Add(1)
+			if n := canvasNode.Load(); n != nil {
+				n.Invalidate()
+			}
+		})
+		return ui.Canvas(func(buf *ui.Buffer, r ui.Rect) {
+			buf.DrawText(r.X, r.Y, r.W, fmt.Sprintf("f=%d", frame.Load()), ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+		}, ui.Props{
+			CanvasVersion: 1,
+			Ref:           func(n *ui.HostNode) { canvasNode.Store(n) },
+			Style:         ui.Style{Width: ui.Cells(20), Height: ui.Cells(2)},
+		})
+	})
+
+	term := utils.NewTerminal(40, 10)
+	var probes atomic.Int32
+	var heldWrites atomic.Int32
+	var holding atomic.Bool
+	thirdSeen := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+
+	term.Respond(func(written []byte) []byte {
+		if !strings.Contains(string(written), "\x1b[5n") {
+			return nil
+		}
+		n := probes.Add(1)
+		switch n {
+		case 1:
+			return []byte("\x1b[0n")
+		case 2:
+			go func() {
+				<-releaseCh
+				term.PushInput([]byte("\x1b[0n"))
+			}()
+			return nil
+		case 3:
+			holding.Store(true)
+			select {
+			case thirdSeen <- struct{}{}:
+			default:
+			}
+			go func() {
+				<-releaseCh
+				holding.Store(false)
+				term.PushInput([]byte("\x1b[0n"))
+			}()
+			return nil
+		default:
+			if holding.Load() {
+				heldWrites.Add(1)
+			}
+			return []byte("\x1b[0n")
+		}
+	})
+
+	l := utils.Run(t, app(),
+		utils.WithTerminal(term),
+		utils.WithRootOptions(ui.WithFPS(60), ui.WithFramePacing(2)),
+	)
+
+	select {
+	case <-thirdSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("double-buffered pacing did not allow 2 concurrent unacked frames in flight")
+	}
+
+	time.Sleep(60 * time.Millisecond)
+	if got := heldWrites.Load(); got != 0 {
+		t.Fatalf("wrote %d frames past maxInFlight=2 limit", got)
+	}
+	close(releaseCh)
+	l.WaitFor(func() bool { return probes.Load() >= 5 }, 3*time.Second)
+}
+
+func TestAdaptiveBlitAutoScalesDownUnderLoadAndRecovers(t *testing.T) {
+	var frame atomic.Int32
+	var canvasNode atomic.Pointer[ui.HostNode]
+	app := ui.Component0(func(c *ui.Ctx) ui.Node {
+		ui.UseFrame(c, true, func(dt time.Duration) {
+			if dt <= 0 {
+				return
+			}
+			frame.Add(1)
+			if n := canvasNode.Load(); n != nil {
+				n.Invalidate()
+			}
+		})
+		return ui.PixelCanvas(ui.GraphicsHalfBlock, func(pb *ui.PixelBuffer) {
+			v := uint8(frame.Load() * 7)
+			pb.Clear(ui.RGB(v, 40, 80))
+		}, ui.Props{
+			CanvasVersion: 1,
+			Ref:           func(n *ui.HostNode) { canvasNode.Store(n) },
+			Style:         ui.Style{Width: ui.Cells(10), Height: ui.Cells(2)},
+		})
+	})
+
+	term := utils.NewTerminal(20, 4)
+	var slow atomic.Bool
+	slow.Store(true)
+	term.Respond(func(written []byte) []byte {
+		if !strings.Contains(string(written), "\x1b[5n") {
+			return nil
+		}
+		if slow.Load() {
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				term.PushInput([]byte("\x1b[0n"))
+			}()
+			return nil
+		}
+		return []byte("\x1b[0n")
+	})
+
+	var sawCompact atomic.Bool
+	var sawRecovery atomic.Bool
+	l := utils.Run(t, app(),
+		utils.WithTerminal(term),
+		utils.WithRootOptions(
+			ui.WithFPS(60),
+			ui.WithFramePacing(1),
+			ui.WithBlitQuality(ui.BlitAuto),
+			ui.WithFrameStats(func(st ui.FrameStats) {
+				if st.EffectiveBlitQuality == ui.BlitCompact {
+					sawCompact.Store(true)
+					slow.Store(false)
+				} else if sawCompact.Load() && st.EffectiveBlitQuality == ui.BlitBalanced {
+					sawRecovery.Store(true)
+				}
+			}),
+		),
+	)
+
+	l.WaitFor(func() bool { return sawCompact.Load() }, 3*time.Second)
+	l.WaitFor(func() bool { return sawRecovery.Load() }, 4*time.Second)
+}
+
 func loopThemeName() *ui.Element {
 	return ui.Component0(func(c *ui.Ctx) ui.Node {
 		keys, setKeys := ui.UseStateFunc(c, 0)

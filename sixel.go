@@ -6,14 +6,21 @@ import (
 	"sync"
 )
 
-const sixelMaxColors = 256
+const (
+	sixelMaxColors      = 256
+	sixelExactTableSize = 1024
+	sixelExactTableMask = sixelExactTableSize - 1
+)
 
 func sixelAppendImage(dst []byte, pb *PixelBuffer) []byte {
 	if pb == nil || pb.Width <= 0 || pb.Height <= 0 || len(pb.Pix) < pb.Width*pb.Height*4 {
 		return dst
 	}
+	sc := sixelScratchPool.Get().(*sixelQuantScratch)
+	defer sc.release()
+
 	w, h := pb.Width, pb.Height
-	palette, indices := sixelQuantize(pb)
+	palette, indices := sc.quantize(pb)
 	if len(palette) == 0 {
 		return dst
 	}
@@ -34,15 +41,20 @@ func sixelAppendImage(dst []byte, pb *PixelBuffer) []byte {
 		dst = strconv.AppendUint(dst, (uint64(c[2])*100+127)/255, 10)
 	}
 
-	var seen [sixelMaxColors]bool
-	bandColors := make([]uint8, 0, 32)
-	rowMasks := make([]byte, w)
+	needMasks := len(palette) * w
+	if cap(sc.bandMasks) < needMasks {
+		sc.bandMasks = make([]byte, needMasks)
+	} else {
+		sc.bandMasks = sc.bandMasks[:needMasks]
+	}
+	bandMasks := sc.bandMasks
 
 	for y0 := 0; y0 < h; y0 += 6 {
 		bandH := min(6, h-y0)
-		bandColors = bandColors[:0]
+		nBand := 0
 
 		for dy := range bandH {
+			bit := byte(1 << uint(dy))
 			rowOff := (y0 + dy) * w
 			for x := range w {
 				idx := indices[rowOff+x]
@@ -50,37 +62,31 @@ func sixelAppendImage(dst []byte, pb *PixelBuffer) []byte {
 					continue
 				}
 				ci := uint8(idx)
-				if !seen[ci] {
-					seen[ci] = true
-					bandColors = append(bandColors, ci)
+				slot := sc.colorToSlot[ci]
+				if slot < 0 {
+					slot = int16(nBand)
+					sc.colorToSlot[ci] = slot
+					sc.bandColors[nBand] = ci
+					sc.bandLastCol[nBand] = x
+					nBand++
+				} else if x > sc.bandLastCol[slot] {
+					sc.bandLastCol[slot] = x
 				}
+				bandMasks[int(slot)*w+x] |= bit
 			}
 		}
 
-		for bi, ci := range bandColors {
-			seen[ci] = false
-			clear(rowMasks)
-			lastCol := -1
-			for dy := range bandH {
-				bit := byte(1 << uint(dy))
-				rowOff := (y0 + dy) * w
-				for x := range w {
-					if indices[rowOff+x] == int16(ci) {
-						rowMasks[x] |= bit
-						if x > lastCol {
-							lastCol = x
-						}
-					}
-				}
-			}
-			if lastCol < 0 {
-				continue
-			}
+		for bi := range nBand {
+			ci := sc.bandColors[bi]
+			sc.colorToSlot[ci] = -1
+			lastCol := sc.bandLastCol[bi]
+			masks := bandMasks[bi*w : bi*w+lastCol+1]
 
 			dst = append(dst, '#')
 			dst = strconv.AppendUint(dst, uint64(ci), 10)
-			dst = sixelAppendRLE(dst, rowMasks[:lastCol+1])
-			if bi+1 < len(bandColors) {
+			dst = sixelAppendRLE(dst, masks)
+			clear(masks)
+			if bi+1 < nBand {
 				dst = append(dst, '$')
 			}
 		}
@@ -124,6 +130,14 @@ type sixelHistBucket struct {
 	count            uint64
 }
 
+type sixelColorBox struct {
+	start, end int
+	rMin, rMax uint8
+	gMin, gMax uint8
+	bMin, bMax uint8
+	totalCount uint64
+}
+
 type sixelQuantScratch struct {
 	hist [32768]struct {
 		rSum, gSum, bSum uint64
@@ -132,9 +146,32 @@ type sixelQuantScratch struct {
 	bucketToPal [32768]int16
 	touched     []uint16
 	buckets     []sixelHistBucket
+
+	// Pooled exact-color open-addressing table and quantization output buffers.
+	exactKeys  [sixelExactTableSize]uint32 // key+1; 0 means empty
+	exactVals  [sixelExactTableSize]int16
+	exactUsed  [sixelMaxColors]uint16
+	exactCount int
+	palette    [sixelMaxColors][3]uint8
+	boxes      [sixelMaxColors]sixelColorBox
+	indices    []int16
+
+	// Pooled single-pass band encoding scratch.
+	colorToSlot [sixelMaxColors]int16
+	bandColors  [sixelMaxColors]uint8
+	bandLastCol [sixelMaxColors]int
+	bandMasks   []byte
 }
 
-var sixelScratchPool = sync.Pool{New: func() any { return new(sixelQuantScratch) }}
+var sixelScratchPool = sync.Pool{
+	New: func() any {
+		sc := new(sixelQuantScratch)
+		for i := range sc.colorToSlot {
+			sc.colorToSlot[i] = -1
+		}
+		return sc
+	},
+}
 
 func (sc *sixelQuantScratch) release() {
 	for _, k := range sc.touched {
@@ -145,51 +182,71 @@ func (sc *sixelQuantScratch) release() {
 	}
 	sc.touched = sc.touched[:0]
 	sc.buckets = sc.buckets[:0]
+	for i := range sc.exactCount {
+		sc.exactKeys[sc.exactUsed[i]] = 0
+	}
+	sc.exactCount = 0
 	sixelScratchPool.Put(sc)
 }
 
-func sixelQuantize(pb *PixelBuffer) ([][3]uint8, []int16) {
+func (sc *sixelQuantScratch) quantize(pb *PixelBuffer) ([][3]uint8, []int16) {
 	total := pb.Width * pb.Height
-	indices := make([]int16, total)
+	if cap(sc.indices) < total {
+		sc.indices = make([]int16, total)
+	}
+	indices := sc.indices[:total]
+	pix := pb.Pix
 
-	exactMap := make(map[uint32]int16, 64)
-	palette := make([][3]uint8, 0, 64)
+	palette := sc.palette[:0]
 	exactOK := true
 
 	for i := range total {
 		off := i * 4
-		if pb.Pix[off+3] < 128 {
+		if pix[off+3] < 128 {
 			indices[i] = -1
 			continue
 		}
-		r, g, b := pb.Pix[off+0], pb.Pix[off+1], pb.Pix[off+2]
+		r, g, b := pix[off+0], pix[off+1], pix[off+2]
 		key := uint32(r)<<16 | uint32(g)<<8 | uint32(b)
-		if idx, ok := exactMap[key]; ok {
-			indices[i] = idx
-			continue
+		keyPlus1 := key + 1
+		slot := ((key * 2654435761) >> 22) & sixelExactTableMask
+		for {
+			k := sc.exactKeys[slot]
+			if k == keyPlus1 {
+				indices[i] = sc.exactVals[slot]
+				break
+			}
+			if k == 0 {
+				if len(palette) >= sixelMaxColors {
+					exactOK = false
+					break
+				}
+				idx := int16(len(palette))
+				sc.exactKeys[slot] = keyPlus1
+				sc.exactVals[slot] = idx
+				sc.exactUsed[sc.exactCount] = uint16(slot)
+				sc.exactCount++
+				palette = append(palette, [3]uint8{r, g, b})
+				indices[i] = idx
+				break
+			}
+			slot = (slot + 1) & sixelExactTableMask
 		}
-		if len(palette) >= sixelMaxColors {
-			exactOK = false
+		if !exactOK {
 			break
 		}
-		idx := int16(len(palette))
-		exactMap[key] = idx
-		palette = append(palette, [3]uint8{r, g, b})
-		indices[i] = idx
 	}
 	if exactOK {
 		return palette, indices
 	}
 
-	sc := sixelScratchPool.Get().(*sixelQuantScratch)
-	defer sc.release()
 	hist := &sc.hist
 	for i := range total {
 		off := i * 4
-		if pb.Pix[off+3] < 128 {
+		if pix[off+3] < 128 {
 			continue
 		}
-		r, g, b := pb.Pix[off+0], pb.Pix[off+1], pb.Pix[off+2]
+		r, g, b := pix[off+0], pix[off+1], pix[off+2]
 		k := (uint16(r>>3) << 10) | (uint16(g>>3) << 5) | uint16(b>>3)
 		if hist[k].count == 0 {
 			sc.touched = append(sc.touched, k)
@@ -216,15 +273,8 @@ func sixelQuantize(pb *PixelBuffer) ([][3]uint8, []int16) {
 	}
 	sc.buckets = buckets
 
-	type colorBox struct {
-		start, end int
-		rMin, rMax uint8
-		gMin, gMax uint8
-		bMin, bMax uint8
-		totalCount uint64
-	}
-	computeBox := func(start, end int) colorBox {
-		bx := colorBox{start: start, end: end, rMin: 31, gMin: 31, bMin: 31}
+	computeBox := func(start, end int) sixelColorBox {
+		bx := sixelColorBox{start: start, end: end, rMin: 31, gMin: 31, bMin: 31}
 		for i := start; i < end; i++ {
 			b := buckets[i]
 			bx.rMin = min(bx.rMin, b.r5)
@@ -238,7 +288,7 @@ func sixelQuantize(pb *PixelBuffer) ([][3]uint8, []int16) {
 		return bx
 	}
 
-	boxes := make([]colorBox, 1, sixelMaxColors)
+	boxes := sc.boxes[:1]
 	boxes[0] = computeBox(0, len(buckets))
 
 	for len(boxes) < sixelMaxColors {
@@ -289,7 +339,7 @@ func sixelQuantize(pb *PixelBuffer) ([][3]uint8, []int16) {
 	}
 
 	bucketToPal := &sc.bucketToPal
-	palette = make([][3]uint8, len(boxes))
+	palette = sc.palette[:len(boxes)]
 	for pi, bx := range boxes {
 		var rSum, gSum, bSum, cnt uint64
 		for i := bx.start; i < bx.end; i++ {
@@ -311,11 +361,11 @@ func sixelQuantize(pb *PixelBuffer) ([][3]uint8, []int16) {
 
 	for i := range total {
 		off := i * 4
-		if pb.Pix[off+3] < 128 {
+		if pix[off+3] < 128 {
 			indices[i] = -1
 			continue
 		}
-		k := (uint16(pb.Pix[off+0]>>3) << 10) | (uint16(pb.Pix[off+1]>>3) << 5) | uint16(pb.Pix[off+2]>>3)
+		k := (uint16(pix[off+0]>>3) << 10) | (uint16(pix[off+1]>>3) << 5) | uint16(pix[off+2]>>3)
 		indices[i] = bucketToPal[k]
 	}
 	return palette, indices

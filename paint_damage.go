@@ -100,28 +100,30 @@ func unionRect(a, b Rect) Rect {
 }
 
 type damageList struct {
-	rects []Rect
+	rects     []Rect
+	nonCanvas bool
 }
 
-func (d *damageList) add(r Rect) {
+func (d *damageList) add(r Rect) bool {
 	if r.Empty() {
-		return
+		return false
 	}
 	if k := len(d.rects); k > 0 {
 		last := &d.rects[k-1]
 		u := unionRect(*last, r)
 		if u == *last {
-			return
+			return true
 		}
 		if u.W*u.H <= last.W*last.H+r.W*r.H {
 			*last = u
-			return
+			return true
 		}
 	}
 	if len(d.rects) >= maxDamageRects {
 		d.rects = append(d.rects[:0], boundingRect(d.rects))
 	}
 	d.rects = append(d.rects, r)
+	return true
 }
 
 func (d *damageList) addAll(rects []Rect) {
@@ -131,7 +133,11 @@ func (d *damageList) addAll(rects []Rect) {
 }
 
 func (d *damageList) forget(n *HostNode) {
+	before := len(d.rects)
 	d.rects = forgetSubtree(n, d.rects)
+	if len(d.rects) > before {
+		d.nonCanvas = true
+	}
 	if len(d.rects) > maxDamageRects {
 		d.rects = append(d.rects[:0], boundingRect(d.rects))
 	}
@@ -144,6 +150,7 @@ func (d *damageList) collectTree(root *HostNode, viewport Rect) {
 	if len(root.paintOrphans) > 0 {
 		d.addAll(root.paintOrphans)
 		root.paintOrphans = root.paintOrphans[:0]
+		d.nonCanvas = true
 	}
 	if root.paintPending {
 		d.visit(root, viewport)
@@ -161,15 +168,23 @@ func (d *damageList) visit(n *HostNode, clip Rect) {
 		drawn = Rect{}
 	}
 	layer := isLayer(n)
+	damaged := false
 	switch {
 	case state == paintFresh:
-		d.add(drawn)
+		damaged = d.add(drawn)
 	case state == paintChanged || (layer && n.paintDirty):
-		d.add(n.paintedOwn)
-		d.add(full)
+		damaged = d.add(n.paintedOwn)
+		if d.add(full) {
+			damaged = true
+		}
 	case n.rect != n.paintedRect || drawn != n.paintedOwn:
-		d.add(n.paintedOwn)
-		d.add(drawn)
+		damaged = d.add(n.paintedOwn)
+		if d.add(drawn) {
+			damaged = true
+		}
+	}
+	if damaged && n.kind != kindCanvas {
+		d.nonCanvas = true
 	}
 	n.paintedRect, n.paintedOwn = n.rect, drawn
 	if layer {
@@ -201,7 +216,9 @@ func (d *damageList) addOverflowing(n *HostNode) {
 	if n == nil {
 		return
 	}
-	d.add(n.paintedOwn)
+	if d.add(n.paintedOwn) && n.kind != kindCanvas {
+		d.nonCanvas = true
+	}
 	if isLayer(n) || clipsChildren(n) || !n.childOverflow {
 		return
 	}
@@ -252,7 +269,7 @@ func mergeDamage(rects []Rect, viewport Rect) []Rect {
 	return out
 }
 
-func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG Color, highlight Rect, fr *paintFrame, res *paintResult) bool {
+func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG Color, highlight Rect, fr *paintFrame, canvasOnly bool, res *paintResult) bool {
 	viewport := Rect{W: buf.Width, H: buf.Height}
 	fr.damage = mergeDamage(fr.damage, viewport)
 	rects := fr.damage
@@ -264,7 +281,7 @@ func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG Color
 	for _, r := range rects {
 		total += r.W * r.H
 	}
-	if total*2 > viewport.W*viewport.H {
+	if !canvasOnly && total*2 > viewport.W*viewport.H {
 		return false
 	}
 
@@ -323,5 +340,6 @@ func paintDamage(root *HostNode, overlays []*HostNode, buf *Buffer, baseBG Color
 	default:
 		return false
 	}
+	res.CanvasOnly = canvasOnly
 	return true
 }

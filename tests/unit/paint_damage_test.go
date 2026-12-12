@@ -355,6 +355,62 @@ func TestAFrameThatHasShownTooManyLinkTargetsIsRepaintedWhole(t *testing.T) {
 	}
 }
 
+func TestLargeCanvasRepaintsIncrementallyWithoutFullScreenRedraw(t *testing.T) {
+	watchedDraws := 0
+	watched := damageWatchedCanvas(&watchedDraws)
+	largeDraws := 0
+	label := "frame-0"
+	var canvasRef *ui.HostNode
+
+	app := ui.Component0(func(*ui.Ctx) ui.Node {
+		return ui.Col(ui.Props{},
+			watched(),
+			ui.Canvas(func(buf *ui.Buffer, r ui.Rect) {
+				largeDraws++
+				buf.DrawText(r.X, r.Y, r.W, label, ui.DefaultColor, ui.NoColor, ui.NoColor, 0, "")
+			}, ui.Props{
+				Ref:   func(n *ui.HostNode) { canvasRef = n },
+				Style: ui.Style{Width: ui.Cells(30), Height: ui.Cells(7)},
+			}),
+		)
+	})
+
+	h := utils.Render(t, app(), utils.WithSize(30, 8))
+	if watchedDraws != 1 || largeDraws != 1 {
+		t.Fatalf("initial mount: watchedDraws=%d largeDraws=%d, want 1, 1", watchedDraws, largeDraws)
+	}
+	if canvasRef == nil {
+		t.Fatal("canvas ref was not attached")
+	}
+	if st := h.Root().LastFrameStats(); st.CanvasOnlyPaint {
+		t.Fatal("initial full paint reported CanvasOnlyPaint=true")
+	}
+
+	label = "frame-1"
+	canvasRef.Invalidate()
+	h.Flush()
+
+	if watchedDraws != 1 {
+		t.Fatalf("large canvas repaint redrew sibling watched canvas (%d draws, want 1)", watchedDraws)
+	}
+	if largeDraws != 2 {
+		t.Fatalf("large canvas was drawn %d times, want 2", largeDraws)
+	}
+	if !h.Contains("frame-1") {
+		t.Fatalf("screen does not contain updated canvas text:\n%s", h.PlainText())
+	}
+	st := h.Root().LastFrameStats()
+	if !st.CanvasOnlyPaint {
+		t.Fatal("large canvas-only repaint reported CanvasOnlyPaint=false, want true")
+	}
+	if st.LayoutVisited != 0 {
+		t.Fatalf("canvas-only invalidation visited %d layout nodes, want 0", st.LayoutVisited)
+	}
+	if st.BytesWritten <= 0 {
+		t.Fatalf("BytesWritten = %d, want > 0", st.BytesWritten)
+	}
+}
+
 func TestASmallChangeWritesASmallUpdate(t *testing.T) {
 	h, setStep := damageMount(t, 80, 24, func(step int) ui.Node {
 		rows := make([]ui.Node, 24)

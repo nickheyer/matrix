@@ -58,9 +58,59 @@ func (m GraphicsMode) String() string {
 	}
 }
 
+// BlitQuality controls how Unicode subcell blitters (HalfBlock, Quadrant, Sextant,
+// Braille, ASCII) trade exact 24-bit per-subpixel color accuracy against wire bandwidth
+// and terminal glyph-atlas working set.
+type BlitQuality uint8
+
+// BlitQuality constants select exact 24-bit output or uniform color coalescing/quantization.
+const (
+	// BlitDefault inherits the root's configured BlitQuality (defaulting to BlitExact).
+	BlitDefault BlitQuality = iota
+	// BlitExact preserves exact 24-bit sRGB pixel colors on every subpixel.
+	BlitExact
+	// BlitBalanced merges low-contrast subpixel pairs into solid RGB555 spaces and
+	// quantizes high-contrast edge glyphs to uniform RGB444 (4,096 colors).
+	BlitBalanced
+	// BlitCompact merges smooth subpixel pairs into solid RGB555 spaces and quantizes
+	// high-contrast edge glyphs to uniform RGB333 (512 colors), strictly bounding
+	// glyph-atlas working sets during sustained 60+ FPS 3D animation.
+	BlitCompact
+	// BlitAuto dynamically scales between BlitExact, BlitBalanced, and BlitCompact
+	// (plus temporal color deadband) using measured end-to-end TerminalRTT and write
+	// latency to hold the target FPS without terminal-specific heuristics.
+	BlitAuto
+)
+
+// String returns the lowercase name of the blit quality level.
+func (q BlitQuality) String() string {
+	switch q {
+	case BlitDefault:
+		return "default"
+	case BlitExact:
+		return "exact"
+	case BlitBalanced:
+		return "balanced"
+	case BlitCompact:
+		return "compact"
+	case BlitAuto:
+		return "auto"
+	default:
+		return "unknown"
+	}
+}
+
 func resolveGraphicsMode(requested GraphicsMode, caps Capabilities) GraphicsMode {
 	switch requested {
-	case GraphicsAuto, GraphicsKitty:
+	case GraphicsAuto:
+		if caps.KittyGraphics {
+			return GraphicsKitty
+		}
+		if caps.Sixel {
+			return GraphicsSixel
+		}
+		return GraphicsHalfBlock
+	case GraphicsKitty:
 		if caps.KittyGraphics {
 			return GraphicsKitty
 		}
@@ -338,16 +388,24 @@ func (pb *PixelBuffer) Clear(c Color) {
 		clear(pb.Pix)
 		return
 	}
+	if len(pb.Pix) < 4 {
+		return
+	}
 	r, g, b := c.ResolveRGB()
 	a := uint8(255)
 	if c.kind == colorRGB {
 		a = c.A
 	}
-	for i := 0; i < len(pb.Pix); i += 4 {
-		pb.Pix[i+0] = r
-		pb.Pix[i+1] = g
-		pb.Pix[i+2] = b
-		pb.Pix[i+3] = a
+	if r == 0 && g == 0 && b == 0 && a == 0 {
+		clear(pb.Pix)
+		return
+	}
+	pb.Pix[0] = r
+	pb.Pix[1] = g
+	pb.Pix[2] = b
+	pb.Pix[3] = a
+	for filled := 4; filled < len(pb.Pix); filled *= 2 {
+		copy(pb.Pix[filled:], pb.Pix[:filled])
 	}
 }
 
@@ -416,6 +474,35 @@ func (pb *PixelBuffer) FillRect(x, y, w, h int, c Color) {
 	y0 := max(0, y)
 	x1 := min(pb.Width, x+w)
 	y1 := min(pb.Height, y+h)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	sa := uint8(255)
+	if c.kind == colorRGB {
+		sa = c.A
+	}
+	if sa == 0 {
+		return
+	}
+	if sa == 255 {
+		sr, sg, sb := c.ResolveRGB()
+		rowBytes := (x1 - x0) * 4
+		stride := pb.Width * 4
+		firstOff := y0*stride + x0*4
+		firstRow := pb.Pix[firstOff : firstOff+rowBytes]
+		firstRow[0] = sr
+		firstRow[1] = sg
+		firstRow[2] = sb
+		firstRow[3] = 255
+		for filled := 4; filled < rowBytes; filled *= 2 {
+			copy(firstRow[filled:], firstRow[:filled])
+		}
+		for py := y0 + 1; py < y1; py++ {
+			off := py*stride + x0*4
+			copy(pb.Pix[off:off+rowBytes], firstRow)
+		}
+		return
+	}
 	for py := y0; py < y1; py++ {
 		for px := x0; px < x1; px++ {
 			pb.SetPixel(px, py, c)

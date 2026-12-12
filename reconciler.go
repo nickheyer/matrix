@@ -102,6 +102,7 @@ type reconciler struct {
 	laneCommitSeq [32]uint64
 	updateScratch []stateUpdate
 	oneChild      [1]Node
+	renderCtx     Ctx
 
 	scopeMu          sync.Mutex
 	scopes           []laneScope
@@ -156,6 +157,7 @@ func newReconciler(host *hostTree, services runtimeServices) *reconciler {
 		root:     root,
 		Services: services,
 	}
+	r.renderCtx.reconciler = r
 	r.slowThreshold.Store(int64(8 * time.Millisecond))
 	return r
 }
@@ -658,7 +660,7 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 			} else {
 				propsSame = valuesEqual(current.MemoizedProps, wip.PendingProps)
 			}
-			propsSame = propsSame && valuesEqual(current.PendingChild, wip.PendingChild)
+			propsSame = propsSame && nodesEqual(current.PendingChild, wip.PendingChild)
 		}
 		if propsSame && !hasWork {
 			if wip.Tag == tagContextProvider {
@@ -683,7 +685,12 @@ func (r *reconciler) beginWork(current, wip *fiber, renderLanes laneMask, stats 
 		wip.Child = r.reconcileOnlyChild(wip, childOf(current), rootEl, renderLanes)
 		return wip.Child
 
-	case tagHostComponent, tagHostText, tagHostCanvas, tagFragment, tagPortal, tagProfiler, tagSuspenseList:
+	case tagHostComponent, tagHostText, tagHostCanvas, tagFragment, tagPortal, tagSuspenseList:
+		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
+		return wip.Child
+
+	case tagProfiler:
+		wip.Mode |= modeProfile
 		wip.Child = reconcileChildFibers(wip, childOf(current), wip.PendingChild, renderLanes)
 		return wip.Child
 
@@ -829,16 +836,30 @@ func (r *reconciler) updateOffscreenComponent(current, wip *fiber, renderLanes l
 
 var errFewerHooks = errors.New("matrix/fiber: rendered fewer hooks than during the previous render (hooks must be called unconditionally in the same order)")
 
-func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, isMount bool) (ctx *Ctx, rendered Node, caughtStack string, suspended bool, suspSig suspenseSignal, caughtErr error) {
-	ctx = &Ctx{
-		reconciler:     r,
-		current:        current,
-		workInProgress: wip,
-		renderLanes:    renderLanes,
-		isMount:        isMount,
-		catchUp:        len(r.lanesStack) > 0,
-	}
+func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, isMount bool) (stateChanged bool, rendered Node, caughtStack string, suspended bool, suspSig suspenseSignal, caughtErr error) {
+	ctx := &r.renderCtx
+	ctx.current = current
+	ctx.workInProgress = wip
+	ctx.renderLanes = renderLanes
+	ctx.currentHook = nil
+	ctx.workInProgressHk = nil
+	ctx.isMount = isMount
+	ctx.idCounter = 0
+	ctx.stateChanged = false
+	ctx.catchUp = len(r.lanesStack) > 0
 	wip.ContextDeps = nil
+	wip.contextMask = 0
+	wip.hookCount = 0
+	if !isMount && current != nil && current.hookCount > 0 {
+		if len(wip.hookBuf) > 0 && current.memoizedState == &wip.hookBuf[0] {
+			wip.hookBuf, current.hookBuf = current.hookBuf, wip.hookBuf
+		}
+		if cap(wip.hookBuf) < current.hookCount {
+			wip.hookBuf = make([]hook, current.hookCount)
+		} else {
+			wip.hookBuf = wip.hookBuf[:current.hookCount]
+		}
+	}
 	clear(wip.effects)
 	wip.effects = wip.effects[:0]
 	wip.Flags &^= flagPassive | flagLayout
@@ -847,6 +868,16 @@ func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, 
 	}
 
 	defer func() {
+		stateChanged = ctx.stateChanged
+		ctx.current = nil
+		ctx.workInProgress = nil
+		ctx.renderLanes = 0
+		ctx.currentHook = nil
+		ctx.workInProgressHk = nil
+		ctx.isMount = false
+		ctx.idCounter = 0
+		ctx.stateChanged = false
+		ctx.catchUp = false
 		if rec := recover(); rec != nil {
 			rendered = nil
 			if sig, ok := rec.(suspenseSignal); ok {
@@ -878,7 +909,11 @@ func (r *reconciler) renderWithHooks(current, wip *fiber, renderLanes laneMask, 
 }
 
 func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes laneMask, propsSame bool, stats *renderStats) *fiber {
-	start := time.Now()
+	profile := wip.Mode&modeProfile != 0
+	var start time.Time
+	if profile {
+		start = time.Now()
+	}
 	strict := wip.Mode&modeStrict != 0
 	isMount := current == nil || current.memoizedState == nil
 	mustRender := wip.mustRender
@@ -887,7 +922,7 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 	wip.RenderCount++
 	wip.LastCommitSeq = r.renderSeq
 
-	ctx, rendered, caughtStack, suspended, suspSig, caughtErr := r.renderWithHooks(current, wip, renderLanes, isMount)
+	stateChanged, rendered, caughtStack, suspended, suspSig, caughtErr := r.renderWithHooks(current, wip, renderLanes, isMount)
 	if strict && !suspended && caughtErr == nil {
 		if isMount {
 			for hk := wip.memoizedState; hk != nil; hk = hk.next {
@@ -896,14 +931,17 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 				}
 			}
 		}
-		ctx, rendered, caughtStack, suspended, suspSig, caughtErr = r.renderWithHooks(current, wip, renderLanes, isMount)
+		stateChanged, rendered, caughtStack, suspended, suspSig, caughtErr = r.renderWithHooks(current, wip, renderLanes, isMount)
 	}
 
-	r.sliceNow = time.Now()
-	dur := r.sliceNow.Sub(start)
-	wip.ActualDuration = dur
-	if slow := time.Duration(r.slowThreshold.Load()); slow > 0 && dur > slow {
-		stats.SlowComponents = append(stats.SlowComponents, slowRenderRecord{Name: wip.Name, Duration: dur})
+	if profile {
+		now := time.Now()
+		r.sliceNow = now
+		dur := now.Sub(start)
+		wip.ActualDuration = dur
+		if slow := time.Duration(r.slowThreshold.Load()); slow > 0 && dur > slow {
+			stats.SlowComponents = append(stats.SlowComponents, slowRenderRecord{Name: wip.Name, Duration: dur})
+		}
 	}
 
 	if suspended {
@@ -924,7 +962,7 @@ func (r *reconciler) updateFunctionComponent(current, wip *fiber, renderLanes la
 		panic(fmt.Sprintf("matrix: uncaught error in component %s: %v\n%s", wip.Name, caughtErr, caughtStack))
 	}
 
-	if !isMount && propsSame && !mustRender && !ctx.stateChanged {
+	if !isMount && propsSame && !mustRender && !stateChanged {
 		for cur, w := current.memoizedState, wip.memoizedState; cur != nil && w != nil; cur, w = cur.next, w.next {
 			if w.kind == hookEffect || w.kind == hookLayoutEffect {
 				w.memoizedState = cur.memoizedState
@@ -976,9 +1014,17 @@ func (r *reconciler) handleSuspension(current, wip *fiber, queueMark int, sig su
 	wip.Flags &^= flagPassive | flagLayout
 	if current != nil {
 		wip.memoizedState = current.memoizedState
+		wip.hookCount = current.hookCount
+		wip.ContextDeps = current.ContextDeps
+		wip.contextMask = current.contextMask
+		wip.subtreeContextMask = current.subtreeContextMask
 		wip.Child = current.Child
 	} else {
 		wip.memoizedState = nil
+		wip.hookCount = 0
+		wip.ContextDeps = nil
+		wip.contextMask = 0
+		wip.subtreeContextMask = 0
 		wip.Child = nil
 	}
 	if sig.subscribe != nil {
@@ -1095,23 +1141,30 @@ func (r *reconciler) completeWork(current, wip *fiber) {
 	didBailout := current != nil && current.Child == wip.Child
 	var subtreeFlags fiberFlags
 	var childLanes laneMask
-	treeDur := wip.ActualDuration
+	var treeDur time.Duration
 	var passDur time.Duration
+	var subtreeCtxMask uint64
 	if wip.LastCommitSeq == r.renderSeq {
 		passDur = wip.ActualDuration
 	}
-	for ch := wip.Child; ch != nil; ch = ch.Sibling {
-		if didBailout {
-			subtreeFlags |= (ch.SubtreeFlags | ch.Flags) & flagStaticMask
-		} else {
+	if didBailout {
+		subtreeFlags = current.SubtreeFlags & flagStaticMask
+		childLanes = wip.ChildLanes
+		treeDur = wip.ActualDuration + (current.TreeBaseDuration - current.ActualDuration)
+		subtreeCtxMask = current.subtreeContextMask
+	} else {
+		treeDur = wip.ActualDuration
+		for ch := wip.Child; ch != nil; ch = ch.Sibling {
 			subtreeFlags |= ch.SubtreeFlags | ch.Flags
 			passDur += ch.passDuration
+			childLanes = mergeLanes(childLanes, mergeLanes(ch.Lanes, ch.ChildLanes))
+			treeDur += ch.TreeBaseDuration
+			subtreeCtxMask |= ch.contextMask | ch.subtreeContextMask
 		}
-		childLanes = mergeLanes(childLanes, mergeLanes(ch.Lanes, ch.ChildLanes))
-		treeDur += ch.TreeBaseDuration
 	}
 	wip.passDuration = passDur
 	wip.SubtreeFlags = subtreeFlags
+	wip.subtreeContextMask = subtreeCtxMask
 	if wip.Tag == tagProfiler && (current == nil || !wip.ClonedWithoutUpdate || subtreeFlags&^flagStaticMask != flagNone) {
 		wip.Flags |= flagProfile
 		if current == nil {
@@ -1140,41 +1193,51 @@ func (r *reconciler) readContext(id uint64) (any, bool) {
 	return nil, false
 }
 
+func contextBit(id uint64) uint64 {
+	return uint64(1) << (id & 63)
+}
+
 func propagateContextChange(provider *fiber, contextID uint64, renderLanes laneMask) {
+	bit := contextBit(contextID)
 	var walk func(node *fiber)
 	walk = func(node *fiber) {
 		for f := node; f != nil; f = f.Sibling {
+			if (f.contextMask|f.subtreeContextMask)&bit == 0 {
+				continue
+			}
 			if f.Tag == tagContextProvider {
 				if p, ok := f.PendingProps.(contextProviderProps); ok && p.ContextID == contextID {
 					continue
 				}
 			}
-			for _, dep := range f.ContextDeps {
-				if dep == contextID {
-					f.Lanes = mergeLanes(f.Lanes, renderLanes)
-					f.mustRender = true
-					if f.Alternate != nil {
-						f.Alternate.Lanes = mergeLanes(f.Alternate.Lanes, renderLanes)
-						f.Alternate.mustRender = true
-					}
-					for anc := f.Return; anc != nil && anc != provider; anc = anc.Return {
-						anc.ChildLanes = mergeLanes(anc.ChildLanes, renderLanes)
-						if anc.Alternate != nil {
-							anc.Alternate.ChildLanes = mergeLanes(anc.Alternate.ChildLanes, renderLanes)
+			if f.contextMask&bit != 0 {
+				for _, dep := range f.ContextDeps {
+					if dep == contextID {
+						f.Lanes = mergeLanes(f.Lanes, renderLanes)
+						f.mustRender = true
+						if f.Alternate != nil {
+							f.Alternate.Lanes = mergeLanes(f.Alternate.Lanes, renderLanes)
+							f.Alternate.mustRender = true
 						}
+						for anc := f.Return; anc != nil && anc != provider; anc = anc.Return {
+							anc.ChildLanes = mergeLanes(anc.ChildLanes, renderLanes)
+							if anc.Alternate != nil {
+								anc.Alternate.ChildLanes = mergeLanes(anc.Alternate.ChildLanes, renderLanes)
+							}
+						}
+						break
 					}
-					break
 				}
 			}
-			if f.Child != nil {
+			if f.Child != nil && f.subtreeContextMask&bit != 0 {
 				walk(f.Child)
 			}
 		}
 	}
-	if provider.Child != nil {
+	if provider.Child != nil && provider.subtreeContextMask&bit != 0 {
 		walk(provider.Child)
 	}
-	if provider.Alternate != nil && provider.Alternate.Child != nil && provider.Alternate.Child != provider.Child {
+	if provider.Alternate != nil && provider.Alternate.Child != nil && provider.Alternate.Child != provider.Child && provider.Alternate.subtreeContextMask&bit != 0 {
 		walk(provider.Alternate.Child)
 	}
 }

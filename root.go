@@ -36,17 +36,57 @@ type options struct {
 	StrictMode              bool
 	DisableOverflowTooltips bool
 	DisableScrollRegions    bool
+	BlitQuality             BlitQuality
+	ColorTolerance          uint8
+	MaxInFlightFrames       int
+	FramePacingSet          bool
+	MaxFrameBytes           int
+	MaxFrameBytesSet        bool
+	OnFrameStats            func(FrameStats)
 }
+
+// FrameStats reports per-frame timing, layout, paint, and terminal flush telemetry.
+type FrameStats struct {
+	// ReconcileDuration is the time spent in React fiber reconciliation and commit for the frame.
+	ReconcileDuration time.Duration
+	// LayoutDuration is the time spent computing flexbox/grid layout for the frame.
+	LayoutDuration time.Duration
+	// PaintDuration is the time spent painting host nodes into the back buffer for the frame.
+	PaintDuration time.Duration
+	// DiffDuration is the time spent diffing buffers and encoding terminal escape sequences.
+	DiffDuration time.Duration
+	// FlushDuration is the wall-clock duration of the terminal write for the frame.
+	FlushDuration time.Duration
+	// BytesWritten is the number of encoded bytes emitted to the terminal for the frame.
+	BytesWritten int
+	// LayoutVisited is the number of host nodes visited during layout (0 when layout was skipped).
+	LayoutVisited int
+	// CanvasOnlyPaint reports whether the frame took the incremental canvas-only damage fast path.
+	CanvasOnlyPaint bool
+	// SkippedFrames is the number of frame ticks skipped due to terminal flush backpressure since the previous frame.
+	SkippedFrames int
+	// TerminalRTT is the end-to-end terminal round-trip latency measured from frame write to in-band
+	// DSR acknowledgment (CSI 5 n / CSI 0 n), or 0 when in-band pacing is inactive or unsupported.
+	TerminalRTT time.Duration
+	// FramesInFlight is the number of frames currently unacknowledged by the terminal after emitting this frame.
+	FramesInFlight int
+	// EffectiveBlitQuality is the concrete [BlitQuality] applied to this frame (resolving [BlitAuto]).
+	EffectiveBlitQuality BlitQuality
+}
+
+const defaultMaxFrameBytes = 48 * 1024
 
 func defaultOptions() options {
 	return options{
-		TargetFPS:    60,
-		TimeSlice:    4 * time.Millisecond,
-		Theme:        &TokyoNight,
-		DarkTheme:    &TokyoNight,
-		LightTheme:   &GitHubLight,
-		SyncOutput:   true,
-		ProbeTimeout: defaultProbeTimeout,
+		TargetFPS:         60,
+		TimeSlice:         4 * time.Millisecond,
+		Theme:             &TokyoNight,
+		DarkTheme:         &TokyoNight,
+		LightTheme:        &GitHubLight,
+		SyncOutput:        true,
+		ProbeTimeout:      defaultProbeTimeout,
+		MaxInFlightFrames: 1,
+		MaxFrameBytes:     defaultMaxFrameBytes,
 	}
 }
 
@@ -112,6 +152,58 @@ func WithoutOverflowTooltips() Option { return func(o *options) { o.DisableOverf
 // margins, for terminals that mishandle DECSTBM.
 func WithoutScrollRegions() Option { return func(o *options) { o.DisableScrollRegions = true } }
 
+// WithFrameStats registers a callback invoked on the render loop after each rendered frame with
+// its [FrameStats] telemetry snapshot.
+func WithFrameStats(fn func(FrameStats)) Option {
+	return func(o *options) { o.OnFrameStats = fn }
+}
+
+// WithBlitQuality sets the default [BlitQuality] for Unicode subcell pixel blitters across the root.
+func WithBlitQuality(q BlitQuality) Option {
+	return func(o *options) { o.BlitQuality = q }
+}
+
+// WithColorTolerance sets a per-channel RGB deadband (0..255) for incremental buffer diffing.
+// Cells whose rune and attributes are unchanged and whose RGB colors remain within delta of
+// the currently displayed cell are skipped without mutating the front buffer, cutting wire
+// traffic on smooth animations without accumulating color drift.
+func WithColorTolerance(delta uint8) Option {
+	return func(o *options) { o.ColorTolerance = delta }
+}
+
+// WithFramePacing configures end-to-end in-band terminal frame pacing via standard VT100 DSR
+// (CSI 5 n / CSI 0 n). When maxInFlight > 0, the render loop caps unacknowledged frames in flight
+// to maxInFlight (default 1 on probed terminals for zero-backlog pacing; pass 2 for double-buffered
+// pipelining on high-RTT links, or 0 to disable) and reports real [FrameStats.TerminalRTT].
+func WithFramePacing(maxInFlight int) Option {
+	return func(o *options) {
+		if maxInFlight < 0 {
+			maxInFlight = 0
+		}
+		o.MaxInFlightFrames = maxInFlight
+		o.FramePacingSet = true
+	}
+}
+
+// WithoutFramePacing disables end-to-end in-band DSR frame pacing.
+func WithoutFramePacing() Option {
+	return WithFramePacing(0)
+}
+
+// WithMaxFrameBytes caps incremental encoded frame output to approximately n bytes
+// (default 48 KiB in live mode; 0 disables the cap). High-contrast and glyph/attribute
+// changes are always emitted atomically in pass 1, while subtle color drift is deferred
+// across subsequent frames until the display converges exactly.
+func WithMaxFrameBytes(n int) Option {
+	return func(o *options) {
+		if n < 0 {
+			n = 0
+		}
+		o.MaxFrameBytes = n
+		o.MaxFrameBytesSet = true
+	}
+}
+
 func buildOptions(opts []Option) options {
 	o := defaultOptions()
 	for _, fn := range opts {
@@ -130,6 +222,11 @@ type keySub struct {
 type sizeSub struct {
 	id uint64
 	fn func(Rect)
+}
+
+type frameSub struct {
+	id uint64
+	fn func(time.Duration)
 }
 
 type focusMove struct{ prev, next string }
@@ -174,10 +271,29 @@ type Root struct {
 	lastClipboard     string
 	hasClipboard      bool
 
-	subSeq   atomic.Uint64
-	keySubs  []keySub
-	sizeSubs []sizeSub
-	focusQ   []focusMove
+	subSeq           atomic.Uint64
+	keySubs          []keySub
+	sizeSubs         []sizeSub
+	frameSubs        []frameSub
+	frameSubSnap     []frameSub
+	frameClockActive bool
+	hasFrameSubs     atomic.Bool
+	dirtyNodes       []*HostNode
+	focusQ           []focusMove
+	lastStats        FrameStats
+	lastWriteDur     atomic.Int64
+	skippedFrames    atomic.Int64
+
+	ackMu           sync.Mutex
+	ackSent         []time.Time
+	ackProbesSent   int
+	ackTimeouts     int
+	ackSupported    atomic.Bool
+	ackSuspended    atomic.Bool
+	lastTerminalRTT atomic.Int64
+	frameAckCh      chan struct{}
+	probeDone       atomic.Bool
+	adaptive        adaptiveBlit
 
 	events        *eventQueue
 	wakeCh        chan struct{}
@@ -307,6 +423,7 @@ func newRoot(opts options) (*Root, error) {
 		events:             newEventQueue(),
 		wakeCh:             make(chan struct{}, 1),
 		effectCh:           make(chan struct{}, 1),
+		frameAckCh:         make(chan struct{}, 1),
 		quitCh:             make(chan struct{}),
 		baseCtx:            ctx,
 		cancel:             cancel,
@@ -335,6 +452,7 @@ func newRoot(opts options) (*Root, error) {
 	})
 
 	e.host = newHostTree()
+	e.host.onInvalidate = e.invalidateNode
 	e.host.Root.style.Width = Cells(w)
 	e.host.Root.style.Height = Cells(h)
 
@@ -528,6 +646,56 @@ func (e *Root) SetTitle(title string) {
 	e.termWriteMu.Lock()
 	_ = e.term.SetTitle(title)
 	e.termWriteMu.Unlock()
+}
+
+// LastFrameStats returns a thread-safe snapshot of the most recently rendered frame's [FrameStats].
+func (e *Root) LastFrameStats() FrameStats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastStats
+}
+
+func (e *Root) invalidateNode(n *HostNode) {
+	if n == nil {
+		return
+	}
+	e.mu.Lock()
+	e.dirtyNodes = append(e.dirtyNodes, n)
+	e.mu.Unlock()
+	e.wake()
+}
+
+func (e *Root) registerFrame(fn func(dt time.Duration)) Cleanup {
+	if fn == nil {
+		return func() {}
+	}
+	id := e.subSeq.Add(1)
+	e.mu.Lock()
+	wasEmpty := len(e.frameSubs) == 0
+	e.frameSubs = append(e.frameSubs, frameSub{id: id, fn: fn})
+	e.hasFrameSubs.Store(true)
+	e.mu.Unlock()
+	if wasEmpty {
+		e.wake()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Lock()
+			for i, s := range e.frameSubs {
+				if s.id == id {
+					e.frameSubs = append(e.frameSubs[:i], e.frameSubs[i+1:]...)
+					break
+				}
+			}
+			active := len(e.frameSubs) > 0
+			e.hasFrameSubs.Store(active)
+			if !active {
+				e.frameClockActive = false
+			}
+			e.mu.Unlock()
+		})
+	}
 }
 
 func (e *Root) subscribeWindowSize(fn func(Rect)) Cleanup {

@@ -21,6 +21,7 @@ type diffStats struct {
 	DiffDuration time.Duration
 	FullRedraw   bool
 	RowsScrolled int
+	Incomplete   bool
 }
 
 type prevSixelState struct {
@@ -63,8 +64,12 @@ type diffRenderer struct {
 	runs     []dirtyRun
 	rowStart []int
 
-	scrollVotes []uint8
-	scrollCost  []int32
+	scrollVotes    []uint8
+	scrollCost     []int32
+	skipScroll     bool
+	ColorTolerance uint8
+	MaxFrameBytes  int
+	budgetRow      int
 
 	binds [1024]uint32
 
@@ -246,18 +251,9 @@ func (d *diffRenderer) clearGraphics(w io.Writer) error {
 	return err
 }
 
-func (d *diffRenderer) diffAndFlush(w io.Writer, forceFull bool) (diffStats, error) {
-	start := time.Now()
-	out, stats := d.diffEncode(forceFull)
-	var err error
-	if len(out) > 0 && w != nil {
-		_, err = w.Write(out)
-		stats.DiffDuration = time.Since(start)
-	}
-	return stats, err
-}
-
 func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
+	skipScroll := d.skipScroll
+	d.skipScroll = false
 	start := time.Now()
 	if !d.hasRender {
 		forceFull = true
@@ -330,134 +326,124 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 	}
 
 	rowsScrolled := 0
-	if !forceFull && !d.Inline && !hasGraphics && !d.NoScrollRegions && !scrollRegionsOff {
+	if !forceFull && !d.Inline && !hasGraphics && !d.NoScrollRegions && !scrollRegionsOff && !skipScroll {
 		buf, rowsScrolled = d.appendScrolls(buf)
 	}
 
-	termX, termY := -1, -1
-	var curFG, curBG, curUL Color
-	var curAttrs TextAttr
-	var curLink uint32
-	sgrKnown := false
+	dc := diffCursor{termX: -1, termY: -1}
+	incomplete := false
 
-	for y := 0; y < height; y++ {
-		if hasGraphics {
-			d.rowStart[y] = len(d.runs)
-		}
-		if !forceFull && !d.Back.dirtyRows[y] {
-			continue
-		}
-		rowBase := y * width
-		back := d.Back.Cells[rowBase : rowBase+width]
-		front := d.Front.Cells[rowBase : rowBase+width]
-		for x := 0; x < width; x++ {
-			idx := rowBase + x
-			nc := &back[x]
-			if !forceFull && sameCell(nc, &front[x]) {
+	if !forceFull && !hasGraphics && d.MaxFrameBytes > 0 {
+		anySubtle := false
+		// Pass 1: emit all high-priority changes (glyph/attr/border/text/overlay and contrast >= 24)
+		// atomically across the entire screen so moving objects never slice or tear across frames.
+		for y := 0; y < height; y++ {
+			if !d.Back.dirtyRows[y] {
 				continue
 			}
-			if nc.Width == 0 {
-				front[x] = *nc
-				continue
+			rowBase := y * width
+			back := d.Back.Cells[rowBase : rowBase+width]
+			front := d.Front.Cells[rowBase : rowBase+width]
+			hasSubtle := false
+			for x := 0; x < width; x++ {
+				nc := &back[x]
+				if sameCellTol(nc, &front[x], d.ColorTolerance) {
+					continue
+				}
+				if nc.Width == 0 {
+					front[x] = *nc
+					continue
+				}
+				if isSubtleCellChange(nc, &front[x]) {
+					hasSubtle = true
+					anySubtle = true
+					continue
+				}
+				buf = dc.emitCell(d, buf, y, x, rowBase+x, back, nc, false)
 			}
+			if !hasSubtle {
+				d.Back.dirtyRows[y] = false
+			}
+		}
 
-			changed++
-			// Text that a terminal would draw as part of a cell next to it is written at an
-			// explicit position, which starts a new cluster, and the cell after it is positioned
-			// again in case the terminal joined the two anyway and left the cursor behind.
-			bound := (nc.Grapheme != "" || !neverBinds(nc.Rune)) && d.bindsToNeighbor(nc)
-			if termX != x || termY != y || bound {
-				if !bound && termY == y && termX >= 0 && termX < x {
-					gap := back[termX:x]
-					if sgrKnown && !hasGraphics && len(gap) <= maxBridgedGap &&
-						bridgeable(gap, curAttrs, curFG, curBG, curUL, curLink) {
-						buf = appendBridge(buf, gap)
-					} else {
-						buf = appendCursorForward(buf, len(gap))
+		// Pass 2: spend remaining byte budget on subtle background drift in round-robin row order.
+		if anySubtle && height > 0 {
+			startY := d.budgetRow % height
+			nextBudgetRow := startY
+			advancedBudget := false
+			for step := 0; step < height; step++ {
+				y := (startY + step) % height
+				if !d.Back.dirtyRows[y] {
+					continue
+				}
+				rowBase := y * width
+				back := d.Back.Cells[rowBase : rowBase+width]
+				front := d.Front.Cells[rowBase : rowBase+width]
+				rowDeferred := false
+				for x := 0; x < width; x++ {
+					nc := &back[x]
+					if sameCellTol(nc, &front[x], d.ColorTolerance) {
+						continue
 					}
+					if nc.Width == 0 {
+						front[x] = *nc
+						continue
+					}
+					if len(buf) >= d.MaxFrameBytes {
+						rowDeferred = true
+						break
+					}
+					buf = dc.emitCell(d, buf, y, x, rowBase+x, back, nc, false)
+				}
+				if !rowDeferred {
+					d.Back.dirtyRows[y] = false
 				} else {
-					buf = d.appendMove(buf, y+1, x+1)
+					incomplete = true
+					if !advancedBudget {
+						nextBudgetRow = y
+						advancedBudget = true
+					}
 				}
-				termX, termY = x, y
-			}
-
-			if nc.linkID != curLink {
-				if nc.linkID == 0 {
-					buf = append(buf, "\x1b]8;;\x1b\\"...)
-				} else {
-					buf = append(buf, "\x1b]8;;"...)
-					buf = appendOSC8URI(buf, d.Back.linkURL(nc.linkID))
-					buf = append(buf, "\x1b\\"...)
-				}
-				curLink = nc.linkID
-			}
-
-			emitRune := nc.Rune
-			emitFG := nc.FG
-			emitBG := nc.BG
-			if sgrKnown && nc.Grapheme == "" {
-				if (emitRune == ' ' || emitRune == 0) &&
-					nc.Attrs&(AttrUnderline|AttrCurlyUnderline|AttrDottedUnderline|AttrDashedUnderline|AttrStrikethrough|AttrReverse) == 0 {
-					emitFG = curFG
-				} else if emitRune == '▀' && nc.Attrs&^AttrReverse == 0 && nc.Attrs == curAttrs &&
-					nc.UnderlineColor == curUL && d.Profile != ProfileNone &&
-					isPaletteOrRGB(emitFG) && isPaletteOrRGB(emitBG) &&
-					emitFG != curFG && emitBG != curBG && (emitFG == curBG || emitBG == curFG) {
-					emitRune = '▄'
-					emitFG, emitBG = emitBG, emitFG
+				if len(buf) >= d.MaxFrameBytes {
+					break
 				}
 			}
-			if !sgrKnown || nc.Attrs != curAttrs || emitFG != curFG || emitBG != curBG || nc.UnderlineColor != curUL {
-				buf = d.appendSGRDiff(buf, sgrKnown, curAttrs, curFG, curBG, curUL, nc.Attrs, emitFG, emitBG, nc.UnderlineColor)
-				curAttrs = nc.Attrs
-				curFG = emitFG
-				curBG = emitBG
-				curUL = nc.UnderlineColor
-				sgrKnown = true
-			}
-
-			substituted := false
-			switch {
-			case nc.Grapheme != "":
-				if graphemePrintable(nc.Grapheme) {
-					buf = append(buf, nc.Grapheme...)
-				} else {
-					buf = append(buf, "\uFFFD"...)
-					substituted = true
-				}
-			case emitRune == 0:
-				buf = append(buf, ' ')
-			case emitRune >= 0x20 && emitRune < 0x7f:
-				buf = append(buf, byte(emitRune))
-			case emitRune < 0xa0 || !utf8.ValidRune(emitRune):
-				buf = append(buf, "\uFFFD"...)
-				substituted = true
-			default:
-				buf = utf8.AppendRune(buf, emitRune)
-			}
-
-			adv := int(nc.Width)
-			if adv < 1 {
-				adv = 1
-			}
-			if bound || substituted || nc.Width == 2 || nc.Grapheme != "" || nc.Rune >= 0x1F000 || (nc.Rune >= 0x2600 && nc.Rune <= 0x27BF) {
-				termX = -1
+			if incomplete {
+				d.budgetRow = nextBudgetRow
 			} else {
-				termX += adv
+				d.budgetRow = 0
 			}
-			d.Front.Cells[idx] = *nc
-			if hasGraphics {
-				if n := len(d.runs); n > d.rowStart[y] && d.runs[n-1].x1 == x {
-					d.runs[n-1].x1 = x + adv
-				} else {
-					d.runs = append(d.runs, dirtyRun{x0: x, x1: x + adv})
-				}
-			}
+		} else if !anySubtle {
+			d.budgetRow = 0
 		}
-		d.Back.dirtyRows[y] = false
+	} else {
+		for y := 0; y < height; y++ {
+			if hasGraphics {
+				d.rowStart[y] = len(d.runs)
+			}
+			if !forceFull && !d.Back.dirtyRows[y] {
+				continue
+			}
+			rowBase := y * width
+			back := d.Back.Cells[rowBase : rowBase+width]
+			front := d.Front.Cells[rowBase : rowBase+width]
+			for x := 0; x < width; x++ {
+				nc := &back[x]
+				if !forceFull && sameCellTol(nc, &front[x], d.ColorTolerance) {
+					continue
+				}
+				if nc.Width == 0 {
+					front[x] = *nc
+					continue
+				}
+				buf = dc.emitCell(d, buf, y, x, rowBase+x, back, nc, hasGraphics)
+			}
+			d.Back.dirtyRows[y] = false
+		}
 	}
+	changed = dc.changed
 
-	if curLink != 0 {
+	if dc.curLink != 0 {
 		buf = append(buf, "\x1b]8;;\x1b\\"...)
 	}
 
@@ -565,6 +551,7 @@ func (d *diffRenderer) diffEncode(forceFull bool) ([]byte, diffStats) {
 		DiffDuration: time.Since(start),
 		FullRedraw:   fullRedraw,
 		RowsScrolled: rowsScrolled,
+		Incomplete:   incomplete,
 	}
 	return out, stats
 }
@@ -637,6 +624,115 @@ func (d *diffRenderer) bindsToNeighbor(c *Cell) bool {
 	return bindsToNeighbor(r, &d.binds)
 }
 
+type diffCursor struct {
+	termX, termY int
+	curFG        Color
+	curBG        Color
+	curUL        Color
+	curAttrs     TextAttr
+	curLink      uint32
+	sgrKnown     bool
+	changed      int
+}
+
+func (dc *diffCursor) emitCell(d *diffRenderer, buf []byte, y, x, idx int, back []Cell, nc *Cell, hasGraphics bool) []byte {
+	dc.changed++
+	// Text that a terminal would draw as part of a cell next to it is written at an
+	// explicit position, which starts a new cluster, and the cell after it is positioned
+	// again in case the terminal joined the two anyway and left the cursor behind.
+	bound := (nc.Grapheme != "" || !neverBinds(nc.Rune)) && d.bindsToNeighbor(nc)
+	if dc.termX != x || dc.termY != y || bound {
+		if !bound && dc.termY == y && dc.termX >= 0 && dc.termX < x {
+			gap := back[dc.termX:x]
+			if dc.sgrKnown && !hasGraphics && len(gap) <= maxBridgedGap &&
+				bridgeable(gap, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, dc.curLink) {
+				buf = appendBridge(buf, gap)
+			} else {
+				buf = appendCursorForward(buf, len(gap))
+			}
+		} else {
+			buf = d.appendMove(buf, y+1, x+1)
+		}
+		dc.termX, dc.termY = x, y
+	}
+
+	if nc.linkID != dc.curLink {
+		if nc.linkID == 0 {
+			buf = append(buf, "\x1b]8;;\x1b\\"...)
+		} else {
+			buf = append(buf, "\x1b]8;;"...)
+			buf = appendOSC8URI(buf, d.Back.linkURL(nc.linkID))
+			buf = append(buf, "\x1b\\"...)
+		}
+		dc.curLink = nc.linkID
+	}
+
+	emitRune := nc.Rune
+	emitFG := nc.FG
+	emitBG := nc.BG
+	if dc.sgrKnown && nc.Grapheme == "" {
+		if (emitRune == ' ' || emitRune == 0) &&
+			nc.Attrs&(AttrUnderline|AttrCurlyUnderline|AttrDottedUnderline|AttrDashedUnderline|AttrStrikethrough|AttrReverse) == 0 {
+			emitFG = dc.curFG
+		} else if emitRune == '▀' && nc.Attrs&^AttrReverse == 0 && nc.Attrs == dc.curAttrs &&
+			nc.UnderlineColor == dc.curUL && d.Profile != ProfileNone &&
+			isPaletteOrRGB(emitFG) && isPaletteOrRGB(emitBG) &&
+			emitFG != dc.curFG && emitBG != dc.curBG && (emitFG == dc.curBG || emitBG == dc.curFG) {
+			emitRune = '▄'
+			emitFG, emitBG = emitBG, emitFG
+		}
+	}
+	if !dc.sgrKnown || nc.Attrs != dc.curAttrs || emitFG != dc.curFG || emitBG != dc.curBG || nc.UnderlineColor != dc.curUL {
+		buf = d.appendSGRDiff(buf, dc.sgrKnown, dc.curAttrs, dc.curFG, dc.curBG, dc.curUL, nc.Attrs, emitFG, emitBG, nc.UnderlineColor)
+		dc.curAttrs = nc.Attrs
+		dc.curFG = emitFG
+		dc.curBG = emitBG
+		dc.curUL = nc.UnderlineColor
+		dc.sgrKnown = true
+	}
+
+	substituted := false
+	switch {
+	case nc.Grapheme != "":
+		if graphemePrintable(nc.Grapheme) {
+			buf = append(buf, nc.Grapheme...)
+		} else {
+			buf = append(buf, "\uFFFD"...)
+			substituted = true
+		}
+	case emitRune == 0:
+		buf = append(buf, ' ')
+	case emitRune >= 0x20 && emitRune < 0x7f:
+		buf = append(buf, byte(emitRune))
+	case emitRune < 0xa0 || !utf8.ValidRune(emitRune):
+		buf = append(buf, "\uFFFD"...)
+		substituted = true
+	default:
+		buf = utf8.AppendRune(buf, emitRune)
+	}
+
+	adv := int(nc.Width)
+	if adv < 1 {
+		adv = 1
+	}
+	if bound || substituted || nc.Width == 2 || nc.Grapheme != "" ||
+		(nc.Rune >= 0x1F000 && (nc.Rune < 0x1FB00 || nc.Rune > 0x1FBFF)) ||
+		(nc.Rune >= 0x2600 && nc.Rune <= 0x27BF) {
+		dc.termX = -1
+	} else {
+		dc.termX += adv
+	}
+	d.Front.Cells[idx] = *nc
+	if hasGraphics {
+		if n := len(d.runs); n > d.rowStart[y] && d.runs[n-1].x1 == x {
+			d.runs[n-1].x1 = x + adv
+		} else {
+			d.runs = append(d.runs, dirtyRun{x0: x, x1: x + adv})
+		}
+	}
+	return buf
+}
+
 func sameCell(a, b *Cell) bool {
 	return a.Rune == b.Rune &&
 		a.FG == b.FG &&
@@ -646,6 +742,50 @@ func sameCell(a, b *Cell) bool {
 		a.UnderlineColor == b.UnderlineColor &&
 		a.linkID == b.linkID &&
 		a.Grapheme == b.Grapheme
+}
+
+func sameCellTol(a, b *Cell, tol uint8) bool {
+	if sameCell(a, b) {
+		return true
+	}
+	if tol == 0 || a.Rune != b.Rune || a.Width != b.Width || a.Attrs != b.Attrs ||
+		a.UnderlineColor != b.UnderlineColor || a.linkID != b.linkID || a.Grapheme != b.Grapheme {
+		return false
+	}
+	if !colorWithinTol(a.BG, b.BG, tol) {
+		return false
+	}
+	if (a.Rune == ' ' || a.Rune == 0) && a.Attrs&fgVisibleOnBlank == 0 {
+		return true
+	}
+	return colorWithinTol(a.FG, b.FG, tol)
+}
+
+func colorWithinTol(a, b Color, tol uint8) bool {
+	if a == b {
+		return true
+	}
+	if a.kind != colorRGB || b.kind != colorRGB {
+		return false
+	}
+	t := int(tol)
+	return absDiffByte(a.R, b.R) <= t && absDiffByte(a.G, b.G) <= t && absDiffByte(a.B, b.B) <= t
+}
+
+const subtleCellDeltaThreshold = 23
+
+func isSubtleCellChange(a, b *Cell) bool {
+	if a.Width != 1 || b.Width != 1 || a.Rune != b.Rune || a.Attrs != b.Attrs ||
+		a.UnderlineColor != b.UnderlineColor || a.linkID != b.linkID || a.Grapheme != b.Grapheme {
+		return false
+	}
+	if !colorWithinTol(a.BG, b.BG, subtleCellDeltaThreshold) {
+		return false
+	}
+	if (a.Rune == ' ' || a.Rune == 0) && a.Attrs&fgVisibleOnBlank == 0 {
+		return true
+	}
+	return colorWithinTol(a.FG, b.FG, subtleCellDeltaThreshold)
 }
 
 const maxBridgedGap = 3

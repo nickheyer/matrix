@@ -321,6 +321,7 @@ func (c *Ctx) services() runtimeServices {
 
 func (c *Ctx) nextHook() (*hook, bool) {
 	if c.isMount {
+		c.workInProgress.hookCount++
 		hk := &hook{}
 		if c.workInProgressHk == nil {
 			c.workInProgress.memoizedState = hk
@@ -344,11 +345,24 @@ func (c *Ctx) nextHook() (*hook, bool) {
 	}
 	c.currentHook = cur
 
-	clone := &hook{
-		kind:          cur.kind,
-		memoizedState: cur.memoizedState,
-		baseState:     cur.baseState,
-		queue:         cur.queue,
+	var clone *hook
+	idx := c.workInProgress.hookCount
+	c.workInProgress.hookCount++
+	if idx < len(c.workInProgress.hookBuf) {
+		clone = &c.workInProgress.hookBuf[idx]
+		*clone = hook{
+			kind:          cur.kind,
+			memoizedState: cur.memoizedState,
+			baseState:     cur.baseState,
+			queue:         cur.queue,
+		}
+	} else {
+		clone = &hook{
+			kind:          cur.kind,
+			memoizedState: cur.memoizedState,
+			baseState:     cur.baseState,
+			queue:         cur.queue,
+		}
 	}
 	if clone.queue != nil {
 		clone.queue.mu.Lock()
@@ -544,6 +558,9 @@ func pushEffect(c *Ctx, kind effectKind, create func() Cleanup, deps []any) {
 	}
 
 	changed := mounted || len(deps) == 0 || !depsEqual(prevEff.deps, deps)
+	if !changed && prevEff != nil && prevEff.kind == kind {
+		return
+	}
 	var st *effectState
 	if prevEff != nil && prevEff.state != nil {
 		st = prevEff.state
@@ -589,6 +606,7 @@ func UseContext[T any](c *Ctx, key Context[T]) T {
 		if !found {
 			c.workInProgress.ContextDeps = append(c.workInProgress.ContextDeps, id)
 		}
+		c.workInProgress.contextMask |= contextBit(id)
 	}
 	if val, ok := c.reconciler.readContext(key.id); ok {
 		if typed, ok2 := val.(T); ok2 {
@@ -999,6 +1017,31 @@ func UseApp(c *Ctx) AppHandle {
 	}
 }
 
+type frameRegistrar interface {
+	registerFrame(fn func(dt time.Duration)) Cleanup
+}
+
+// UseFrame registers fn to run on every rendered frame while active is true, receiving the
+// elapsed duration dt since the previous frame. Because fn is wrapped via [UseEffectEvent],
+// it always observes current component state without re-registering on every render.
+func UseFrame(c *Ctx, active bool, fn func(dt time.Duration)) {
+	onFrame := UseEffectEvent(c, func(dt time.Duration) {
+		if fn != nil {
+			fn(dt)
+		}
+	})
+	services := c.services()
+	UseEffect(c, func() Cleanup {
+		if !active || services == nil {
+			return nil
+		}
+		if fr, ok := services.(frameRegistrar); ok {
+			return fr.registerFrame(onFrame)
+		}
+		return nil
+	}, active)
+}
+
 // UseInterval runs fn repeatedly every d on the active [Root] [Clock] while the component is mounted
 // and d > 0. Because fn is wrapped via [UseEffectEvent], it always observes current component state
 // without restarting the interval on every render.
@@ -1195,6 +1238,48 @@ func (h *optimisticHolder[T, A]) add(a A) {
 // UseEffectEvent returns a stable function wrapper that always invokes the latest fn closure,
 // allowing effects to read current props and state without re-subscribing.
 func UseEffectEvent[F any](c *Ctx, fn F) F {
+	switch f := any(fn).(type) {
+	case func():
+		cell := UseRef(c, (*atomic.Pointer[func()])(nil))
+		if cell.Current == nil {
+			cell.Current = new(atomic.Pointer[func()])
+			cell.Current.Store(&f)
+		}
+		latest := cell.Current
+		UseInsertionEffect(c, func() Cleanup {
+			latest.Store(&f)
+			return nil
+		})
+		stable := UseRef(c, (func())(nil))
+		if stable.Current == nil {
+			stable.Current = func() {
+				if cur := latest.Load(); cur != nil && *cur != nil {
+					(*cur)()
+				}
+			}
+		}
+		return any(stable.Current).(F)
+	case func(time.Duration):
+		cell := UseRef(c, (*atomic.Pointer[func(time.Duration)])(nil))
+		if cell.Current == nil {
+			cell.Current = new(atomic.Pointer[func(time.Duration)])
+			cell.Current.Store(&f)
+		}
+		latest := cell.Current
+		UseInsertionEffect(c, func() Cleanup {
+			latest.Store(&f)
+			return nil
+		})
+		stable := UseRef(c, (func(time.Duration))(nil))
+		if stable.Current == nil {
+			stable.Current = func(dt time.Duration) {
+				if cur := latest.Load(); cur != nil && *cur != nil {
+					(*cur)(dt)
+				}
+			}
+		}
+		return any(stable.Current).(F)
+	}
 	v := reflect.ValueOf(fn)
 	if v.Kind() != reflect.Func {
 		panic("matrix: UseEffectEvent needs a function")

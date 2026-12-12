@@ -12,6 +12,11 @@ type Buffer struct {
 	Height int
 	Cells  []Cell
 	Caps   Capabilities
+	// BlitQuality controls color coalescing and quantization for Unicode subcell blitters.
+	BlitQuality BlitQuality
+
+	autoBlitQuality BlitQuality
+	usedBlitAuto    bool
 
 	dirtyRows     []bool
 	images        []placement

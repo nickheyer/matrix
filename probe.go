@@ -18,6 +18,7 @@ const (
 	seqQueryXTVersion         = "\x1b[>0q"
 	seqQueryCellSize          = "\x1b[16t"
 	seqQueryDA1               = "\x1b[c"
+	seqQueryDSRStatus         = "\x1b[5n"
 )
 
 type da1Event struct {
@@ -85,6 +86,10 @@ type colorSchemeEvent struct {
 }
 
 func (colorSchemeEvent) isInputEvent() {}
+
+type dsrAckEvent struct{}
+
+func (dsrAckEvent) isInputEvent() {}
 
 func canProbeModernDCS(base Capabilities) bool {
 	return base.OSC8 && !base.InScreen

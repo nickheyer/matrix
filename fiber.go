@@ -146,8 +146,9 @@ type fiberMode uint8
 
 // Mode flags control subtree execution checks such as StrictMode.
 const (
-	modeNone   fiberMode = 0
-	modeStrict fiberMode = 1 << 0
+	modeNone    fiberMode = 0
+	modeStrict  fiberMode = 1 << 0
+	modeProfile fiberMode = 1 << 1
 )
 
 // fiber is a single unit of work in the double-buffered Virtual DOM tree (ReactFiber.js).
@@ -171,13 +172,17 @@ type fiber struct {
 	Alternate *fiber
 
 	// Props & State
-	PendingProps  any
-	MemoizedProps any
-	memoizedState *hook
-	ContextDeps   []uint64 // ContextIDs consumed via UseContext (for piercing Memo bailouts)
-	RenderFn      func(ctx any, props any) Node
-	CompareFn     func(prev, next any) bool
-	PendingChild  []Node // Element.Children for container elements
+	PendingProps       any
+	MemoizedProps      any
+	memoizedState      *hook
+	hookBuf            []hook
+	hookCount          int
+	ContextDeps        []uint64 // ContextIDs consumed via UseContext (for piercing Memo bailouts)
+	contextMask        uint64
+	subtreeContextMask uint64
+	RenderFn           func(ctx any, props any) Node
+	CompareFn          func(prev, next any) bool
+	PendingChild       []Node // Element.Children for container elements
 
 	// Effects & Deletions
 	effects   []*effect
@@ -320,7 +325,10 @@ func createWorkInProgress(current *fiber, pendingProps any) *fiber {
 	wip.Child = current.Child
 	wip.MemoizedProps = current.MemoizedProps
 	wip.memoizedState = current.memoizedState
+	wip.hookCount = current.hookCount
 	wip.ContextDeps = current.ContextDeps
+	wip.contextMask = current.contextMask
+	wip.subtreeContextMask = current.subtreeContextMask
 	wip.Lanes = current.Lanes
 	wip.ChildLanes = current.ChildLanes
 	wip.CapturedError = current.CapturedError
@@ -605,6 +613,9 @@ func inheritMode(child, parent *fiber) {
 	child.Mode = parent.Mode
 	if child.Tag == tagStrictMode {
 		child.Mode |= modeStrict
+	}
+	if child.Tag == tagProfiler {
+		child.Mode |= modeProfile
 	}
 }
 

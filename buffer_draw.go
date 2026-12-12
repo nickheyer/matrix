@@ -593,8 +593,7 @@ func imageCoverFor(img *PixelBuffer, hash uint64, cols, rows int) *imageCoverMas
 func computeImageCover(img *PixelBuffer, cols, rows int) *imageCoverMask {
 	w, h := img.Width, img.Height
 	pix := img.Pix
-	cells := make([]bool, cols*rows)
-	all := true
+	var cells []bool
 	for row := 0; row < rows; row++ {
 		y0 := row * h / rows
 		y1 := max(y0+1, ((row+1)*h+rows-1)/rows)
@@ -613,13 +612,20 @@ func computeImageCover(img *PixelBuffer, cols, rows int) *imageCoverMask {
 					off += 4
 				}
 			}
-			cells[row*cols+col] = opaque
 			if !opaque {
-				all = false
+				if cells == nil {
+					cells = make([]bool, cols*rows)
+					idx := row*cols + col
+					for i := range idx {
+						cells[i] = true
+					}
+				}
+			} else if cells != nil {
+				cells[row*cols+col] = true
 			}
 		}
 	}
-	if all {
+	if cells == nil {
 		return opaqueImageCover
 	}
 	return &imageCoverMask{cols: cols, cells: cells}

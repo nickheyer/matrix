@@ -552,3 +552,23 @@ const (
 	// The encoder defines at most 256 color registers, the number xterm and most Sixel terminals have.
 	sixelMaxRegisters = 256
 )
+
+func BenchmarkSixelEncode320x240(b *testing.B) {
+	imgA := sixelNoise(320, 240, 42)
+	imgB := sixelNoise(320, 240, 99)
+	h := utils.Render(b, sixelCanvas(imgA, 40, 15), utils.WithSize(40, 16), sixelTerminal(8, 16))
+	h.Terminal().ResetOutput()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		img := imgA
+		if i&1 == 0 {
+			img = imgB
+		}
+		i++
+		h.ReRender(sixelCanvas(img, 40, 15))
+		h.Terminal().ResetOutput()
+	}
+}
