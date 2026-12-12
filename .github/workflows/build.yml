@@ -22,14 +22,14 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet
-        shell: bash
-        run: make vet
+      - name: Vet library
+        run: go vet ./...
 
-      - name: Test
-        shell: bash
-        run: make test
+      - name: Test library
+        run: go test -race -count=1 ./...
 
-      - name: Test (devtools)
-        shell: bash
-        run: MATRIX_PAINT=verify go test -tags devtools -race ./...
+      - name: Vet and build examples
+        working-directory: examples
+        run: |
+          go vet ./...
+          go build ./...

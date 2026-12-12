@@ -1,7 +1,0 @@
-# Polylines only.
-v 0 0 0
-v 1 0 0
-v 1 1 0
-v 0 1 1
-l 1 2 3 4
-l 4 1

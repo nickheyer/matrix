@@ -1,8 +1,7 @@
 *.test
+*.test.exe
 *.out
 *.prof
-/bin/
-/dist/
 .scratch/
 *.env
 *.log

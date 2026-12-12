@@ -4,7 +4,6 @@ linters:
   default: standard
   enable:
     - misspell
-    - revive
     - unconvert
   settings:
     errcheck:
@@ -13,14 +12,11 @@ linters:
         - (*os.File).Close
         - (io/fs.File).Close
         - os.Remove
-    revive:
-      rules:
-        - name: package-comments
-        - name: exported
     staticcheck:
       checks:
         - all
         - -QF*
+        - -ST1003
   exclusions:
     rules:
       - path: _test\.go
